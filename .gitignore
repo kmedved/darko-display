@@ -1,0 +1,31 @@
+# macOS & Editor
+.DS_Store
+*.swp
+*~
+
+# Xcode & SwiftPM
+.build/
+.swiftpm/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+*.dSYM
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.xcuserstate
+*.xcscmblueprint
+
+# Local signing & secrets (never commit)
+Signing.local.xcconfig
+*.local.xcconfig
+*.p12
+*.mobileprovision
+*.cer
+.env
+.env.*
+
+# Rust & Go artifacts
+target/
+*.xcframework/

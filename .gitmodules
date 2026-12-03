@@ -1,0 +1,3 @@
+[submodule "vendor/glassact"]
+	path = vendor/glassact
+	url = https://github.com/brianmario/glassact.git
