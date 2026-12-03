@@ -1,0 +1,28 @@
+// Darko Viewer (macOS): upstream's Viewer app sources compiled from vendor/glassact/Apps/{Viewer,Shared} plus
+// Apps/MacViewer (UI blueprint §3.1–§3.2). Target-level settings; Config/Project.xcconfig is the project level.
+
+PRODUCT_NAME = Darko Viewer
+PRODUCT_BUNDLE_IDENTIFIER = $(DARKO_BUNDLE_PREFIX).viewer
+// Upstream's Viewer floor.
+MACOSX_DEPLOYMENT_TARGET = 15.5
+
+// Reused as is: GlassActCommit, SUFeedURL, SUPublicEDKey, SUEnableInstallerLauncherService, Bonjour _glassact._udp.
+// The sandboxed Viewer's data already lives in its own container (bundle ID), so it needs no GlassActAppFolder.
+INFOPLIST_FILE = vendor/glassact/Apps/Viewer-Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = Darko Viewer
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities
+INFOPLIST_KEY_NSPrincipalClass = NSApplication
+INFOPLIST_KEY_NSHumanReadableCopyright = Copyright © 2026 Konstantin Medvedovsky. MIT License. Based on Glass Act, Copyright © 2026 Brian Lopez.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = Darko Viewer connects to a Darko or Glass Act host on your local network.
+
+ENABLE_HARDENED_RUNTIME = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks
+COMBINE_HIDPI_IMAGES = YES
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+
+// App Sandbox (outgoing network) always; with a team also the keychain group, iCloud/CloudKit and push.
+CODE_SIGN_ENTITLEMENTS = $(DARKO_ENTITLEMENTS)
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(DARKO_CLOUDKIT_CONDITION)
+
+// The Rust library's -L comes from the glassact package itself on macOS (G8): nothing to add here.

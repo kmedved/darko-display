@@ -4,6 +4,7 @@
 *~
 
 # Xcode & SwiftPM
+DarkoDisplay.xcodeproj/
 .build/
 .swiftpm/
 DerivedData/

@@ -1,0 +1,8 @@
+DarkoAudio
+Part of darko-display.
+
+Portions derived from Sill (https://github.com/Saffsanity/sill @16a7d44), Copyright 2026 Noah Saffer, Apache-2.0.
+
+This package is licensed under the Apache License, Version 2.0 (see LICENSE).
+Every source file derived from Sill names the Sill file it came from, carries
+Sill's copyright notice, and lists the changes made to it (Apache-2.0 §4(b)).

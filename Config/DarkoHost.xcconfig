@@ -1,0 +1,30 @@
+// Darko Host (macOS): upstream's Host app sources compiled from vendor/glassact/Apps/{Host,Shared} plus
+// Apps/MacHost (UI blueprint §3.1–§3.2). Target-level settings; Config/Project.xcconfig is the project level.
+
+PRODUCT_NAME = Darko Host
+PRODUCT_BUNDLE_IDENTIFIER = $(DARKO_BUNDLE_PREFIX).host
+MACOSX_DEPLOYMENT_TARGET = 14.4
+
+// Upstream's Host-Info.plist keys (GlassActCommit, SUFeedURL, SUPublicEDKey, Bonjour _glassact._udp) plus
+// GlassActAppFolder = $(DARKO_APP_FOLDER), so Darko Host keeps its identity, approvals and logs in
+// "Darko Display", apart from a stock Glass Act Host's (G12). Keep its keys in step with
+// vendor/glassact/Apps/Host-Info.plist on every submodule bump.
+INFOPLIST_FILE = Config/InfoPlists/DarkoHost-Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = Darko Host
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities
+INFOPLIST_KEY_LSUIElement = YES
+INFOPLIST_KEY_NSPrincipalClass = NSApplication
+INFOPLIST_KEY_NSHumanReadableCopyright = Copyright © 2026 Konstantin Medvedovsky. MIT License. Based on Glass Act, Copyright © 2026 Brian Lopez.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = Darko Host listens for Darko viewers on your local network to share this screen.
+
+ENABLE_HARDENED_RUNTIME = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks
+COMBINE_HIDPI_IMAGES = YES
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+
+// Keychain access group with a team; an empty set without one (Config/Project.xcconfig).
+CODE_SIGN_ENTITLEMENTS = $(DARKO_ENTITLEMENTS)
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(DARKO_CLOUDKIT_CONDITION)
+
+// The Rust library's -L comes from the glassact package itself on macOS (G8): nothing to add here.

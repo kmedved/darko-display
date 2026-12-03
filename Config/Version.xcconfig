@@ -1,0 +1,10 @@
+// darko-display's version, for all three apps: set here and nowhere else.
+//
+// DARKO_BUILD only ever increases (update checks and App Store Connect rely on it); release tooling may override it.
+// GLASSACT_COMMIT is stamped at release time with vendor/glassact's short commit hash; the Info.plists carry it as
+// GlassActCommit (upstream's BuildInfo reads that key). Each app bundle also gets a GLASSACT_COMMIT file from
+// scripts/xcode/bundle-notices.sh at every build.
+
+DARKO_VERSION = 0.1.0
+DARKO_BUILD = 1
+GLASSACT_COMMIT =

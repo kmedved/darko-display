@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Upstream's vendor/glassact/Apps/Host-Info.plist (v26.12.0), key for key, with our values coming from
+	     Config/{Version,Updates}.xcconfig. Keep in step with it on every submodule bump. -->
+	<key>GlassActCommit</key>
+	<string>$(GLASSACT_COMMIT)</string>
+	<key>SUFeedURL</key>
+	<string>$(GLASSACT_UPDATE_FEED_URL)</string>
+	<key>SUPublicEDKey</key>
+	<string>$(GLASSACT_SPARKLE_PUBLIC_KEY)</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_glassact._udp</string>
+	</array>
+	<!-- darko-display: the fork's AppPaths.folderName reads this (UI blueprint §5, G12), so Darko Host keeps its
+	     identity, approvals and logs apart from a stock Glass Act Host's. A custom key: Xcode's INFOPLIST_KEY_*
+	     settings cannot add it. -->
+	<key>GlassActAppFolder</key>
+	<string>$(DARKO_APP_FOLDER)</string>
+</dict>
+</plist>

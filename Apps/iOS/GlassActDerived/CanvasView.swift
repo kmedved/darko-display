@@ -1,0 +1,843 @@
+// Adapted from Glass Act Apps/iPad/CanvasView.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
+// darko-display changes (UI blueprint §6, §8): the picture's frame comes from a `DarkoCore.PresentationMode` —
+// `.fit` (`DuoDerived.PictureFit`, with upstream's local pinch zoom), `.follow(zoom:)` (zoomed and centred on the
+// pointer, stopped at the screen's edges) and `.coverDialog(origin:vertical:)` (one Mac point per phone point, the
+// Mac size divided by `canvasPxPerMacPt` — the G17 fix — via `CoverWindow`); touch on the picture is
+// `DuoDerived.DirectTouchEngine` (tap = click, one finger = scroll, hold then move = drag, hold and lift = right
+// click, two-finger tap = right click, three-finger swipes = Mission Control / Exposé / Spaces, an edge swipe puts the
+// pointer at that edge); on the cover, Vertical moves the picture up and down with one finger and Free drags on the
+// Mac with one finger and moves the picture with two; a dead band (the book pose's fold) takes no touches; every
+// event goes through the session's `InputGate` instead of straight to the controller; the pointer the trackpad deck
+// puts down is drawn at once (`showLocalPointer`); the display link can be paused (the app lock) and the picture
+// hidden until the first exact keyframe (Strict Lossless on a stock host); the simulator reports the picture and the
+// pointer as its accessibility value (`darko.picture`); upstream's `ClickCounter` now comes from DuoDerived.
+import DarkoCore
+import DuoDerived
+import GlassActCore
+import GlassActSession
+import GlassActTransport
+import UIKit
+
+/// §5 present path, and the picture's touch, pointer and keyboard input. Each display-link tick starts at most one
+/// blit on the engine's queue (`SurfacePresenter`); the main thread only flips the content layer when it lands.
+final class CanvasView: UIView, UIGestureRecognizerDelegate {
+    private let controller: ViewerController
+    /// Where input goes: the session's gate (closed while locked, away or rejoining).
+    private let sink: any InputSink
+    let touch: DirectTouchEngine
+    private var grid: TileGrid
+    private var presenter: SurfacePresenter
+    private var presenterGeneration = 0
+    private var blitInFlight = false
+    private var link: CADisplayLink?
+
+    private let contentLayer = CALayer()
+    private let cursorLayer = CALayer()
+
+    /// How the picture is laid out (the session's presentation model sets it).
+    var presentation: PresentationMode = .fit(zoom: 1, pan: .zero) {
+        didSet {
+            guard presentation != oldValue else { return }
+            if case .fit = presentation {} else { zoom = 1; pan = .zero }
+            relayout()
+        }
+    }
+    /// Canvas pixels per Mac point, for the cover's 1:1 picture (G17).
+    var canvasPxPerMacPt: CGFloat = 2 { didSet { if canvasPxPerMacPt != oldValue { relayout() } } }
+    /// The cover's measured areas (display points), for Vertical's clamp.
+    var coverTouchable: CGRect = .zero
+    var coverKeyboardTop: CGFloat?
+    /// The cover picture moved (a finger in Vertical, two in Free): the new Mac point at the display's top-left.
+    var onCoverOriginChanged: ((CGPoint) -> Void)?
+    /// A band (view points) that takes no touches: the book pose's fold.
+    var deadBand: CGRect?
+    /// Hidden until the first exact keyframe (Strict Lossless on a stock host).
+    var hidesPicture = false {
+        didSet { contentLayer.opacity = hidesPicture ? 0 : 1 }
+    }
+    /// The view's size settled (rotation, a posture, Split View, Stage Manager).
+    var onSizeSettled: ((CGSize) -> Void)?
+    /// A tap on the picture (the session hides its chrome / takes keyboard focus).
+    var onTouchedPicture: (() -> Void)?
+    /// The host reported its pointer (CURSOR_POS), in canvas pixels: the trackpad deck starts from there.
+    var onHostCursor: ((Int, Int) -> Void)?
+
+    /// Local zoom (1 = fit) and the zoomed picture's offset from centred, in view points (`.fit` only).
+    private var zoom: CGFloat = 1
+    private var pan = CGPoint.zero
+    /// How much of the view's bottom the on-screen keyboard covers, and how far the picture is lifted so the pointer
+    /// stays above it.
+    private var keyboardInset: CGFloat = 0
+    private var keyboardLift: CGFloat = 0
+    private static let maxZoom: CGFloat = 6
+
+    /// The pointer as this device last put it (canvas px): drawn at once, ahead of the host's report a round trip
+    /// later.
+    private var localCursor: (x: Int, y: Int)?
+    private var localCursorAt: CFTimeInterval = 0
+    private static let localCursorHold: CFTimeInterval = 1.0
+
+    private var clicks = ClickCounter()
+    private var heldKeys: [Int: UInt16] = [:] // HID usage → key code sent down
+    private var lastSettledSize = CGSize.zero
+    private var settleWork: DispatchWorkItem?
+
+    let keyboard = KeyboardProxy()
+
+    init(controller: ViewerController, grid: TileGrid, sink: any InputSink, touch: DirectTouchEngine) {
+        self.controller = controller
+        self.sink = sink
+        self.touch = touch
+        self.grid = grid
+        presenter = SurfacePresenter(grid: grid)
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        isMultipleTouchEnabled = true
+        accessibilityIdentifier = "darko.picture"
+        isAccessibilityElement = true
+        accessibilityLabel = "Mac screen"
+        contentLayer.magnificationFilter = .linear
+        contentLayer.minificationFilter = .trilinear
+        contentLayer.contentsGravity = .resize
+        contentLayer.actions = Self.noActions
+        layer.addSublayer(contentLayer)
+        cursorLayer.isHidden = true
+        cursorLayer.magnificationFilter = .nearest
+        cursorLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "contents": NSNull()]
+        contentLayer.addSublayer(cursorLayer)
+        touch.setCanvas(width: grid.width, height: grid.height)
+        touch.onPointer = { [weak self] x, y in self?.showLocalPointer(x: x, y: y) }
+        controller.onCursorUpdate = { [weak self] in
+            guard let self else { return }
+            self.onHostCursor?(self.controller.cursorX, self.controller.cursorY)
+            self.cursorMoved()
+        }
+        keyboard.onKey = { [weak self] code, down, flags in self?.sendKey(code, down: down, flags: flags) }
+        keyboard.onPresses = { [weak self] presses, down in self?.handle(presses, down: down) ?? false }
+        addSubview(keyboard)
+        installGestures()
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
+                                               name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
+                                               name: UIResponder.keyboardWillHideNotification, object: nil)
+        addInteraction(UIPointerInteraction(delegate: self))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private static let noActions: [String: any CAAction] = [
+        "contents": NSNull(), "frame": NSNull(), "position": NSNull(), "bounds": NSNull(), "transform": NSNull(),
+        "opacity": NSNull(),
+    ]
+
+    // MARK: - Presenting
+
+    func reconfigure(grid newGrid: TileGrid) {
+        grid = newGrid
+        presenter = SurfacePresenter(grid: newGrid)
+        presenterGeneration += 1
+        touch.setCanvas(width: newGrid.width, height: newGrid.height)
+        relayout()
+    }
+
+    func startPresenting() {
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(present))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stopPresenting() {
+        link?.invalidate()
+        link = nil
+    }
+
+    /// The app lock is up: no new frames reach the screen (and no blits run) until it opens.
+    var paused = false {
+        didSet { link?.isPaused = paused }
+    }
+
+    @objc private func present() {
+        guard !blitInFlight, !paused else { return }
+        blitInFlight = true
+        let presenter = self.presenter
+        let generation = presenterGeneration
+        let engine = controller.engine
+        let controller = self.controller
+        controller.queue.async { [weak self] in
+            let frame = presenter.blit(from: engine)
+            let first = frame == nil ? nil : controller.takeFirstPicture()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.blitLanded(frame, generation: generation)
+                    if let first { controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
+                }
+            }
+        }
+    }
+
+    private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int) {
+        blitInFlight = false
+        guard generation == presenterGeneration, let frame else { return }
+        contentLayer.contents = frame.surface
+        let flippedUS = SurfacePresenter.uptimeUS()
+        controller.recordPresent(blitUS: frame.blitUS,
+                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0)
+        if !frame.captureTimestampsUS.isEmpty {
+            controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
+        }
+    }
+
+    // MARK: - Geometry
+
+    private var screenScale: CGFloat { window?.screen.scale ?? traitCollection.displayScale }
+
+    /// The pointer the picture follows: this device's while it is fresh, else the host's.
+    private var pointer: (x: Int, y: Int) {
+        if localCursorActive, let localCursor { return localCursor }
+        return (controller.cursorX, controller.cursorY)
+    }
+
+    /// The Mac screen in Mac points (the cover's 1:1 picture).
+    private var macSize: CGSize {
+        CoverWindow.macSize(gridWidth: grid.width, gridHeight: grid.height, fullWidth: nil,
+                            canvasPxPerMacPt: canvasPxPerMacPt)
+    }
+
+    /// The picture's frame in view points for the current presentation.
+    var pictureFrame: CGRect {
+        guard bounds.width > 0, grid.width > 0 else { return .zero }
+        switch presentation {
+        case .fit:
+            var frame = PictureFit.zoomed(canvasWidth: grid.width, canvasHeight: grid.height, in: bounds.size,
+                                          screenScale: screenScale, zoom: zoom, pan: pan).frame
+            frame.origin.y -= keyboardLift
+            return frame
+        case let .follow(z):
+            let p = pointer
+            let centring = PictureFit.pan(centring: CGFloat(p.x), CGFloat(p.y), canvasWidth: grid.width,
+                                          canvasHeight: grid.height, in: bounds.size, screenScale: screenScale,
+                                          zoom: z)
+            return PictureFit.zoomed(canvasWidth: grid.width, canvasHeight: grid.height, in: bounds.size,
+                                     screenScale: screenScale, zoom: z, pan: centring).frame
+        case let .coverDialog(origin, _):
+            return CoverWindow.pictureFrame(mac: macSize, origin: origin, screenScale: screenScale)
+        }
+    }
+
+    private func relayout() {
+        layoutContent()
+        updateCursorLayer()
+        reportPresentedScale()
+        updateAccessibilityValue()
+    }
+
+    private func layoutContent() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        clampPan()
+        let frame = pictureFrame
+        contentLayer.frame = frame
+        // Nearest when one received pixel is a whole number of screen pixels; smooth otherwise.
+        let perPixel = frame.width * screenScale / CGFloat(max(1, grid.width))
+        contentLayer.magnificationFilter = abs(perPixel - perPixel.rounded()) < 0.001 ? .nearest : .linear
+    }
+
+    /// A zoomed picture can't be dragged off the view.
+    private func clampPan() {
+        guard case .fit = presentation, grid.width > 0, bounds.width > 0 else { return }
+        pan = PictureFit.zoomed(canvasWidth: grid.width, canvasHeight: grid.height, in: bounds.size,
+                                screenScale: screenScale, zoom: zoom, pan: pan).pan
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        relayout()
+        noteSizeMaybeSettled()
+    }
+
+    /// Settled = unchanged for half a second (a rotation, a hinge or a Stage Manager drag runs through many sizes).
+    private func noteSizeMaybeSettled() {
+        guard bounds.width > 0, bounds.size != lastSettledSize else { return }
+        settleWork?.cancel()
+        let size = bounds.size
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.bounds.size == size, size != self.lastSettledSize else { return }
+                self.lastSettledSize = size
+                self.onSizeSettled?(size)
+            }
+        }
+        settleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + LayoutTransition.settleDelay, execute: work)
+    }
+
+    /// Displayed ÷ received pixels, capped at 100 % (§3.5 QUALITY).
+    private func reportPresentedScale() {
+        let pct = PictureFit.presentedScalePct(picture: pictureFrame, screenScale: screenScale, canvasWidth: grid.width)
+        guard pct > 0 else { return }
+        controller.updatePresentedScale(pct)
+    }
+
+    /// The simulator's UI tests read the picture and the pointer here.
+    private func updateAccessibilityValue() {
+        #if targetEnvironment(simulator)
+        let p = pointer
+        accessibilityValue = "picture \(grid.width)x\(grid.height); pointer \(p.x),\(p.y)"
+        #endif
+    }
+
+    // MARK: - On-screen keyboard
+
+    @objc private func keyboardFrameChanged(_ note: Notification) {
+        var inset: CGFloat = 0
+        if note.name != UIResponder.keyboardWillHideNotification,
+           let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect, let window {
+            let frame = convert(window.convert(end, from: window.screen.coordinateSpace), from: window)
+            inset = max(0, bounds.maxY - max(frame.minY, bounds.minY))
+            if frame.width < bounds.width / 2 { inset = 0 } // a floating keyboard covers little
+        }
+        let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+        keyboardInset = inset
+        updateKeyboardLift(animated: duration)
+    }
+
+    /// Lift the fitted picture just enough that the pointer sits above the keyboard, and never more than the keyboard
+    /// is tall. (Follow Pointer already keeps the pointer in view; the cover keeps its own place.)
+    private func updateKeyboardLift(animated duration: Double = 0.2) {
+        var lift: CGFloat = 0
+        if case .fit = presentation, keyboardInset > 0, grid.height > 0 {
+            let saved = keyboardLift
+            keyboardLift = 0
+            let frame = pictureFrame
+            keyboardLift = saved
+            let pointerY = frame.minY + CGFloat(pointer.y) / CGFloat(grid.height) * frame.height
+            let visibleBottom = bounds.height - keyboardInset - 56
+            lift = min(max(0, keyboardInset - KeyBar.height), max(0, pointerY - visibleBottom))
+        }
+        guard lift != keyboardLift else { return }
+        keyboardLift = lift
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        let frame = pictureFrame
+        contentLayer.actions = ["contents": NSNull()] // animate this one move
+        contentLayer.frame = frame
+        CATransaction.commit()
+        contentLayer.actions = Self.noActions
+    }
+
+    func resetZoom() {
+        zoom = 1
+        pan = .zero
+        relayout()
+    }
+
+    // MARK: - Cursor (metadata, §5)
+
+    private var localCursorActive: Bool {
+        localCursor != nil && CACurrentMediaTime() - localCursorAt < Self.localCursorHold
+    }
+
+    /// This device moved the pointer (the picture's touch, or the trackpad deck): draw it there now.
+    func showLocalPointer(x: Int, y: Int) {
+        localCursor = (x, y)
+        let at = CACurrentMediaTime()
+        localCursorAt = at
+        cursorMoved()
+        if keyboardInset > 0 { updateKeyboardLift() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.localCursorHold) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.localCursorAt == at else { return }
+                self.cursorMoved()
+            }
+        }
+    }
+
+    private func cursorMoved() {
+        if case .follow = presentation { layoutContent() }
+        updateCursorLayer()
+        updateAccessibilityValue()
+    }
+
+    private func updateCursorLayer() {
+        let local = localCursorActive ? localCursor : nil
+        guard controller.cursorVisible || local != nil, let image = controller.cursorImage,
+              grid.width > 0, contentLayer.bounds.width > 0 else {
+            cursorLayer.isHidden = true
+            return
+        }
+        // Canvas pixels scale by `k` into the content layer; the pointer keeps its own size in points whatever the
+        // picture's zoom.
+        let k = contentLayer.bounds.width / CGFloat(grid.width)
+        let p = 1 / max(controller.cursorScale, 1) // image pixels → view points
+        let x = CGFloat(local?.x ?? controller.cursorX), y = CGFloat(local?.y ?? controller.cursorY)
+        cursorLayer.contents = image
+        cursorLayer.magnificationFilter = controller.cursorScale == screenScale ? .nearest : .linear
+        cursorLayer.frame = CGRect(x: x * k - controller.cursorHotspot.x * p, y: y * k - controller.cursorHotspot.y * p,
+                                   width: CGFloat(image.width) * p, height: CGFloat(image.height) * p)
+        cursorLayer.isHidden = false
+    }
+
+    // MARK: - Input mapping
+
+    private func canvasPoint(_ p: CGPoint, clamp: Bool = false) -> (Int, Int)? {
+        touch.point(p, picture: pictureFrame, clamp: clamp)
+    }
+
+    private func inDeadBand(_ p: CGPoint) -> Bool { deadBand?.contains(p) ?? false }
+
+    private func send(_ kind: UInt8, _ p: (Int, Int), a: Int = 0, b: Int = 0) {
+        if kind <= InputKind.buttonUp { showLocalPointer(x: p.0, y: p.1) }
+        sink.sendInput(kind: kind, x: p.0, y: p.1, a: a, b: b)
+    }
+
+    /// Canvas pixels per view point (the click counter's slop and the scroll's scale).
+    private var pixelsPerPoint: CGFloat { CGFloat(grid.width) / max(1, pictureFrame.width) }
+
+    private var isCover: Bool { if case .coverDialog = presentation { true } else { false } }
+    private var coverVertical: Bool { if case let .coverDialog(_, v) = presentation { v } else { false } }
+
+    // MARK: - Gestures (touch)
+
+    private let pinch = UIPinchGestureRecognizer()
+    private let onePan = UIPanGestureRecognizer()
+    private let twoFingerPan = UIPanGestureRecognizer()
+    private let hold = UILongPressGestureRecognizer()
+    private var twoFingerMode: TwoFingerMode = .undecided
+    private enum TwoFingerMode { case undecided, scroll, zoom, moveCover }
+    private var lastTranslation = CGPoint.zero
+    private var pinchStartZoom: CGFloat = 1
+    private var pinchAnchor = CGPoint.zero
+    /// One finger, on the cover in Free: drags on the Mac.
+    private var coverDragging = false
+    private var holding = false
+
+    private func installGestures() {
+        let direct = [NSNumber(value: UITouch.TouchType.direct.rawValue),
+                      NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+
+        hold.addTarget(self, action: #selector(held(_:)))
+        hold.allowedTouchTypes = direct
+        hold.minimumPressDuration = 0.5
+        hold.allowableMovement = 10
+        hold.delegate = self
+        addGestureRecognizer(hold)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        tap.allowedTouchTypes = direct
+        tap.delegate = self
+        addGestureRecognizer(tap)
+
+        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped(_:)))
+        twoFingerTap.allowedTouchTypes = direct
+        twoFingerTap.numberOfTouchesRequired = 2
+        twoFingerTap.delegate = self
+        addGestureRecognizer(twoFingerTap)
+
+        onePan.addTarget(self, action: #selector(onePanned(_:)))
+        onePan.allowedTouchTypes = direct
+        onePan.maximumNumberOfTouches = 1
+        onePan.delegate = self
+        addGestureRecognizer(onePan)
+
+        twoFingerPan.addTarget(self, action: #selector(twoFingerPanned(_:)))
+        twoFingerPan.allowedTouchTypes = direct
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.delegate = self
+        addGestureRecognizer(twoFingerPan)
+
+        pinch.addTarget(self, action: #selector(pinched(_:)))
+        pinch.allowedTouchTypes = direct
+        pinch.delegate = self
+        addGestureRecognizer(pinch)
+
+        for (direction, swipe) in [(UISwipeGestureRecognizer.Direction.up, DirectTouchEngine.Swipe.up),
+                                   (.down, .down), (.left, .left), (.right, .right)] {
+            let g = UISwipeGestureRecognizer(target: self, action: #selector(threeFingerSwiped(_:)))
+            g.direction = direction
+            g.numberOfTouchesRequired = 3
+            g.allowedTouchTypes = direct
+            g.delegate = self
+            g.name = "\(swipe)"
+            addGestureRecognizer(g)
+        }
+
+        // A trackpad's or mouse's scrolling (no touches: scroll events only).
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+        scroll.allowedScrollTypesMask = .all
+        scroll.allowedTouchTypes = []
+        addGestureRecognizer(scroll)
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+        addGestureRecognizer(hover)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        !inDeadBand(touch.location(in: self))
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === pinch && other === twoFingerPan) || (g === twoFingerPan && other === pinch)
+            // A held finger that then moves is a drag: the hold keeps it, the scroll pan never starts.
+            || (g === hold && other === onePan) || (g === onePan && other === hold)
+    }
+
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        if g === pinch, case .fit = presentation { return true }
+        if g === pinch { return false }
+        return true
+    }
+
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        guard g.state == .ended, let p = canvasPoint(g.location(in: self)) else { return }
+        claimKeyboardFocus()
+        onTouchedPicture?()
+        touch.click(at: p, button: 0, time: CACurrentMediaTime(), slop: 24 * pixelsPerPoint)
+    }
+
+    @objc private func twoFingerTapped(_ g: UITapGestureRecognizer) {
+        guard g.state == .ended, let p = canvasPoint(g.location(in: self)) else { return }
+        touch.click(at: p, button: 1, time: CACurrentMediaTime(), slop: 24 * pixelsPerPoint)
+    }
+
+    /// Touch and hold: lifting without moving is a right click; moving drags with the button held.
+    @objc private func held(_ g: UILongPressGestureRecognizer) {
+        let here = g.location(in: self)
+        switch g.state {
+        case .began:
+            guard let p = canvasPoint(here) else { return }
+            claimKeyboardFocus()
+            holding = true
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            touch.holdBegan(at: p)
+        case .changed:
+            guard holding, let p = canvasPoint(here, clamp: true) else { return }
+            touch.holdMoved(to: p)
+        case .ended:
+            guard holding else { return }
+            holding = false
+            touch.holdEnded(at: canvasPoint(here, clamp: true), time: CACurrentMediaTime(), slop: 24 * pixelsPerPoint)
+        case .cancelled, .failed:
+            guard holding else { return }
+            holding = false
+            touch.holdCancelled()
+        default:
+            break
+        }
+    }
+
+    /// One finger: scrolls the Mac (content following the finger); on the cover, Vertical moves the picture and Free
+    /// drags on the Mac. A swipe in from the picture's top or bottom edge puts the pointer at that edge.
+    @objc private func onePanned(_ g: UIPanGestureRecognizer) {
+        guard !holding else { return }
+        let here = g.location(in: self)
+        let t = g.translation(in: self)
+        switch g.state {
+        case .began:
+            lastTranslation = t
+            let start = CGPoint(x: here.x - t.x, y: here.y - t.y)
+            if isCover {
+                if !coverVertical, let s = canvasPoint(start, clamp: true), let p = canvasPoint(here, clamp: true) {
+                    coverDragging = true
+                    touch.beginDrag(at: s, now: p)
+                }
+                return
+            }
+            if edgeSwipe(from: start, translation: t) { return }
+            guard let p = canvasPoint(start, clamp: true) else { return }
+            touch.beginScroll(at: p)
+            scrollBy(dx: t.x, dy: t.y)
+        case .changed:
+            let d = CGPoint(x: t.x - lastTranslation.x, y: t.y - lastTranslation.y)
+            lastTranslation = t
+            if isCover {
+                if coverDragging, let p = canvasPoint(here, clamp: true) {
+                    touch.dragMoved(to: p)
+                } else if coverVertical {
+                    moveCover(by: CGPoint(x: 0, y: d.y))
+                }
+                return
+            }
+            scrollBy(dx: d.x, dy: d.y)
+        case .ended, .cancelled, .failed:
+            if coverDragging {
+                coverDragging = false
+                touch.endDrag(at: canvasPoint(here, clamp: true))
+            }
+            touch.resetScroll()
+        default:
+            break
+        }
+    }
+
+    /// Scroll by a view-point delta: the engine takes picture pixels.
+    private func scrollBy(dx: CGFloat, dy: CGFloat) {
+        touch.scroll(dx: dx * pixelsPerPoint, dy: dy * pixelsPerPoint)
+    }
+
+    /// A one-finger swipe that starts within 16 pt of the picture's top or bottom edge, heading inwards.
+    private func edgeSwipe(from start: CGPoint, translation t: CGPoint) -> Bool {
+        let frame = pictureFrame.intersection(bounds)
+        guard !frame.isNull, abs(t.y) > abs(t.x) else { return false }
+        let top = start.y - frame.minY < 16 && t.y > 0
+        let bottom = frame.maxY - start.y < 16 && t.y < 0
+        guard top || bottom, let p = canvasPoint(start, clamp: true) else { return false }
+        touch.pointerToEdge(x: p.0, top: top)
+        return true
+    }
+
+    /// Two fingers: in `.fit`, a pinch zooms this view and a zoomed picture pans; otherwise they scroll the Mac. On the
+    /// cover in Free, two fingers move the picture.
+    @objc private func twoFingerPanned(_ g: UIPanGestureRecognizer) {
+        let t = g.translation(in: self)
+        switch g.state {
+        case .began:
+            lastTranslation = t
+            if isCover {
+                twoFingerMode = coverVertical ? .undecided : .moveCover
+            } else if let p = canvasPoint(g.location(in: self), clamp: true) {
+                touch.beginScroll(at: p)
+            }
+        case .changed:
+            let d = CGPoint(x: t.x - lastTranslation.x, y: t.y - lastTranslation.y)
+            if twoFingerMode == .undecided, !isCover, hypot(t.x, t.y) > 12 {
+                twoFingerMode = zoom > 1 ? .zoom : .scroll
+            }
+            switch twoFingerMode {
+            case .scroll:
+                scrollBy(dx: d.x, dy: d.y)
+            case .zoom:
+                pan.x += d.x
+                pan.y += d.y
+                relayout()
+            case .moveCover:
+                moveCover(by: d)
+            case .undecided:
+                return // don't consume the translation until decided
+            }
+            lastTranslation = t
+        default:
+            touch.resetScroll()
+            if pinch.state != .changed && pinch.state != .began { twoFingerMode = .undecided }
+        }
+    }
+
+    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
+        switch g.state {
+        case .began:
+            pinchStartZoom = zoom
+            pinchAnchor = g.location(in: self)
+        case .changed:
+            if twoFingerMode == .undecided, abs(g.scale - 1) > 0.08 { twoFingerMode = .zoom }
+            guard twoFingerMode == .zoom else { return }
+            // Zoom about the pinch's centre: the picture point under it stays put.
+            let newZoom = min(Self.maxZoom, max(1, pinchStartZoom * g.scale))
+            let center = CGPoint(x: bounds.midX + pan.x, y: bounds.midY + pan.y)
+            let ratio = newZoom / zoom
+            pan.x = pinchAnchor.x - bounds.midX - (pinchAnchor.x - center.x) * ratio
+            pan.y = pinchAnchor.y - bounds.midY - (pinchAnchor.y - center.y) * ratio
+            zoom = newZoom
+            relayout()
+        default:
+            reportPresentedScale()
+            if twoFingerPan.state != .changed && twoFingerPan.state != .began { twoFingerMode = .undecided }
+        }
+    }
+
+    @objc private func threeFingerSwiped(_ g: UISwipeGestureRecognizer) {
+        guard g.state == .ended else { return }
+        switch g.direction {
+        case .up: touch.threeFingerSwipe(.up)
+        case .down: touch.threeFingerSwipe(.down)
+        case .left: touch.threeFingerSwipe(.left)
+        case .right: touch.threeFingerSwipe(.right)
+        default: break
+        }
+    }
+
+    /// The cover's picture follows the finger: the Mac point at the display's top-left moves the other way, clamped
+    /// (Vertical: up and down only, the last rows tappable; Free: anywhere on the Mac screen).
+    private func moveCover(by d: CGPoint) {
+        guard case let .coverDialog(origin, vertical) = presentation else { return }
+        let mac = macSize
+        let moved = CGPoint(x: origin.x - d.x, y: origin.y - d.y)
+        let next = vertical
+            ? CoverWindow.verticalClamp(moved, mac: mac, display: bounds.size,
+                                        touchable: coverTouchable.isEmpty ? bounds : coverTouchable,
+                                        keyboardTop: coverKeyboardTop)
+            : CoverWindow.clamp(moved, mac: mac, display: bounds.size)
+        guard next != origin else { return }
+        presentation = .coverDialog(origin: next, vertical: vertical)
+        onCoverOriginChanged?(next)
+    }
+
+    // MARK: - Pointer (trackpad, mouse)
+
+    @objc private func scrolled(_ g: UIPanGestureRecognizer) {
+        let t = g.translation(in: self)
+        switch g.state {
+        case .began:
+            lastTranslation = t
+            if let p = canvasPoint(g.location(in: self), clamp: true) { touch.beginScroll(at: p) }
+        case .changed:
+            scrollBy(dx: t.x - lastTranslation.x, dy: t.y - lastTranslation.y)
+            lastTranslation = t
+        default:
+            touch.resetScroll()
+        }
+    }
+
+    @objc private func hovered(_ g: UIHoverGestureRecognizer) {
+        guard g.state == .began || g.state == .changed, let p = canvasPoint(g.location(in: self)) else { return }
+        send(InputKind.move, p)
+    }
+
+    /// The buttons a pointer touch pressed: down at begin, up at end, like a Mac's mouse (gestures ignore pointer
+    /// touches).
+    private var pointerButtons: [ObjectIdentifier: (button: Int, clicks: Int)] = [:]
+
+    private func button(for event: UIEvent?) -> Int {
+        guard let mask = event?.buttonMask else { return 0 }
+        if mask.contains(.secondary) { return 1 }
+        if mask.contains(.button(3)) { return 2 }
+        return 0
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches where touch.type == .indirectPointer {
+            guard let p = canvasPoint(touch.location(in: self)) else { continue }
+            claimKeyboardFocus()
+            let b = button(for: event)
+            let count = clicks.press(at: CGPoint(x: p.0, y: p.1), button: b, time: touch.timestamp,
+                                     slop: 6 * pixelsPerPoint)
+            pointerButtons[ObjectIdentifier(touch)] = (b, count)
+            send(InputKind.move, p)
+            send(InputKind.buttonDown, p, a: count, b: b)
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches where touch.type == .indirectPointer {
+            guard pointerButtons[ObjectIdentifier(touch)] != nil,
+                  let p = canvasPoint(touch.location(in: self), clamp: true) else { continue }
+            send(InputKind.move, p)
+        }
+        super.touchesMoved(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endPointerTouches(touches)
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endPointerTouches(touches)
+        super.touchesCancelled(touches, with: event)
+    }
+
+    private func endPointerTouches(_ touches: Set<UITouch>) {
+        for touch in touches where touch.type == .indirectPointer {
+            guard let pressed = pointerButtons.removeValue(forKey: ObjectIdentifier(touch)),
+                  let p = canvasPoint(touch.location(in: self), clamp: true) else { continue }
+            send(InputKind.buttonUp, p, a: pressed.clicks, b: pressed.button)
+        }
+    }
+
+    // MARK: - Keyboard
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    /// Hardware keys come to whichever of this view and the on-screen keyboard's proxy is first responder; touching
+    /// the picture takes it back unless the on-screen keyboard is up.
+    private func claimKeyboardFocus() {
+        if !keyboard.isFirstResponder && !isFirstResponder { becomeFirstResponder() }
+    }
+
+    /// The on-screen keyboard: up (the proxy takes the keys) or down (this view does).
+    func setSoftwareKeyboard(_ shown: Bool) {
+        if shown {
+            if !keyboard.isFirstResponder { keyboard.becomeFirstResponder() }
+        } else if keyboard.isFirstResponder {
+            becomeFirstResponder()
+        }
+    }
+
+    var softwareKeyboardShown: Bool { keyboard.isFirstResponder }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { becomeFirstResponder() }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !handle(presses, down: true) { super.pressesBegan(presses, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !handle(presses, down: false) { super.pressesEnded(presses, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !handle(presses, down: false) { super.pressesCancelled(presses, with: event) }
+    }
+
+    /// Hardware key presses → INPUT 5/6. True if any were the host's.
+    @discardableResult
+    private func handle(_ presses: Set<UIPress>, down: Bool) -> Bool {
+        var handled = false
+        for press in presses {
+            guard let key = press.key else { continue }
+            let usage = key.keyCode.rawValue
+            if down {
+                guard let mapped = HIDKeyMap.key(usage: usage) else { continue }
+                heldKeys[usage] = mapped.code
+                let flags = KeyModifiers.forwarded(UInt(key.modifierFlags.rawValue)) | mapped.flags
+                sendKey(mapped.code, down: true, flags: flags)
+            } else {
+                // Up for whatever went down, even if the modifiers changed.
+                guard let code = heldKeys.removeValue(forKey: usage) else { continue }
+                let flags = KeyModifiers.forwarded(UInt(key.modifierFlags.rawValue))
+                    | (HIDKeyMap.key(usage: usage)?.flags ?? 0)
+                sendKey(code, down: false, flags: flags)
+            }
+            handled = true
+        }
+        return handled
+    }
+
+    private func sendKey(_ code: UInt16, down: Bool, flags: UInt32) {
+        sink.sendInput(kind: down ? InputKind.keyDown : InputKind.keyUp, x: Int(code), y: 0,
+                       a: Int(Int32(bitPattern: flags)), b: 0)
+    }
+
+    /// Lift every key and button still held (the view is going away, the layout changed, or the app is leaving the
+    /// foreground): the host would hold them otherwise.
+    func releaseHeldInput() {
+        for (_, code) in heldKeys { sendKey(code, down: false, flags: 0) }
+        heldKeys.removeAll()
+        keyboard.releaseHeldKeys()
+        touch.releaseAll()
+        holding = false
+        coverDragging = false
+        for (_, pressed) in pointerButtons {
+            let p = pointer
+            send(InputKind.buttonUp, (p.x, p.y), a: pressed.clicks, b: pressed.button)
+        }
+        pointerButtons.removeAll()
+    }
+}
+
+extension CanvasView: UIPointerInteractionDelegate {
+    /// The host draws the pointer (cursor metadata): hide the device's own over the picture.
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        .hidden()
+    }
+}

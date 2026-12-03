@@ -1,0 +1,11 @@
+// Updates through Sparkle for the Mac apps (G14).
+//
+// The Mac apps reuse upstream's Info.plist keys (SUFeedURL = $(GLASSACT_UPDATE_FEED_URL), SUPublicEDKey =
+// $(GLASSACT_SPARKLE_PUBLIC_KEY)), so these variables carry OUR values. Never reuse upstream's feed or key.
+// Each app reads its own appcast from darko-display's newest release: darkohost-appcast.xml / darkoviewer-appcast.xml.
+// (`https:/$()/` because `//` starts a comment in an xcconfig.)
+GLASSACT_UPDATE_FEED_URL = https:/$()/github.com/kmedved/darko-display/releases/latest/download/$(TARGET_NAME:lower)-appcast.xml
+
+// The EdDSA public key updates are signed with (Sparkle's generate_keys). Empty: the apps never check for updates
+// (upstream's AppUpdater turns Sparkle off without a key). Set it once darko-display publishes signed builds.
+GLASSACT_SPARKLE_PUBLIC_KEY =

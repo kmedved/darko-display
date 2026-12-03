@@ -46,13 +46,10 @@
   - **Security hardening required before any internet exposure:**
     - Fix `QUICTransport.swift:1217` (host currently follows a packet's source address before authenticating it).
     - Pair locally once; publish host P-256 key IDs in private CloudKit for explicit pinning; set Host `New Viewers` policy to `Don't Allow` on remote paths (disable remote password auth from unknown keys).
-- **Recommended Milestone 2 Zero-VPN Stack (Option B — Astra Max & Neon recommendation; Option A kept as lean fallback):**
-  - **Recommended — Option B (`Pion ICE v4.4.10` + tiny free-tier Cloudflare Worker WebSocket signaling + Cloudflare Realtime TURN UDP/TLS-443):**
-    - Delivers real Chrome Remote Desktop–class reachability: supports TURN over **UDP, TCP, and TLS on port 443** (crucial on locked-down hotel/airport/corporate Wi-Fi that blocks UDP/VPNs) and deterministic **<1 s** connect signaling (vs. Apple's documented indeterminate CloudKit sync timing).
-    - Zero VPS to maintain (tiny ~150-line Cloudflare Worker + Durable Object on the free tier), while **CloudKit** still syncs the host directory + pinned P-256 key IDs across devices.
-    - Trade-off: adds a Go XCFramework to the Milestone 2 build (not needed in Milestone 1).
-  - **Lean alternative — Option A (Fable 5.2 Max recommendation: `libjuice` C + CloudKit signaling + Cloudflare TURN UDP):**
-    - Zero hosted Worker, tiny C library (MPL-2.0, no Go runtime), Apple-ID-only signaling—but **UDP-only** and ~3–8 s connect latency. Worth considering only if an afternoon real-network probe shows UDP is never blocked on your travel networks.
+- **Locked Milestone 2 Zero-VPN Stack — Option B (`Pion ICE v4.4.10` + tiny free-tier Cloudflare Worker WebSocket signaling + Cloudflare Realtime TURN UDP/TLS-443):**
+  - Delivers real Chrome Remote Desktop–class reachability: supports TURN over **UDP, TCP, and TLS on port 443** (crucial on locked-down hotel/airport/corporate Wi-Fi that blocks UDP/VPNs) and deterministic **<1 s** connect signaling (vs. Apple's documented indeterminate CloudKit sync timing).
+  - Zero VPS to maintain (tiny ~150-line Cloudflare Worker + Durable Object on the free tier), while **CloudKit** still syncs the host directory + pinned P-256 key IDs across devices.
+  - Trade-off: adds a Go XCFramework to the Milestone 2 build (not needed in Milestone 1). *(Kept in reserve only as fallback: Option A `libjuice` C + CloudKit signaling + UDP-only TURN.)*
 
 ### 2.3 Strict Lossless vs. Hybrid vs. Compressed Modes (Resolved via Source Verification)
 Upstream's `video: false` alone is **not** strictly lossless: `HostEngine.swift` still permits a **quality-90 lossy WebP first paint**, and `HostController.swift` can independently **halve capture resolution** under load.
@@ -95,7 +92,7 @@ Upstream's `video: false` alone is **not** strictly lossless: `HostEngine.swift`
 
 ### Milestone 2 — Zero-VPN Internet Access + Productivity Extras
 1. **Swift `PacketTransport` seam** beneath `glassact-quic` + fix `QUICTransport.swift:1217` pre-auth address update.
-2. **Zero-VPN NAT traversal + Cloudflare TURN** (Option B: `Pion ICE` + Cloudflare Worker WebSocket + Cloudflare TURN UDP/TLS-443, or Option A fallback; `max_packet = 1200` on relayed paths; Direct vs. Relayed indicator; clean reconnect on Wi-Fi↔cellular handoff).
+2. **Zero-VPN NAT traversal + Cloudflare TURN** (**Option B — locked:** `Pion ICE v4.4.10` + Cloudflare Worker WebSocket + Cloudflare TURN UDP/TLS-443; `max_packet = 1200` on relayed paths; Direct vs. Relayed indicator; clean reconnect on Wi-Fi↔cellular handoff).
 3. **Mac Auto-Unlock** (Duo Desktop's local-Keychain lock-screen password autofill, gated strictly behind Face ID/Touch ID lock; rate-limited retries).
 4. **Multi-monitor overview thumbnails & pointer edge-crossing** (cleanly ported onto reserved wire range).
 5. **Full Per-Window `Aa` resizing** (Sill-style Accessibility window resize onto virtual display with guaranteed frame/display restoration on exit).

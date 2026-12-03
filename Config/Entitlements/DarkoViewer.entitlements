@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Darko Viewer with a team (UI blueprint §3.3, G13, G14). -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- Sparkle's installer services, as upstream's Viewer. -->
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER)-spks</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER)-spki</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	</array>
+	<!-- CloudKit host directory: iCloud.$(DARKO_BUNDLE_PREFIX), private database. -->
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>$(DARKO_CLOUDKIT_CONTAINER)</string>
+	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudKit</string>
+	</array>
+	<!-- Production for Release (Developer ID requires it), Development for Debug (Config/Project.xcconfig). -->
+	<key>com.apple.developer.icloud-container-environment</key>
+	<string>$(DARKO_ICLOUD_CONTAINER_ENVIRONMENT)</string>
+	<!-- CKSyncEngine pushes. The macOS key name (iOS uses aps-environment). -->
+	<key>com.apple.developer.aps-environment</key>
+	<string>$(DARKO_MAC_APS_ENVIRONMENT)</string>
+</dict>
+</plist>

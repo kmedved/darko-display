@@ -1,0 +1,97 @@
+// DarkoEngine — Compressed mode's video bitrate ceiling, as a decorator on Glass Act's encoder seam
+// (engine blueprint §4e). No engine edit: the Host app's encoder factory passes every encoder through
+// `DarkoHostSession.wrapEncoder`, which returns one of these.
+
+#if os(macOS)
+public import GlassActCore
+
+/// Any `VideoRegionEncoder`, with the engine's bitrate cap clamped to a ceiling.
+///
+/// While `ceilingBitsPerSecond` is set, `setBitrateCap(c)` reaches the wrapped encoder as
+/// `min(c ?? .max, ceiling)`; while it is nil, the engine's cap passes as it is. Every other call is forwarded
+/// unchanged (each one is a protocol requirement, so the wrapped encoder's own implementations run, not the
+/// protocol's defaults), and the engine's rate controller, quality loop and pacing see the encoder they made.
+///
+/// Engine queue only, like every `VideoRegionEncoder` (the seam's threading contract). The session changes the
+/// ceiling live when a `FIDELITY_SET` arrives; the new cap reaches a running encoder at once.
+public final class BitrateCeilingEncoder: VideoRegionEncoder {
+    /// The encoder every call goes to.
+    public let inner: any VideoRegionEncoder
+
+    /// The ceiling in bits per second (Compressed mode's `maxVideoKbps × 1000`); nil: none.
+    public var ceilingBitsPerSecond: Int? {
+        didSet {
+            // A running encoder, or one given a cap already (lifting the ceiling must lift the clamp it applied).
+            guard ceilingBitsPerSecond != oldValue, started || pushed else { return }
+            push()
+        }
+    }
+
+    /// The engine's last `setBitrateCap` argument (nil: none asked for, or "no cap").
+    public private(set) var requestedCap: Int?
+    /// What the wrapped encoder was last given (`clamp(requestedCap, ceiling)`).
+    public private(set) var appliedCap: Int?
+    private var started = false
+    private var pushed = false
+
+    public init(wrapping inner: any VideoRegionEncoder, ceilingBitsPerSecond: Int? = nil) {
+        self.inner = inner
+        self.ceilingBitsPerSecond = ceilingBitsPerSecond
+    }
+
+    /// `min(requested ?? .max, ceiling)` with a ceiling (at least 1 bit/s), the request as it is without one.
+    public static func clamp(requested: Int?, ceiling: Int?) -> Int? {
+        guard let ceiling else { return requested }
+        return min(requested ?? .max, max(ceiling, 1))
+    }
+
+    private func push() {
+        let cap = Self.clamp(requested: requestedCap, ceiling: ceilingBitsPerSecond)
+        appliedCap = cap
+        pushed = true
+        inner.setBitrateCap(cap)
+    }
+
+    // MARK: VideoRegionEncoder
+
+    public var codecID: UInt8 { inner.codecID }
+
+    public func start(width: Int, height: Int,
+                      onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool {
+        let ok = inner.start(width: width, height: height, onFrame: onFrame)
+        started = ok
+        // The engine may never ask for a cap (a fast link): the ceiling holds from the region's first frame.
+        if ok, ceilingBitsPerSecond != nil { push() }
+        return ok
+    }
+
+    public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+        inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+    }
+
+    public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64,
+                       changed: UnsafeBufferPointer<UInt8>?) {
+        inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS, changed: changed)
+    }
+
+    public func setQualityLevel(_ level: Int) { inner.setQualityLevel(level) }
+
+    public func setBitrateCap(_ bitsPerSecond: Int?) {
+        requestedCap = bitsPerSecond
+        push()
+    }
+
+    public func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp) }
+
+    public func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
+
+    public func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }
+
+    public var maxPendingFrames: Int { inner.maxPendingFrames }
+
+    public func stop() {
+        started = false
+        inner.stop()
+    }
+}
+#endif

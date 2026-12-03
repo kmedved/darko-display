@@ -1,0 +1,48 @@
+// Darko Display (iOS 27, iPhone + iPhone Duo + iPad): Apps/iOS plus two vendor/glassact/Apps/iPad leaf files
+// (UI blueprint §3.1–§3.4). Target-level settings; Config/Project.xcconfig is the project level.
+
+PRODUCT_NAME = DarkoDisplay
+PRODUCT_BUNDLE_IDENTIFIER = $(DARKO_BUNDLE_PREFIX).ios
+IPHONEOS_DEPLOYMENT_TARGET = 27.0
+// iPhone (incl. iPhone Duo) and iPad.
+TARGETED_DEVICE_FAMILY = 1,2
+SUPPORTS_MACCATALYST = NO
+SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO
+SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO
+
+// Our own plist: Bonjour _glassact._udp, UIBackgroundModes remote-notification (CKSyncEngine pushes),
+// GlassActCommit. Everything Xcode can set by build setting is set here instead.
+INFOPLIST_FILE = Apps/iOS/Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = Darko
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities
+INFOPLIST_KEY_NSHumanReadableCopyright = Copyright © 2026 Konstantin Medvedovsky. MIT License. Based on Glass Act, Copyright © 2026 Brian Lopez.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = Darko finds Macs sharing their screens on your local network, and connects to them.
+INFOPLIST_KEY_NSFaceIDUsageDescription = Darko uses Face ID to keep your Macs’ screens private until you unlock it.
+// G10: YES, unlike upstream's iPad plist. Glass Act's QUIC implements its own per-packet crypto
+// (rust/quic/src/crypto/{aes,gcm,hkdf,sha256}.rs). Answer App Store Connect's questionnaire as "standard encryption
+// algorithms"; once it issues an ITSEncryptionExportComplianceCode, add that key to Apps/iOS/Info.plist.
+INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = YES
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+// All four on iPad, which keeps the app eligible for iPad multitasking.
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+
+// G8: the glassact package adds the Rust library's -L for macOS only. build-rust --xcode writes
+// .build/rust/iphoneos/ and .build/rust/iphonesimulator/; DarkoDisplayTests sets the same path.
+LIBRARY_SEARCH_PATHS = $(inherited) $(SRCROOT)/vendor/glassact/.build/rust/$(PLATFORM_NAME)
+
+// iCloud/CloudKit + push with a team; an empty set without one. Never keychain-access-groups (G9).
+CODE_SIGN_ENTITLEMENTS = $(DARKO_ENTITLEMENTS)
+// CKSyncEngine's push environment (iOS key aps-environment, Config/Entitlements/DarkoDisplay.entitlements), as the Mac
+// Viewer's DARKO_MAC_APS_ENVIRONMENT (Config/Project.xcconfig): Debug uses the development profile's; Release is
+// signed manually with the App Store profile (Release CI, DARKO_PROFILE_DarkoDisplay), whose value is production.
+DARKO_APS_ENVIRONMENT = development
+DARKO_APS_ENVIRONMENT[config=Debug] = development
+DARKO_APS_ENVIRONMENT[config=Release] = production
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(DARKO_CLOUDKIT_CONDITION)

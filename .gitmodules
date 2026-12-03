@@ -1,3 +1,4 @@
 [submodule "vendor/glassact"]
 	path = vendor/glassact
-	url = https://github.com/brianmario/glassact.git
+	url = https://github.com/kmedved/glassact.git
+	branch = darko-v26.12.0

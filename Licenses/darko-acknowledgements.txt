@@ -1,0 +1,41 @@
+# darko-display
+https://github.com/kmedved/darko-display
+
+Darko Host, Darko Viewer and Darko Display are built on Glass Act (above), with code adapted from Duo Desktop and derived from Sill (below). The full license texts are also bundled in this app's Licenses folder.
+
+Copyright (c) 2026 Konstantin Medvedovsky
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+# Duo Desktop (8249be0)
+https://github.com/Stratechery/duo-desktop
+
+The iPhone and iPhone Duo picture fit, trackpad, keyboard, cover-screen, touch and app-lock code (Packages/DarkoKit, module DuoDerived, and the iOS app's DuoDerived folder) and the host directory's sync rules (Packages/DarkoKit, module DarkoSync) are adapted from Duo Desktop. Each adapted file names the Duo Desktop file it came from.
+
+Copyright (c) 2026 Ben Thompson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+# Sill (16a7d44)
+https://github.com/Saffsanity/sill
+
+Two darko-display packages are derived from Sill and modified by darko-display, and are licensed under the Apache License, Version 2.0:
+• Packages/SillDerived: the iPhone Duo posture reader and the Aa text-scale control.
+• Packages/DarkoAudio: the Mac's sound (capture, codec, wire and playout).
+Every file derived from Sill names the Sill file it came from, carries Sill's copyright notice and states the changes made to it. Sill ships no NOTICE file of its own. The full license text and each package's NOTICE are bundled in this app's Licenses folder (SillDerived-LICENSE.txt, SillDerived-NOTICE.txt, DarkoAudio-LICENSE.txt, DarkoAudio-NOTICE.txt).
+
+Copyright 2026 Noah Saffer
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use these files except in compliance with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.

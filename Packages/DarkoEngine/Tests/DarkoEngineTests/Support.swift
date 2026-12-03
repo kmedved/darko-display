@@ -1,0 +1,378 @@
+import Foundation
+import GlassActWire
+import GlassActCore
+import GlassActTransport
+import DarkoAudioWire
+import DarkoHostEngine
+import DarkoViewerEngine
+
+// MARK: - Randomness and frames (the shapes of vendor/glassact's CoreTests support)
+
+struct SplitMix64 {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// A tightly packed BGRA frame.
+struct TestFrame {
+    let width: Int
+    let height: Int
+    var bytes: [UInt8]
+
+    init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+        bytes = [UInt8](repeating: 0, count: width * height * 4)
+    }
+
+    mutating func fillRandom(_ rng: inout SplitMix64) {
+        for i in stride(from: 0, to: bytes.count, by: 8) {
+            var v = rng.next()
+            for j in i..<min(i + 8, bytes.count) {
+                bytes[j] = UInt8(truncatingIfNeeded: v)
+                v >>= 8
+            }
+        }
+    }
+
+    mutating func fillRect(x: Int, y: Int, w: Int, h: Int, _ rng: inout SplitMix64) {
+        for row in y..<min(y + h, height) {
+            var i = (row * width + x) * 4
+            let end = (row * width + min(x + w, width)) * 4
+            while i < end {
+                var v = rng.next()
+                for _ in 0..<8 where i < end {
+                    bytes[i] = UInt8(truncatingIfNeeded: v)
+                    v >>= 8
+                    i += 1
+                }
+            }
+        }
+    }
+
+    /// A vertical gradient: a lossy paint of it would differ from the lossless one.
+    mutating func fillGradient() {
+        for i in 0..<bytes.count {
+            bytes[i] = (i & 3) == 3 ? 0xFF : UInt8((i / (width * 4)) & 0xFF)
+        }
+    }
+
+    func encode(host: HostEngine, dirtyRects: [DirtyRect]?, nowUS: UInt64) {
+        bytes.withUnsafeBytes { raw in
+            host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: dirtyRects, captureTimestampUS: nowUS,
+                            nowUS: nowUS)
+        }
+    }
+}
+
+// MARK: - Video encoders
+
+/// The mock codec, recording the bitrate caps it is given.
+final class RecordingEncoder: VideoRegionEncoder {
+    let inner: MockVideoEncoder
+    private(set) var bitrateCaps: [Int?] = []
+
+    init(codecID: UInt8 = MockVideoEncoder.mockCodecID) {
+        inner = MockVideoEncoder(codecID: codecID)
+    }
+
+    var codecID: UInt8 { inner.codecID }
+    func start(width: Int, height: Int,
+               onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool {
+        inner.start(width: width, height: height, onFrame: onFrame)
+    }
+    func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+        inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+    }
+    func setBitrateCap(_ bitsPerSecond: Int?) { bitrateCaps.append(bitsPerSecond) }
+    func stop() { inner.stop() }
+}
+
+/// The encoders a pair's host made (engine queue).
+final class EncoderLog: @unchecked Sendable {
+    var made: [RecordingEncoder] = []
+}
+
+// MARK: - The in-memory pair
+
+/// A HostEngine and a ViewerEngine on one `InProcLink`, confined to `queue` (every call through `queue.sync`), as
+/// vendor/glassact's `DarkoHarness`: nothing starts until `start()`, so a session can `configure` / `attach` first.
+/// Records the control messages each side receives, in order.
+final class DarkoPair: @unchecked Sendable {
+    static let box = DirtyRect(x: 64, y: 64, width: 384, height: 384)
+
+    let queue: DispatchQueue
+    let link: InProcLink
+    let host: HostEngine
+    let viewer: ViewerEngine
+    let encoders = EncoderLog()
+    var frame: TestFrame
+    private(set) var hostReceived: [ControlMessage] = []
+    private(set) var viewerReceived: [ControlMessage] = []
+    private var hostDeframer = ControlDeframer()
+    private var viewerDeframer = ControlDeframer()
+
+    var now: UInt64 { link.nowUS }
+
+    /// The mock codec's decoders, as a Viewer app's `ViewerVideoDecoders`.
+    static let mockDecoders = ViewerVideoDecoders(caps: WireCaps.bit(forVideoCodec: MockVideoEncoder.mockCodecID)) {
+        $0 == MockVideoEncoder.mockCodecID ? MockVideoDecoder() : nil
+    }
+
+    /// `wrap`: the Host app's `wrapEncoder` seam, applied to each video encoder. `viewerDecoders`: what the Viewer
+    /// dials with (default: the mock codec when `video`).
+    init(queue: DispatchQueue, width: Int, height: Int, video: Bool,
+         viewerDecoders: ViewerVideoDecoders? = nil,
+         wrap: ((any VideoRegionEncoder) -> any VideoRegionEncoder)? = nil) {
+        self.queue = queue
+        frame = TestFrame(width: width, height: height)
+        link = InProcLink()
+        let log = encoders
+        host = HostEngine(width: width, height: height, transport: link.a,
+                          videoEncoderFactory: video ? { codec in
+                              let encoder = RecordingEncoder(codecID: codec)
+                              log.made.append(encoder)
+                              return wrap?(encoder) ?? encoder
+                          } : nil,
+                          videoCodecPreference: [MockVideoEncoder.mockCodecID])
+        viewer = ViewerEngine(transport: link.b, videoDecoders: viewerDecoders ?? (video ? Self.mockDecoders : nil))
+        link.a.onControl = { [weak self] data in
+            guard let self else { return }
+            self.hostDeframer.append(data)
+            while let event = self.hostDeframer.next() {
+                if case .message(let m) = event { self.hostReceived.append(m) }
+            }
+            self.host.handleControl(data, nowUS: self.link.nowUS)
+        }
+        link.b.onControl = { [weak self] data in
+            guard let self else { return }
+            self.viewerDeframer.append(data)
+            while let event = self.viewerDeframer.next() {
+                if case .message(let m) = event { self.viewerReceived.append(m) }
+            }
+            self.viewer.handleControl(data, nowUS: self.link.nowUS)
+        }
+        link.b.onDatagram = { [weak self] data in
+            guard let self else { return }
+            self.viewer.handleDatagram(data, nowUS: self.link.nowUS)
+        }
+        link.b.onVideo = { [weak self] data in
+            guard let self else { return }
+            self.viewer.handleVideo(data, nowUS: self.link.nowUS)
+        }
+    }
+
+    /// The host's HELLO, and the handshake (control latency is 0 on this link).
+    func start() {
+        host.start(nowUS: 0)
+        run(untilUS: 300_000)
+    }
+
+    /// Virtual time in 1 ms steps, ticking both engines.
+    func run(untilUS: UInt64) {
+        var t = now
+        while t < untilUS {
+            t = min(t + 1_000, untilUS)
+            link.advance(toUS: t)
+            viewer.tick(nowUS: link.nowUS)
+            host.tick(nowUS: link.nowUS)
+        }
+    }
+
+    func run(forMS ms: Int) { run(untilUS: now + UInt64(ms) * 1_000) }
+
+    func encodeFrame(dirtyRects: [DirtyRect]? = nil) {
+        frame.encode(host: host, dirtyRects: dirtyRects, nowUS: now)
+    }
+
+    /// Changes the 384² box every 20 ms (36 tiles: a region forms when video is allowed).
+    func churn(_ rng: inout SplitMix64, ticks: Int) {
+        let box = Self.box
+        for _ in 0..<ticks {
+            frame.fillRect(x: box.x, y: box.y, w: box.width, h: box.height, &rng)
+            encodeFrame(dirtyRects: [box])
+            run(untilUS: now + 20_000)
+        }
+    }
+
+    func canvasMatchesFrame() -> Bool {
+        guard viewer.overlayVisibleTileCount == 0 else { return false }
+        return viewer.withCanvas { canvas in
+            frame.bytes.withUnsafeBytes { expected in
+                canvas.count == expected.count && memcmp(canvas.baseAddress, expected.baseAddress, expected.count) == 0
+            }
+        } ?? false
+    }
+
+    @discardableResult
+    func settle(maxSimMS: Int = 60_000) -> Bool {
+        var sinceEncodeMS = 16
+        for _ in 0..<maxSimMS {
+            if sinceEncodeMS >= 16 {
+                encodeFrame()
+                sinceEncodeMS = 0
+                if host.openBatchCount == 0 && host.stats.lastTickQualifiedTiles == 0
+                    && host.activeVideoRegionCount == 0 && host.pendingRepaintTiles == 0
+                    && !host.keyframeInFlight
+                    && link.pendingDatagramCount == 0 && link.pendingVideoCount == 0 {
+                    return true
+                }
+            }
+            run(untilUS: now + 1_000)
+            sinceEncodeMS += 1
+        }
+        return false
+    }
+
+    /// The `DARKO_EXT` sub-ops the host received, in order.
+    var darkoSubsToHost: [UInt8] {
+        hostReceived.compactMap { if case .darkoExtension(let sub, _) = $0 { sub } else { nil } }
+    }
+
+    /// Where the first HELLO_OK is among the messages the host received.
+    var helloOKIndex: Int? {
+        hostReceived.firstIndex { if case .helloOK = $0 { true } else { false } }
+    }
+
+    func indexOfDarkoSub(_ sub: UInt8) -> Int? {
+        hostReceived.firstIndex { if case .darkoExtension(let s, _) = $0 { s == sub } else { false } }
+    }
+}
+
+// MARK: - Stand-ins for the transport and the output
+
+/// The darko stream, kept.
+final class TestDarkoStream: DarkoStreamTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [Data] = []
+    private var onReset: @Sendable () -> Void = {}
+    /// Where the bytes go too (the Viewer's end of the stream). Set before anything is sent.
+    let forward: (@Sendable (Data) -> Void)?
+
+    init(forward: (@Sendable (Data) -> Void)? = nil) {
+        self.forward = forward
+    }
+
+    func sendDarkoStream(_ data: Data) {
+        lock.lock()
+        chunks.append(data)
+        lock.unlock()
+        forward?(data)
+    }
+
+    func setOnDarkoStreamReset(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        onReset = handler
+        lock.unlock()
+    }
+
+    /// The stream broke (as `QUICTransport` reports it).
+    func reset() {
+        lock.lock()
+        let handler = onReset
+        lock.unlock()
+        handler()
+    }
+
+    var sent: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks
+    }
+
+    /// Everything sent, deframed.
+    var messages: [AudioStreamMessage] {
+        var deframer = AudioStreamDeframer()
+        var out: [AudioStreamMessage] = []
+        for chunk in sent {
+            deframer.append(chunk)
+            while let event = deframer.next() {
+                if case .message(let m) = event { out.append(m) }
+            }
+        }
+        return out
+    }
+}
+
+/// The Viewer's output, recording what it is given.
+final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
+    enum Event: Equatable {
+        case started, ended, muted(Bool), foreground(Bool), picture(Int), message(AudioStreamMessage)
+    }
+    private let lock = NSLock()
+    private var log: [Event] = []
+
+    private func add(_ e: Event) {
+        lock.lock()
+        log.append(e)
+        lock.unlock()
+    }
+
+    var events: [Event] {
+        lock.lock()
+        defer { lock.unlock() }
+        return log
+    }
+
+    var messages: [AudioStreamMessage] {
+        events.compactMap { if case .message(let m) = $0 { m } else { nil } }
+    }
+
+    func sessionStarted(away: Bool) { add(.started) }
+    func sessionEnded() { add(.ended) }
+    func setMuted(_ on: Bool) { add(.muted(on)) }
+    func setSceneForeground(_ on: Bool) { add(.foreground(on)) }
+    func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) { add(.picture(captureTimestampsUS.count)) }
+    func receive(_ message: AudioStreamMessage, arrivalUS: UInt64?) { add(.message(message)) }
+}
+
+/// What a test's `requestScaleChange` was asked for (main actor).
+@MainActor
+final class ScaleRequests {
+    var requests: [Int?] = []
+}
+
+/// The Host's own capture state, as `HostControls.captureIsReduced` reports it (main actor).
+@MainActor
+final class HostCapture {
+    var reduced = false
+}
+
+// MARK: - Waiting
+
+extension DarkoHostSession.Options {
+    /// Short debounces, the test tone, no lock monitor.
+    static var forTests: DarkoHostSession.Options {
+        DarkoHostSession.Options(stateDebounceSeconds: 0.08, statePollSeconds: 0.02, captureTargetDebounceSeconds: 0,
+                                 testTone: true, watchesScreenLock: false)
+    }
+}
+
+/// Lets every main-queue block queued so far run.
+@MainActor
+func drainMain() async {
+    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+        DispatchQueue.main.async { c.resume() }
+    }
+}
+
+/// Runs the pair (virtual time) and the main queue (real time) until `condition` holds or `timeout` passes.
+@MainActor
+func waitUntil(_ pair: DarkoPair, timeout: Double = 15, stepMS: Int = 20,
+               _ condition: @MainActor () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        pair.queue.sync { pair.run(forMS: stepMS) }
+        await drainMain()
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
+}

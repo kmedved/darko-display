@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Only what Xcode can't set through INFOPLIST_KEY_* build settings (UI blueprint §3.4). The rest
+	     (display name, usage descriptions, ITSAppUsesNonExemptEncryption = YES, orientations, scenes) is in
+	     Config/DarkoDisplay.xcconfig; Xcode merges both into the built Info.plist. -->
+	<key>GlassActCommit</key>
+	<string>$(GLASSACT_COMMIT)</string>
+	<!-- Finding hosts on the local network (Glass Act's Bonjour service). -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_glassact._udp</string>
+	</array>
+	<!-- CKSyncEngine's silent pushes for the CloudKit host directory. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
+</dict>
+</plist>

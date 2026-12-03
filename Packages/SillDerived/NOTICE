@@ -1,0 +1,9 @@
+SillDerived
+Part of darko-display.
+
+Portions derived from Sill (https://github.com/Saffsanity/sill @16a7d44), Copyright 2026 Noah Saffer, Apache-2.0.
+
+This package is licensed under the Apache License, Version 2.0 (see LICENSE).
+Sill ships no NOTICE file of its own, so none is carried forward. Every source
+file derived from Sill names the Sill file it came from, carries Sill's
+copyright notice, and states the changes made to it (Apache-2.0 §4(b), §4(c)).

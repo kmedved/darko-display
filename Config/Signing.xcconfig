@@ -1,0 +1,21 @@
+// Code signing for Darko Host, Darko Viewer and Darko Display (iOS).
+//
+// The defaults build for anyone, unsigned. To sign with your own Apple developer account, create
+// Config/Signing.local.xcconfig next to this file (git-ignored):
+//
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   DARKO_BUNDLE_PREFIX = com.example.darko-display
+//
+// With a team set, the apps switch to their full entitlements (keychain group, iCloud/CloudKit, push) and Swift sees
+// DARKO_CLOUDKIT (Config/Project.xcconfig). If you sign with another team, set your own DARKO_BUNDLE_PREFIX too: the
+// default is registered to the project owner's team, and the CloudKit container is iCloud.$(DARKO_BUNDLE_PREFIX).
+// macOS ties Screen Recording and Device Control grants to the bundle ID and team (G11), so keep both stable once
+// you've granted them.
+
+#include "Version.xcconfig"
+#include "Updates.xcconfig"
+
+DEVELOPMENT_TEAM =
+DARKO_BUNDLE_PREFIX = com.kmedved.darko-display
+
+#include? "Signing.local.xcconfig"

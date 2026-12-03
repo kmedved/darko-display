@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Darko Display (iOS) with a team (UI blueprint §3.3, §13).
+	     Never keychain-access-groups here (G9): upstream's iOS identity uses the default access group it finds by a
+	     probe, and adding the entitlement can change that group, which changes the viewer key and makes every host
+	     approve this device again. -->
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>$(DARKO_CLOUDKIT_CONTAINER)</string>
+	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudKit</string>
+	</array>
+	<!-- CKSyncEngine silent pushes: development for Debug, production for Release (Config/DarkoDisplay.xcconfig). -->
+	<key>aps-environment</key>
+	<string>$(DARKO_APS_ENVIRONMENT)</string>
+</dict>
+</plist>

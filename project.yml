@@ -1,0 +1,285 @@
+# darko-display's Xcode project (UI blueprint §3). Generate it with `just gen` (`xcodegen generate`, XcodeGen 2.49+):
+# DarkoDisplay.xcodeproj is git-ignored and never edited by hand.
+#
+# Build settings live in Config/ (xcconfig). Layering, lowest to highest precedence: Config/Project.xcconfig
+# (project level) → XcodeGen's project presets → Config/<Target>.xcconfig (target level) → XcodeGen's target
+# presets → each target's `settings` below. Keep `settings` here to what has no xcconfig of its own (the test
+# bundles); see Config/Project.xcconfig for the rest.
+#
+# Three apps, each compiled from upstream's app sources in vendor/glassact plus our own:
+#   DarkoHost     (macOS 14.4)  vendor/glassact/Apps/{Host,Shared} + Apps/MacHost
+#   DarkoViewer   (macOS 15.5)  vendor/glassact/Apps/{Viewer,Shared} + Apps/MacViewer
+#   DarkoDisplay  (iOS 27.0)    Apps/iOS + two leaf files of vendor/glassact/Apps/iPad
+# Upstream's default extension factories (Host/ViewerExtensions+Default.swift) are excluded: Apps/MacHost and
+# Apps/MacViewer define `makeHostExtensions` / `makeViewerExtensions` (DESIGN §15 in vendor/glassact).
+
+name: DarkoDisplay
+
+options:
+  minimumXcodeGenVersion: 2.49.0
+  createIntermediateGroups: true
+  groupSortPosition: top
+  developmentLanguage: en
+  defaultConfig: Debug
+  usesTabs: false
+  indentWidth: 4
+  tabWidth: 4
+
+configFiles:
+  Debug: Config/Project.xcconfig
+  Release: Config/Project.xcconfig
+
+packages:
+  # Our fork of Glass Act, branch darko-v26.12.0 (git submodule).
+  glassact:
+    path: vendor/glassact
+  DarkoKit:
+    path: Packages/DarkoKit
+  SillDerived:
+    path: Packages/SillDerived
+  DarkoAudio:
+    path: Packages/DarkoAudio
+  DarkoEngine:
+    path: Packages/DarkoEngine
+  # Upstream's pin (vendor/glassact/Apps/GlassActApps.xcodeproj), Mac apps only.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.0
+
+fileGroups:
+  - Config
+  - Licenses
+  - scripts
+  - project.yml
+  - Justfile
+
+targets:
+  DarkoHost:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.4"
+    # INFOPLIST_FILE (Config/InfoPlists/DarkoHost-Info.plist, with GlassActAppFolder) comes from the xcconfig.
+    configFiles:
+      Debug: Config/DarkoHost.xcconfig
+      Release: Config/DarkoHost.xcconfig
+    sources:
+      - path: vendor/glassact/Apps/Host
+        excludes:
+          - AppIcon.icon                    # Apps/MacHost/Assets.xcassets has ours
+          - HostExtensions+Default.swift    # Apps/MacHost/HostExtensions+Darko.swift replaces it
+      - path: vendor/glassact/Apps/Shared
+        excludes:
+          - "*.entitlements"                # Config/Entitlements has ours
+          - Acknowledgements.txt            # merged with ours by scripts/xcode/bundle-notices.sh (G15)
+      - path: Apps/MacHost
+    dependencies:
+      - package: glassact
+        product: GlassAct
+      - package: Sparkle
+        product: Sparkle
+      - package: DarkoKit
+        product: DarkoCore
+      - package: DarkoAudio
+        product: DarkoAudioWire
+      - package: DarkoAudio
+        product: DarkoAudioHost
+      - package: DarkoEngine
+        product: DarkoHostEngine
+    preBuildScripts:
+      - name: Rust AV1 library
+        # The AV1 encoder's CPU half and the decoder (rust/av1, rust/quic), which the glassact package links, and
+        # the encoder's kernel sources into Resources/AV1Shaders.
+        script: exec "${SRCROOT}/vendor/glassact/scripts/build-rust" --xcode --shaders
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+    postCompileScripts:
+      - name: Bundle notices
+        script: exec "${SRCROOT}/scripts/xcode/bundle-notices.sh"
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+
+  DarkoViewer:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.5"
+    configFiles:
+      Debug: Config/DarkoViewer.xcconfig
+      Release: Config/DarkoViewer.xcconfig
+    sources:
+      - path: vendor/glassact/Apps/Viewer
+        excludes:
+          - AppIcon.icon                    # Apps/MacViewer/Assets.xcassets has ours
+          - ViewerExtensions+Default.swift  # Apps/MacViewer/ViewerExtensions+Darko.swift replaces it
+      - path: vendor/glassact/Apps/Shared
+        excludes:
+          - "*.entitlements"
+          - Acknowledgements.txt
+      - path: Apps/MacViewer
+    dependencies:
+      - package: glassact
+        product: GlassAct
+      - package: Sparkle
+        product: Sparkle
+      - package: DarkoKit
+        product: DarkoCore
+      - package: DarkoKit
+        product: DarkoSync
+      - package: DarkoAudio
+        product: DarkoAudioWire
+      - package: DarkoAudio
+        product: DarkoAudioPlayout
+      - package: DarkoEngine
+        product: DarkoViewerEngine
+    preBuildScripts:
+      - name: Rust AV1 library
+        # The AV1 decoder (rust/av1) and QUIC (rust/quic), which the glassact package links.
+        script: exec "${SRCROOT}/vendor/glassact/scripts/build-rust" --xcode
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+    postCompileScripts:
+      - name: Bundle notices
+        script: exec "${SRCROOT}/scripts/xcode/bundle-notices.sh"
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+
+  DarkoDisplay:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    # INFOPLIST_FILE = Apps/iOS/Info.plist comes from the xcconfig; XcodeGen never puts an Info.plist in a build
+    # phase, so it isn't copied as a resource too.
+    configFiles:
+      Debug: Config/DarkoDisplay.xcconfig
+      Release: Config/DarkoDisplay.xcconfig
+    sources:
+      - path: Apps/iOS
+      # Two leaf files of upstream's iPad app (UI blueprint §3.4); the rest of Apps/iPad is replaced by Apps/iOS.
+      - path: vendor/glassact/Apps/iPad/KeyboardProxy.swift
+      - path: vendor/glassact/Apps/iPad/IPadPasteboard.swift
+    dependencies:
+      - package: glassact
+        product: GlassActViewer
+      - package: DarkoKit
+        product: DarkoCore
+      - package: DarkoKit
+        product: DuoDerived
+      - package: DarkoKit
+        product: DarkoSync
+      - package: SillDerived
+        product: SillPosture
+      - package: SillDerived
+        product: SillTextScale
+      - package: SillDerived
+        product: SillTextScaleUI
+      - package: DarkoEngine
+        product: DarkoViewerEngine
+    preBuildScripts:
+      - name: Rust AV1 library
+        # iphoneos / iphonesimulator → vendor/glassact/.build/rust/$(PLATFORM_NAME) (LIBRARY_SEARCH_PATHS, G8).
+        script: exec "${SRCROOT}/vendor/glassact/scripts/build-rust" --xcode
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+    postCompileScripts:
+      - name: Bundle notices
+        script: exec "${SRCROOT}/scripts/xcode/bundle-notices.sh"
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+
+  # Tier 1 (UI blueprint §14): app-hosted unit tests, `scripts/test-ios.sh` on three simulators.
+  DarkoDisplayTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: Tests/DarkoDisplayTests
+    dependencies:
+      - target: DarkoDisplay
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(DARKO_BUNDLE_PREFIX).ios.tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/DarkoDisplay.app/DarkoDisplay
+        BUNDLE_LOADER: $(TEST_HOST)
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: ""
+        # The app's modules import GlassAct's, which autolink the Rust library (G8).
+        LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/glassact/.build/rust/$(PLATFORM_NAME)"]
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
+  # Tier 2: launch smoke tests (`just test-ios-ui`).
+  DarkoDisplayUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: Tests/DarkoDisplayUITests
+    dependencies:
+      - target: DarkoDisplay
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(DARKO_BUNDLE_PREFIX).ios.uitests
+        TEST_TARGET_NAME: DarkoDisplay
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: ""
+
+schemes:
+  DarkoHost:
+    build:
+      targets:
+        DarkoHost: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  DarkoViewer:
+    build:
+      targets:
+        DarkoViewer: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  DarkoDisplay:
+    build:
+      targets:
+        DarkoDisplay: all
+        DarkoDisplayTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - DarkoDisplayTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  DarkoDisplayUITests:
+    build:
+      targets:
+        DarkoDisplay: all
+        DarkoDisplayUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - DarkoDisplayUITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
