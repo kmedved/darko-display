@@ -2,6 +2,8 @@
 // Automatically (`AutoUnlockSection`), and whether this Mac is reached through the Zero-VPN relay when no direct
 // address answers, optionally through its own signaling server (`HostRecordV1.relay`, synced with the record). Opened
 // from My Hosts' context menu ("Settings…") and from the session's Connection info.
+// M3: "Curtain this Mac's screen while I'm connected" (`HostRecordV1.curtainOnConnect`, synced with the record): the
+// Privacy Curtain goes up as this device connects, when the Host offers it.
 import DarkoRelay
 import DarkoSync
 import DuoDerived
@@ -15,12 +17,14 @@ struct MacSettingsSheet: View {
     @State private var relayOn: Bool
     @State private var relayURL: String
     @State private var urlProblem: String?
+    @State private var curtainOnConnect: Bool
 
     init(model: SessionModel, record: HostRecordV1) {
         self.model = model
         self.record = record
         _relayOn = State(initialValue: record.relay?.enabled != false)
         _relayURL = State(initialValue: record.relay?.url ?? "")
+        _curtainOnConnect = State(initialValue: record.curtainOnConnect == true)
     }
 
     var body: some View {
@@ -40,6 +44,18 @@ struct MacSettingsSheet: View {
                 AutoUnlockSection(fingerprint: record.fp, hostName: record.name, vault: model.vault,
                                   defaults: model.settingsDefaults, appLockOn: model.appLockOn(),
                                   changed: { model.autoUnlockSettingChanged() })
+                Section {
+                    Toggle("Curtain this Mac’s screen while I’m connected", isOn: Binding(get: { curtainOnConnect },
+                                                                                       set: { on in
+                        curtainOnConnect = on
+                        model.directory.setCurtainOnConnect(for: record.fp, on)
+                    }))
+                    .accessibilityIdentifier("darko.macCurtainToggle")
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("People at the Mac see a dark screen instead of what you’re doing. A key or click there locks the Mac; the curtain lifts shortly after you disconnect. The Mac must allow the Privacy Curtain in Darko Host.")
+                }
                 Section {
                     Toggle("Use the Zero-VPN Relay", isOn: Binding(get: { relayOn }, set: { on in
                         relayOn = on

@@ -5,11 +5,15 @@
 // at once, pinned to the key, and the first that answers is dialed (an address ahead of it gets a 200 ms Happy
 // Eyeballs grace), so a Mac saved at home is reachable away from it. With the Zero-VPN relay on, an ICE session
 // pre-warms over the relay meanwhile and carries the session when no address answers (`ConnectionPathSelector`).
-// Auto-Unlock is set per Mac from the context menu (`AutoUnlockSheet`).
+// For a Mac reached over Direct Wireless before, or once the user chose Search Nearby, a peer-to-peer Wi-Fi (AWDL)
+// link is looked for between the LAN and the other addresses (`DirectLinks`; the Mac Host advertises it only while
+// idle and only with Direct Wireless on). Auto-Unlock and "Curtain Screen While Connected" are set per Mac from the
+// context menu (`AutoUnlockSheet`; `HostRecordV1.curtainOnConnect`, synced with the record).
 // Synced through the user's private CloudKit database in team-signed builds (`DARKO_CLOUDKIT`), else kept on
 // this Mac.
 
 import AppKit
+import DarkoDirect
 import DarkoRelay
 import DarkoSync
 import DuoDerived
@@ -62,6 +66,11 @@ final class HostDirectoryModel {
     @ObservationIgnored private var activeObserver: (any NSObjectProtocol)?
 
     init() {
+        // Direct Wireless only: the peer-to-peer browse runs while not connected, when the user searches nearby or a
+        // Connect reaches the step for a Mac reached that way before (`NearbyPolicy`). Its always-on network browse
+        // (`start()`, the USB step) is never started: a Mac-to-Mac cable is already LAN.
+        links = DirectLinks()
+        pathDial = ViewerPathDial(links: links)
         do {
             let store = HostDirectoryStore(url: try HostDirectoryStore.defaultURL())
             backend = try Self.makeBackend(store: store)
@@ -94,6 +103,7 @@ final class HostDirectoryModel {
 
     private func reload() {
         hosts = backend?.hosts ?? []
+        links.savedHosts = hosts // Direct Wireless tags verify against the saved keys
         #if DARKO_CLOUDKIT
         if let cloud = backend as? CloudHostDirectory {
             syncStatus = Self.describe(cloud.status)
@@ -249,13 +259,38 @@ final class HostDirectoryModel {
         autoUnlockRevision += 1
     }
 
+    // MARK: Privacy Curtain
+
+    /// "Curtain Screen While Connected" (per Mac, synced with the record): the Viewer asks for the Privacy Curtain
+    /// right after each session's `EXT_HELLO` when the Host offers it. Off is stored as nil (the default).
+    func setCurtainOnConnect(_ on: Bool, for record: HostRecordV1) {
+        guard let backend, var current = backend.record(fingerprint: record.fp), !current.removed,
+              (current.curtainOnConnect == true) != on else { return }
+        current.curtainOnConnect = on ? true : nil
+        current.editedAt = HostRecordV1.quantized(Date())
+        do {
+            try backend.save(current)
+            problem = nil
+        } catch {
+            problem = "Couldn’t update “\(current.name)”: \(error.localizedDescription)"
+        }
+    }
+
+    /// The saved Mac with this key (nil: none, or removed).
+    func record(fingerprint: String) -> HostRecordV1? {
+        let fp = HostRecordV1.canonicalFingerprint(fingerprint)
+        return hosts.first { $0.fp == fp && !$0.removed }
+    }
+
     private func save(address: HostAddress, fingerprint fp: String, name: String?) {
         guard let backend else { return }
         let existing = backend.record(fingerprint: fp)
         if let existing, existing.addrs.contains(where: { $0.pinKey == address.pinKey }), name == nil { return }
         let addrs = (existing?.addrs ?? []).filter { $0.pinKey != address.pinKey } + [address]
+        // The relay overrides and the curtain choice ride along (an address saved must not reset them).
         let record = HostRecordV1(fp: fp, name: name ?? existing?.name ?? Self.defaultName(for: address.host),
-                                  addrs: addrs, prefs: existing?.prefs ?? .empty, editedAt: Date())
+                                  addrs: addrs, prefs: existing?.prefs ?? .empty, editedAt: Date(),
+                                  relay: existing?.relay, curtainOnConnect: existing?.curtainOnConnect)
         do {
             try backend.save(record)
             problem = nil
@@ -272,26 +307,42 @@ final class HostDirectoryModel {
     /// at most this long (from that answer) before the one that answered is dialed.
     nonisolated static let happyEyeballsGrace = 0.2
 
-    /// The Zero-VPN relay's pre-warmed path, held for the dial it won (`DarkoViewerExtension.makeController`).
-    @ObservationIgnored let relayDial = ViewerRelayDial()
+    /// The Viewer's nearby links (Direct Wireless): Search Nearby, the badges, and the race's link step.
+    @ObservationIgnored let links: DirectLinks
+    /// The Zero-VPN relay's pre-warmed path or a Direct Wireless link, held for the dial it won
+    /// (`DarkoViewerExtension.makeController`).
+    @ObservationIgnored let pathDial: ViewerPathDial
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGeneration = 0
     /// The saved Mac whose addresses are being asked (its row shows it), by record name.
     private(set) var probingRecord: String?
 
     /// Connect (the row's button, a double-click): every saved address of the Mac, raced against the Zero-VPN relay
-    /// when it is on (`ConnectionPathSelector`). One address and no relay is dialed at once. Otherwise every address is
-    /// asked at once, pinned to the record's key (a sign-in query: the TLS handshake proves the key, and nothing is
-    /// sent to a host that presents another), and the first in dial order (`dialOrder`) that answers is dialed,
-    /// pinned, as soon as every address ahead of it has failed or had its Happy Eyeballs grace. Meanwhile an ICE
-    /// session pre-warms over the relay; it wins only when no address answers. If nothing answers, the first address
-    /// is dialed anyway and the Viewer's own redials and messages take it from there.
+    /// when it is on (`ConnectionPathSelector`), with a Direct Wireless step when the Mac was reached over it before
+    /// or the user chose Search Nearby. One address, no relay and no Direct Wireless is dialed at once. Otherwise
+    /// every address is asked at once, pinned to the record's key (a sign-in query: the TLS handshake proves the key,
+    /// and nothing is sent to a host that presents another), and the first in dial order (`dialOrder`) that answers is
+    /// dialed, pinned, as soon as every address ahead of it has failed or had its Happy Eyeballs grace. With Direct
+    /// Wireless the LAN addresses are asked first, then the peer-to-peer link is looked for, then the rest
+    /// (`selectionPlan`). Meanwhile an ICE session pre-warms over the relay; it wins only when nothing else answers.
+    /// If nothing answers, the first address is dialed anyway and the Viewer's own redials and messages take it from
+    /// there.
     func connect(_ record: HostRecordV1) {
         let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp))
         guard let first = addresses.first else { return }
         let deviceName = ViewerSession.computerName
-        let relay = relayDial.configuration(for: record, deviceName: deviceName)
-        guard addresses.count > 1 || relay != nil else { return connect(record, via: first) }
+        let relay = pathDial.configuration(for: record, deviceName: deviceName)
+        let nearby = !links.isConnected && (links.isRememberedP2P(fp: record.fp) || links.askedNearby)
+        guard addresses.count > 1 || relay != nil || nearby else { return connect(record, via: first) }
+        let findLink: (@Sendable (ConnectionPathSelector.LinkStep) async -> LinkCandidate?)?
+        if nearby {
+            let links = self.links
+            findLink = { step in
+                await links.waitForCandidate(step.kind, record: record, nearbyName: nil, budget: step.budget)
+            }
+        } else {
+            findLink = nil
+        }
         probeTask?.cancel()
         probeGeneration += 1
         let generation = probeGeneration
@@ -299,9 +350,9 @@ final class HostDirectoryModel {
         let fp = record.fp
         probeTask = Task { [weak self] in
             let winner = await HostDirectoryModel.selectPath(addresses: addresses, fingerprint: fp,
-                                                             deviceName: deviceName, relay: relay)
+                                                             deviceName: deviceName, relay: relay, findLink: findLink)
             guard let self, self.probeGeneration == generation else {
-                if case .relay(let session) = winner { session.close() }
+                winner.discard()
                 return
             }
             self.probeTask = nil
@@ -312,7 +363,12 @@ final class HostDirectoryModel {
             case .relay(let session):
                 // The dial is made at the first address (the pin is checked there as for any dial); its controller
                 // runs over the relay path (`makeController(for:)`).
-                self.relayDial.hold(session, record: record, address: first)
+                self.pathDial.hold(session, record: record, address: first)
+                self.connect(record, via: first)
+            case .link(let candidate, let standby):
+                // The same: its controller runs over the link, pinned to the record's key, with the relay that had
+                // already connected kept warm until that handshake passes.
+                self.pathDial.hold(link: candidate, standby: standby, record: record, address: first)
                 self.connect(record, via: first)
             case .unanswered:
                 self.connect(record, via: first)
@@ -320,23 +376,80 @@ final class HostDirectoryModel {
         }
     }
 
-    /// The direct addresses (one probe for all of them, `firstAnswering`) against the relay's ICE pre-warm. Without a
-    /// relay, the probe alone.
-    nonisolated static func selectPath(addresses: [HostAddress], fingerprint: String, deviceName: String,
-                                       relay: RelayDialConfiguration?) async -> DirectoryPathWinner {
-        guard let relay, let lead = addresses.first else {
+    /// "Connect over Direct Wireless": the Mac is listed nearby now (its tag verified against its key), so the link
+    /// is dialed at once, pinned to the record's key; nothing to race. Nil candidate (no longer listed, or refused
+    /// after a failure): a normal Connect.
+    func connectNearby(_ record: HostRecordV1) {
+        guard !links.isConnected, let first = Self.dialOrder(record.addrs,
+                                                             lastWorking: lastWorkingAddress(fingerprint: record.fp)).first
+        else { return }
+        guard let candidate = links.nearbyCandidate(for: record) else { return connect(record) }
+        probeTask?.cancel()
+        probeGeneration += 1
+        probingRecord = nil
+        pathDial.hold(link: candidate, standby: nil, record: record, address: first)
+        connect(record, via: first)
+    }
+
+    /// "Search Nearby": browse peer-to-peer Wi-Fi for saved Macs with Direct Wireless on, until the next session.
+    func searchNearby() {
+        links.searchNearby()
+    }
+
+    /// The saved Mac is listed over Direct Wireless now (its tag verified against its key).
+    func isNearby(_ record: HostRecordV1) -> Bool {
+        links.directRows.contains { $0.match == .saved(fingerprint: record.fp) }
+    }
+
+    /// The race's steps: the whole parallel probe as one step; with a Direct Wireless link to look for, the LAN
+    /// addresses' probe, then the link, then the other addresses' probe (the order of `ConnectionPathSelector.plan`:
+    /// LAN, P2P Wi-Fi, Tailscale / MagicDNS). Each probe step is named by its group's first address
+    /// (`groups[lead.pinKey]`), and its budget outlasts the probe's own deadline.
+    nonisolated static func selectionPlan(addresses: [HostAddress], nearby: Bool)
+        -> (steps: [ConnectionPathSelector.Step], groups: [String: [HostAddress]]) {
+        let budget = Duration.milliseconds(Int((probeTimeout + 0.5) * 1000))
+        guard nearby else {
+            guard let lead = addresses.first else { return ([], [:]) }
+            return ([.address(.init(address: lead, budget: budget))], [lead.pinKey: addresses])
+        }
+        var steps: [ConnectionPathSelector.Step] = []
+        var groups: [String: [HostAddress]] = [:]
+        let lan = addresses.filter { $0.kind == .lan }
+        let rest = addresses.filter { $0.kind != .lan }
+        if let lead = lan.first {
+            steps.append(.address(.init(address: lead, budget: budget)))
+            groups[lead.pinKey] = lan
+        }
+        steps.append(.link(.init(kind: .peerToPeer, budget: ConnectionPathSelector.nearbyBudget)))
+        if let lead = rest.first {
+            steps.append(.address(.init(address: lead, budget: budget)))
+            groups[lead.pinKey] = rest
+        }
+        return (steps, groups)
+    }
+
+    /// The direct addresses (`firstAnswering`, one probe per step) and, with `findLink`, a Direct Wireless link,
+    /// against the relay's ICE pre-warm. Without a relay or a link, the probe alone.
+    nonisolated static func selectPath(
+        addresses: [HostAddress], fingerprint: String, deviceName: String, relay: RelayDialConfiguration?,
+        findLink: (@Sendable (ConnectionPathSelector.LinkStep) async -> LinkCandidate?)? = nil
+    ) async -> DirectoryPathWinner {
+        guard relay != nil || findLink != nil, !addresses.isEmpty else {
             let answered = await firstAnswering(addresses, fingerprint: fingerprint, deviceName: deviceName)
             return answered.map(DirectoryPathWinner.direct) ?? .unanswered
         }
+        let plan = selectionPlan(addresses: addresses, nearby: findLink != nil)
         var racers = ConnectionPathSelector.viewerRacers(hostFingerprint: fingerprint, deviceName: deviceName,
                                                          relay: relay)
-        racers.dialDirect = { _, _ in
-            await HostDirectoryModel.firstAnswering(addresses, fingerprint: fingerprint, deviceName: deviceName)
+        let groups = plan.groups
+        racers.dialDirect = { lead, _ in
+            await HostDirectoryModel.firstAnswering(groups[lead.pinKey] ?? [lead], fingerprint: fingerprint,
+                                                    deviceName: deviceName)
         }
-        // One step for the whole parallel probe; its budget outlasts the probe's own deadline.
-        let budget = Duration.milliseconds(Int((probeTimeout + 0.5) * 1000))
-        switch await ConnectionPathSelector.select(plan: [.init(address: lead, budget: budget)], racers: racers) {
+        racers.findLink = findLink
+        switch await ConnectionPathSelector.select(plan: plan.steps, racers: racers) {
         case .direct(_, let answered): return .direct(answered)
+        case .link(let candidate, let standby): return .link(candidate, standby: standby)
         case .relay(let session): return .relay(session)
         case .failed: return .unanswered
         }
@@ -422,10 +535,22 @@ final class HostDirectoryModel {
 /// What a saved Mac's Connect found.
 enum DirectoryPathWinner: Sendable {
     case direct(HostAddress)
+    /// A Direct Wireless link (only listed so far: the pinned handshake over it is still to come). `standby`: the
+    /// relay's ICE session when it had already connected, kept warm until that handshake passes.
+    case link(LinkCandidate, standby: ICESession?)
     /// The relay's ICE session, connected (its path carries the session).
     case relay(ICESession)
     /// Nothing answered in time: the first address is dialed anyway.
     case unanswered
+
+    /// A result nobody will dial (a newer Connect superseded it): its relay session ends with `bye`.
+    func discard() {
+        switch self {
+        case .relay(let session): session.close()
+        case .link(_, let standby): standby?.close()
+        case .direct, .unanswered: break
+        }
+    }
 }
 
 /// Which of a saved Mac's addresses a Connect dials, from the answers so far (in dial order). Pure.
@@ -534,6 +659,9 @@ struct CloudHostsSection: View {
                 HStack(alignment: .firstTextBaseline) {
                     SectionLabel("Your Macs")
                     Spacer()
+                    if !model.hosts.isEmpty {
+                        NearbySearchControl(links: model.links, onSearch: model.searchNearby)
+                    }
                     if let status = model.syncStatus {
                         Text(status)
                             .font(.caption)
@@ -550,10 +678,13 @@ struct CloudHostsSection: View {
                                              lastWorking: model.lastWorkingAddress(fingerprint: record.fp)).first,
                                          probing: model.probingRecord == record.recordName,
                                          autoUnlock: model.autoUnlockOn(record),
+                                         nearby: model.isNearby(record),
                                          onConnectAll: { model.connect(record) },
                                          onConnect: { model.connect(record, via: $0) },
+                                         onConnectNearby: { model.connectNearby(record) },
                                          onShowConflict: { model.shownKeyConflict = $0 },
                                          onAutoUnlock: { model.autoUnlockRecord = record },
+                                         onCurtainOnConnect: { model.setCurtainOnConnect($0, for: record) },
                                          onRemove: { removing = record })
                         }
                     }
@@ -635,6 +766,39 @@ struct CloudHostsSection: View {
     }
 }
 
+/// "Search Nearby" while not connected: a peer-to-peer Wi-Fi browse for saved Macs with Direct Wireless on, until
+/// the next session (`DirectLinks.searchNearby`, `NearbyPolicy`). AWDL costs every session on the radio jitter, so it
+/// never runs unasked except for a Connect to a Mac reached that way before.
+private struct NearbySearchControl: View {
+    let links: DirectLinks
+    let onSearch: () -> Void
+
+    var body: some View {
+        if !links.isConnected {
+            if links.askedNearby {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Searching Nearby…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .help(Self.explanation)
+            } else {
+                Button("Search Nearby", systemImage: "antenna.radiowaves.left.and.right", action: onSearch)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .help(Self.explanation)
+            }
+        }
+    }
+
+    static let explanation = """
+        Finds your Macs over Direct Wireless (peer-to-peer Wi-Fi), with no network between the Macs. Turn on Direct \
+        Wireless Connection in Darko Host’s menu on the Mac, and pair over your network first.
+        """
+}
+
 /// One saved Mac: double-click or Connect tries every address (the first that answers); the context menu dials one.
 private struct DirectoryRow: View {
     let record: HostRecordV1
@@ -645,10 +809,15 @@ private struct DirectoryRow: View {
     let probing: Bool
     /// Auto-Unlock is on for it on this Mac.
     let autoUnlock: Bool
+    /// Listed over Direct Wireless now (its tag verified against its key).
+    let nearby: Bool
     let onConnectAll: () -> Void
     let onConnect: (HostAddress) -> Void
+    let onConnectNearby: () -> Void
     let onShowConflict: (KeyConflict) -> Void
     let onAutoUnlock: () -> Void
+    /// Main actor, so a `Binding`'s setter can call it.
+    let onCurtainOnConnect: @MainActor (Bool) -> Void
     let onRemove: () -> Void
     @State private var hovering = false
 
@@ -668,6 +837,18 @@ private struct DirectoryRow: View {
                     .truncationMode(.middle)
             }
             Spacer()
+            if nearby {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.secondary)
+                    .help("Nearby over Direct Wireless")
+                    .accessibilityLabel("Nearby over Direct Wireless")
+            }
+            if record.curtainOnConnect == true {
+                Image(systemName: "eye.slash.fill")
+                    .foregroundStyle(.secondary)
+                    .help("This Mac’s screen is curtained while you’re connected")
+                    .accessibilityLabel("Privacy Curtain on connect")
+            }
             if autoUnlock {
                 Image(systemName: "lock.open.fill")
                     .foregroundStyle(.secondary)
@@ -701,8 +882,14 @@ private struct DirectoryRow: View {
             ForEach(record.addrs, id: \.self) { address in
                 Button("Connect via \(address.host)") { onConnect(address) }
             }
+            if nearby {
+                Button("Connect over Direct Wireless", action: onConnectNearby)
+            }
             Divider()
             Button(autoUnlock ? "Auto-Unlock (On)…" : "Auto-Unlock…", action: onAutoUnlock)
+            Toggle("Curtain Screen While Connected", isOn: Binding(get: { record.curtainOnConnect == true },
+                                                                   set: onCurtainOnConnect))
+                .help("Darken this Mac’s own screens while you’re connected, when its Darko Host allows the Privacy Curtain.")
             Divider()
             Button("Remove from Your Macs…", role: .destructive, action: onRemove)
         }

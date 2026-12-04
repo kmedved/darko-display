@@ -3,10 +3,12 @@
 // workerd: `npm run dev` + a client exercise that end to end.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { authMessage, toBase64 } from "../src/auth";
 import { type Attachment, DETACHED_KEY } from "../src/core";
 import type { Env } from "../src/env";
 import worker from "../src/index";
 import { Room } from "../src/room";
+import { type Key, newKey, signDer } from "./helpers";
 
 class FakeWS {
   sent: string[] = [];
@@ -74,13 +76,15 @@ class FakeCtx {
 }
 
 const ROOM = "a".repeat(64);
+const HOST_FP = "f".repeat(64); // the restored host below
 const env = {
   ROOMS: { idFromName: (name: string) => ({ name }) },
   TURN_TTL_S: "14400",
+  ALLOWED_HOST_FPS: HOST_FP,
 } as unknown as Env;
 
-const make = async (ctx: FakeCtx) => {
-  const room = new Room(ctx as unknown as DurableObjectState, env);
+const make = async (ctx: FakeCtx, e: Env = env) => {
+  const room = new Room(ctx as unknown as DurableObjectState, e);
   await Promise.all(ctx.blocked);
   return room;
 };
@@ -116,7 +120,7 @@ describe("Room (Durable Object glue)", () => {
 
   it("rebuilds from socket attachments on wake and routes messages by tag", async () => {
     const ctx = new FakeCtx(ROOM);
-    const host = ctx.add("h", att({ id: "h", role: "host", fp: "f".repeat(64) }));
+    const host = ctx.add("h", att({ id: "h", role: "host", fp: HOST_FP }));
     const viewer = ctx.add(
       "v",
       att({ id: "v", role: "viewer", fp: "e".repeat(64), sid: "s1", host: "h", users: ["uv", "uh"] }),
@@ -206,6 +210,69 @@ describe("Room (Durable Object glue)", () => {
     const full = await room.fetch(req(ROOM));
     expect(full.status).toBe(429);
     expect(full.headers.get("Retry-After")).toBe("10");
+  });
+});
+
+describe("Room fleet enrollment (env → RoomCore)", () => {
+  let key: Key;
+  beforeEach(async () => void (key = await newKey()));
+
+  /** A pending socket in `key`'s room that has been challenged with nonce "n". */
+  const pending = (ctx: FakeCtx) => ctx.add("p", att({ id: "p", room: key.room, nonce: "n", exp: Date.now() + 30_000 }));
+  const hello = async (k: Key) => {
+    const ts = Date.now();
+    const sig = await signDer(k.priv, authMessage("host", key.room, "n", ts));
+    return JSON.stringify({ t: "hello", role: "host", nonce: "n", pub: toBase64(k.pub), ts, sig: toBase64(sig) });
+  };
+  const logged = (): string[] => warn.mock.calls.map((c: unknown[]) => String(c[0]));
+
+  it("fails closed without a usable ALLOWED_HOST_FPS: refuses the room's own key and warns the operator", async () => {
+    for (const allowed of [undefined, "", "  \n\t ", "nope,1234"]) {
+      warn.mockClear();
+      const ctx = new FakeCtx(key.room);
+      const p = pending(ctx);
+      const room = await make(ctx, { ...env, ALLOWED_HOST_FPS: allowed } as Env);
+      await room.webSocketMessage(asWS(p), await hello(key));
+      expect(p.json(), String(allowed)).toEqual([{ t: "error", code: "not-allowed" }]);
+      expect(p.closed).toEqual({ code: 4403, reason: "not-allowed" });
+      expect(p.att).toBeNull();
+      expect(ctx.store.size).toBe(0);
+      expect(logged().some((m) => /ALLOWED_HOST_FPS has no valid Host key IDs/.test(m))).toBe(true);
+      expect(logged().some((m) => m.includes(`host not enrolled, refused: ${key.fp}`))).toBe(true);
+    }
+  });
+
+  it("admits a host listed in a messy ALLOWED_HOST_FPS (case, commas, whitespace, junk)", async () => {
+    const ctx = new FakeCtx(key.room);
+    const p = pending(ctx);
+    const room = await make(ctx, { ...env, ALLOWED_HOST_FPS: ` junk,${"e".repeat(64)}\n  ${key.fp.toUpperCase()} ,` } as Env);
+    await room.webSocketMessage(asWS(p), await hello(key));
+    expect(p.json()).toEqual([{ t: "ready", v: 0 }]);
+    expect(p.closed).toBeUndefined();
+    expect(logged()).toEqual([expect.stringMatching(/ignored 1 malformed entry/)]);
+  });
+
+  it("ALLOW_ANY_HOST=1 from the env admits any key while the list is empty", async () => {
+    const ctx = new FakeCtx(key.room);
+    const p = pending(ctx);
+    const room = await make(ctx, { ...env, ALLOWED_HOST_FPS: undefined, ALLOW_ANY_HOST: "1" } as Env);
+    await room.webSocketMessage(asWS(p), await hello(key));
+    expect(p.json()).toEqual([{ t: "ready", v: 0 }]);
+    expect(logged()).toEqual([expect.stringMatching(/ALLOW_ANY_HOST=1: any key may host/)]);
+  });
+
+  it("cuts off a restored host that ALLOWED_HOST_FPS no longer lists", async () => {
+    const ctx = new FakeCtx(ROOM);
+    const host = ctx.add("h", att({ id: "h", role: "host", fp: HOST_FP }));
+    const viewer = ctx.add("v", att({ id: "v", role: "viewer", fp: "e".repeat(64), sid: "s1", host: "h", users: ["uv", "uh"] }));
+    await make(ctx, { ...env, ALLOWED_HOST_FPS: "d".repeat(64) } as Env);
+    expect(host.json()).toEqual([{ t: "error", code: "not-allowed" }]);
+    expect(host.closed).toEqual({ code: 4403, reason: "not-allowed" });
+    expect(viewer.json()).toEqual([{ t: "peer-gone", sid: "s1" }]);
+    expect(viewer.closed).toEqual({ code: 1000, reason: "peer-gone" });
+    // Revoked, not detached (the revoke itself fails here: no TURN secrets).
+    expect(logged().filter((m) => /turn revoke failed/.test(m))).toHaveLength(2);
+    expect(ctx.store.has(DETACHED_KEY)).toBe(false);
   });
 });
 

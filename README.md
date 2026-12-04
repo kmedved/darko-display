@@ -13,7 +13,7 @@ Built by combining the best open-source building blocks rather than reinventing 
 
 - **Milestone 1 (daily driver: LAN & Tailscale, 3-mode fidelity, Mac audio)** — done.
 - **Milestone 2 (zero-VPN internet access + productivity extras)** — done: everything in [Milestone 2](#milestone-2) below is implemented and covered by the test matrix in [Building and testing](#building-and-testing).
-- **Milestone 3 (Picture-in-Picture, menu bar forwarding, privacy curtain, USB / Direct Wireless)** — not started.
+- **Milestone 3 (Picture in Picture, menu bar forwarding, Privacy Curtain, USB / Direct Wireless)** — implemented: see [Milestone 3](#milestone-3). The on-device checks (PiP start and lock interplay, curtain on real displays, USB plug and unplug, AWDL) are still to run.
 
 See [ARCHITECTURE_PLAN.md](ARCHITECTURE_PLAN.md) §3 for the milestones and the full design.
 
@@ -23,7 +23,7 @@ See [ARCHITECTURE_PLAN.md](ARCHITECTURE_PLAN.md) §3 for the milestones and the 
 | **Darko Viewer** | macOS 15.5+ | Glass Act's Viewer sources (`vendor/glassact/Apps/{Viewer,Shared}`) + `Apps/MacViewer` |
 | **Darko Display** | iOS 27+ (iPhone, iPhone Duo, iPad) | `Apps/iOS` + two leaf files of Glass Act's iPad app |
 
-The Mac apps compile upstream's app sources unchanged and plug in through the fork's two extension points (`HostExtensionPoint`, `ViewerExtensionPoint`; `vendor/glassact/docs/DESIGN.md` §15). Darko apps interoperate with stock Glass Act peers: a stock Viewer or Host simply never sees darko-display's extension, and each Milestone 2 session feature below (Auto-Unlock, All Screens, per-window Aa, the input lease) is negotiated through its own `DarkoFeatures` bit, so a peer without it keeps Milestone 1 behaviour.
+The Mac apps compile upstream's app sources unchanged and plug in through the fork's two extension points (`HostExtensionPoint`, `ViewerExtensionPoint`; `vendor/glassact/docs/DESIGN.md` §15). Darko apps interoperate with stock Glass Act peers: a stock Viewer or Host simply never sees darko-display's extension, and each session feature below (Auto-Unlock, All Screens, per-window Aa, the input lease, the menu bar, the Privacy Curtain) is negotiated through its own `DarkoFeatures` bit, so a peer without it keeps the older behaviour. Picture in Picture is the device's own and needs no bit.
 
 ## Milestone 2
 
@@ -87,23 +87,66 @@ A tap sent just before the network stalls is already queued on QUIC's reliable s
 - A Viewer whose lease ages out shows **Connection paused**. It reopens only after a fresh lease, a new picture, and the Host's acknowledgement of that very resync (`INPUT_RESYNC` / `INPUT_RESYNC_ACK`). Nothing is buffered for later.
 - If nothing fresh comes back for the age limit while the Host holds a button or key this session pressed, the Host lets go of it itself (`INPUT_LEASE_ACK`). A drag or a held key can't stay down through a blackout.
 
+## Milestone 3
+
+### Picture in Picture (iPhone and iPad)
+
+The session's picture keeps playing in a Picture in Picture window while you use other apps. It is **off by default** (a setting): while it plays, the network, the Mac's stream and its sound keep running in the background, which App Store Guideline 2.5.4 allows only for the feature actually in use, so PiP is offered only while a picture is showing, and a paused PiP window stops after 10 minutes. The rules are `PiPPolicy` (DarkoCore).
+
+- **App Lock wins.** PiP is never offered when App Lock relocks immediately, and otherwise stops 1 s before App Lock's relock comes due (the lease cutoff). A lock always ends it; the display layer is cleared with `flushAndRemoveImage()` so no frame of the Mac lingers in the PiP window, its restore animation or the app switcher.
+- The Mac's sound follows PiP (DarkoAudio's `PictureInPictureAudio`, derived from Sill).
+
+### Mac menu bar forwarding
+
+The menus of the app in front on the Mac, on the device: a **Menus** button (iPhone, iPad) and, on iPadOS 26/27, the system's own menu bar.
+
+- **Lazy, like Sill:** the Host's Accessibility mirror (`SillMenuMirror`) reads the top level (up to 32 menus), then one menu at a time (up to 500 items) when it is opened, never the whole tree. Reading a menu makes its app validate it, so nothing is read without a subscriber.
+- **Channel split:** a tree (`MENUBAR_TREE`, `DARKO_EXT 0x61`) of 8 KiB or less rides the control stream; a larger one goes, byte for byte, as TLV `0x20` on darko-display's bulk stream (`0xDB`), so a 500-font menu never delays input.
+- **Safe to press:** a menu choice (`MENUBAR_INVOKE`) is stamped with the Input Freshness Lease like any input, re-checked against the menu's version, and refused while the Mac is locked or another user has the screen, without touching the app.
+
+### Privacy Curtain
+
+While you work on the Mac remotely, its own screens can be dark (View › Curtain the Mac's Screen on the Mac Viewer, the session controls on iOS, or a saved Mac's **Curtain Screen While Connected**, synced with the host list). The code is `SillPrivacyCurtain`, derived from Sill; it needs the unsandboxed Darko Host (Developer ID), as shipped.
+
+- **How:** one opaque black window per screen at window level **1501** (above everything but the lock screen), left out of the capture with ScreenCaptureKit's excluded windows, so the Viewer keeps seeing normal pixels. The curtain reports itself up only once that exclusion is confirmed, so the remote picture never goes black. It never touches display gamma.
+- **Lock before lift:** when the session ends, the curtain waits 5 s for a reconnect, then locks the Mac and lifts only once the lock screen is confirmed. If the lock can't be confirmed it stays dark and tries again until it is, or until someone at the Mac lifts it locally: the **⌃⌥⌘⎋** hotkey, ⌃⌘Q (which locks), or Esc ×3 when that setting is on. A key or click at the Mac locks it; a local unlock takes the curtain back for the rest of the session, while a remote Auto-Unlock keeps it dark.
+- **Caveat:** the curtain is windows owned by the Host process. Quitting the Host, or a signal it handles, lifts it on the way out; but if the Host process dies (a crash, `kill -9`), the window server removes its windows at once and the desktop shows. The in-process watchdog only relaunches a hung Host; it can't keep the desktop concealed after the process is gone. A stopped process (a debugger breakpoint, `SIGSTOP`) keeps it dark, so Debug builds refuse the curtain while being traced.
+
+### USB and Direct Wireless
+
+Two nearby links run Glass Act's QUIC unchanged (`Packages/DarkoDirect`, `NWPacketTransport: PacketTransport`):
+
+- **USB:** a USB-C iPhone or iPad cabled to the Mac is an IP link (CDC NCM, IPv6 link-local); there is no usbmuxd. The app finds the Host's `_glassact._udp` listing on the wired interface and dials it pinned to that interface; the Host's existing UDP listener answers. Plugging in moves a session up to USB once the cable has settled; unplugging falls back to the LAN within seconds. A Mac-to-Mac cable is already a LAN (Thunderbolt Bridge).
+- **Direct Wireless** (peer-to-peer Wi-Fi, AWDL) works with no network between the devices. Off by default on the Host (status menu › **Direct Wireless Connection**). AWDL costs every session on the radio jitter, so the Host advertises `_darko-p2p._udp` only while it is idle, and devices browse it only while not connected (Search Nearby, or a Connect to a Mac reached that way before). Outside a pairing window a listing carries no name, only a privacy tag that rotates with every advertisement and that only devices already knowing the Mac's key can match. Only approved devices get in, without a prompt; **Allow New Devices Over Direct Wireless (5 min)** opens a pairing window in which new ones see the Mac's name and get the usual approval prompt.
+- **Path priority:** USB → LAN → P2P Wi-Fi → Tailscale / MagicDNS, with the ICE relay pre-warmed in parallel and used only when all of them fail (`ConnectionPathSelector`). A nearby link proves nothing until its pinned QUIC handshake completes, so an already-connected relay stays warm as its standby until then.
+- **Same-key takeover:** when a device redials on a new path (a cable pulled, Wi-Fi to cellular), the Host lets its own key replace its established session at once instead of refusing it until the dead path's 30 s idle timeout (a small `vendor/glassact` change, `QUICSessionTakeoverTests`).
+
+### Signaling Worker hardening
+
+- **Fleet enrollment, fail closed:** only Host keys listed in the Worker's `ALLOWED_HOST_FPS` secret may open a room (and so cause TURN credentials to be minted). With the secret missing, empty or invalid, every Host is refused. See [Server/SignalingWorker/README.md](Server/SignalingWorker/README.md#deploy).
+- **`preview_urls = false`** in `wrangler.toml`: no per-version preview URLs that would bypass a custom domain's WAF.
+
 ## Repository layout
 
 ```
 project.yml            XcodeGen spec → DarkoDisplay.xcodeproj (generated, git-ignored)
 Justfile               gen, build and test recipes (`just` lists them)
-Config/                xcconfigs (project, per app, signing, version, Sparkle), entitlements, Darko Host's Info.plist
+Config/                xcconfigs (project, per app, signing, version, Sparkle), entitlements, the Mac apps' Info.plists
 Apps/
-  MacHost/             Darko Host's extension: fidelity, audio, relay host, Auto-Unlock service, per-window Aa, status menu
-  MacViewer/           Darko Viewer's extension: fidelity, audio, relay settings, All Screens, Auto-Unlock, iCloud host list
+  MacHost/             Darko Host's extension: fidelity, audio, relay host, Auto-Unlock service, per-window Aa, menu bar
+                       mirror, Privacy Curtain, Direct Wireless, status menu
+  MacViewer/           Darko Viewer's extension: fidelity, audio, relay settings, Direct Wireless, All Screens,
+                       Auto-Unlock, Privacy Curtain, iCloud host list
   iOS/                 Darko Display (SwiftUI): GlassActDerived/, DuoDerived/, Darko/
 Packages/
-  DarkoKit/            DarkoCore (wire, fidelity, layout, input lease), DuoDerived (incl. AutoUnlock,         MIT
-                       MultiScreen), DarkoSync (host directory)
-  SillDerived/         SillPosture, SillTextScale, SillTextScaleUI (Aa), SillWindowResize (per-window Aa)    Apache-2.0
+  DarkoKit/            DarkoCore (wire, fidelity, layout, input lease, PiP policy), DuoDerived (incl.       MIT
+                       AutoUnlock, MultiScreen), DarkoSync (host directory)
+  SillDerived/         SillPosture, SillTextScale, SillTextScaleUI (Aa), SillWindowResize (per-window Aa),  Apache-2.0
+                       SillMenuMirror, SillMenuUI (menu bar), SillPrivacyCurtain
   DarkoAudio/          DarkoAudioWire, DarkoAudioCodec (AAC-ELD), DarkoAudioHost, DarkoAudioPlayout          Apache-2.0
   DarkoEngine/         DarkoHostEngine (macOS), DarkoViewerEngine: session glue on Glass Act's engines      MIT
   DarkoRelay/          zero-VPN path: signaling client, ICE packet transport, path selector (+ DarkoICE)    MIT
+  DarkoDirect/         nearby links: NWPacketTransport, USB / Direct Wireless discovery, AWDL listener       MIT
 Go/DarkoICE/           Pion ICE behind a C API → DarkoICE.xcframework (scripts/build-ice.sh); cmd/turnd     MIT
 Server/SignalingWorker/  Cloudflare Worker + Durable Object: signaling and TURN credentials (TypeScript)     MIT
 Tests/
@@ -132,9 +175,9 @@ just gen                          # DarkoICE.xcframework if stale, then project.
 | `just gen` | `just ice`, then `xcodegen generate`. Rerun after adding a file or bumping `vendor/glassact`. |
 | `just test-ice` | `Go/DarkoICE`'s tests (the C API, sessions, a local TURN relay) under `go test -race`. |
 | `just test-worker` | `Server/SignalingWorker`: `tsc` type-check, then the Vitest suite (`npm ci` first when `node_modules` is missing). |
-| `just test-logic` | The Swift packages' tests on this Mac: DarkoKit, SillDerived, DarkoAudio, DarkoEngine. |
+| `just test-logic` | The Swift packages' tests on this Mac: DarkoKit, SillDerived, DarkoAudio, DarkoEngine, DarkoDirect (real QUIC over `NWPacketTransport` on loopback). |
 | `just test-relay` | DarkoRelay's tests on this Mac: real QUIC over Pion ICE, including relay-only paths through `turnd` over TURN UDP, TCP and TLS. |
-| `just test-glassact` | `vendor/glassact`'s fast suite, then the fork's Darko suites in full. |
+| `just test-glassact` | `vendor/glassact`'s fast suite, then the fork's real-QUIC Darko suites in full (`DarkoStreamTests`, `QUICSessionTakeoverTests`). |
 | `just build-mac` | Darko Host and Darko Viewer: Debug, arm64, unsigned → `.build/dd/Build/Products/Debug/`. |
 | `just test-ios` | DarkoDisplayTests on the three simulators at once (`scripts/test-ios.sh`). |
 | `just test-ios-ui` | DarkoDisplayUITests (launch smoke tests) on iPhone Duo. |
@@ -142,7 +185,7 @@ just gen                          # DarkoICE.xcframework if stale, then project.
 
 Each app target runs `vendor/glassact/scripts/build-rust --xcode` before compiling (Glass Act's Rust library: AV1 and QUIC) and `scripts/xcode/bundle-notices.sh` after, so a plain Xcode build needs nothing else once `just gen` has run. Open `DarkoDisplay.xcodeproj` after `just gen` to work in Xcode; never edit the generated project, edit `project.yml` and `Config/` instead.
 
-`just bump-glassact` moves the submodule to the fork branch's tip, checks that `Config/InfoPlists/DarkoHost-Info.plist` still matches upstream's Host plist key for key, and regenerates the project.
+`just bump-glassact` moves the submodule to the fork branch's tip, checks that `Config/InfoPlists/DarkoHost-Info.plist` and `DarkoViewer-Info.plist` still match upstream's Host and Viewer plists key for key, and regenerates the project.
 
 ## Signing
 

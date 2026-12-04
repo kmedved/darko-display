@@ -42,6 +42,14 @@ public enum DarkoWire {
         public static let inputResync: UInt8 = 0x52
         public static let inputResyncAck: UInt8 = 0x53
         public static let inputLeaseAck: UInt8 = 0x54
+        // M3 Mac menu bar (`DarkoFeatures.menuBar`). Layouts in `DarkoWireMenuBar.swift`.
+        public static let menuBarRequest: UInt8 = 0x60
+        public static let menuBarTree: UInt8 = 0x61
+        public static let menuBarInvoke: UInt8 = 0x62
+        public static let menuBarResult: UInt8 = 0x63
+        // M3 Privacy Curtain (`DarkoFeatures.privacyCurtain`). Layouts in `DarkoWireCurtain.swift`.
+        public static let curtainSet: UInt8 = 0x70
+        public static let curtainState: UInt8 = 0x71
         /// M2/M3 numbers; the ones above are claimed, the rest of the range still decodes to `.unknown`.
         public static let reserved: ClosedRange<UInt8> = 0x20 ... 0x7F
         public static let experimental: ClosedRange<UInt8> = 0x80 ... 0xFF
@@ -89,8 +97,14 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable {
     /// `INPUT_LEASE` / `INPUT_STAMP` / `INPUT_RESYNC`: the Host refuses INPUT stamped with an expired token. Without
     /// it, INPUT is plain Glass Act and only the Viewer's stall gate holds stale input back.
     public static let inputLease = DarkoFeatures(rawValue: 1 << 5)
-    /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
-    public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease]
+    /// `MENUBAR_*` and the bulk stream's (`0xDB`) `MENU_TREE` (the Mac's menu bar on the Viewer).
+    public static let menuBar = DarkoFeatures(rawValue: 1 << 6)
+    /// `CURTAIN_SET` / `CURTAIN_STATE` (the Mac's own screens dark while the Viewer sees them).
+    public static let privacyCurtain = DarkoFeatures(rawValue: 1 << 7)
+    /// Everything this build implements (`0xFF`). The features in force are the intersection of both `EXT_HELLO`s,
+    /// so an M2 peer (`0x3F`) keeps the menu bar and the curtain off. Picture in Picture is the Viewer's own: no bit.
+    public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
+                                            .menuBar, .privacyCurtain]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -188,6 +202,13 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case inputResync(DarkoInputResync)
     case inputResyncAck(DarkoInputResyncAck)
     case inputLeaseAck(DarkoInputLeaseAck)
+    case menuBarRequest(DarkoMenuBarRequest)
+    /// Inline only when small (`DarkoMenuWire.route`); a larger tree's same payload rides the bulk stream.
+    case menuBarTree(DarkoMenuBarTree)
+    case menuBarInvoke(DarkoMenuBarInvoke)
+    case menuBarResult(DarkoMenuBarResult)
+    case curtainSet(DarkoCurtainSet)
+    case curtainState(DarkoCurtainState)
     case unknown(sub: UInt8, body: [UInt8])
 
     public var sub: UInt8 {
@@ -211,6 +232,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case .inputResync: DarkoWire.Sub.inputResync
         case .inputResyncAck: DarkoWire.Sub.inputResyncAck
         case .inputLeaseAck: DarkoWire.Sub.inputLeaseAck
+        case .menuBarRequest: DarkoWire.Sub.menuBarRequest
+        case .menuBarTree: DarkoWire.Sub.menuBarTree
+        case .menuBarInvoke: DarkoWire.Sub.menuBarInvoke
+        case .menuBarResult: DarkoWire.Sub.menuBarResult
+        case .curtainSet: DarkoWire.Sub.curtainSet
+        case .curtainState: DarkoWire.Sub.curtainState
         case let .unknown(sub, _): sub
         }
     }
@@ -260,6 +287,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case let .inputResync(m): m.encode(into: &w)
         case let .inputResyncAck(m): m.encode(into: &w)
         case let .inputLeaseAck(m): m.encode(into: &w)
+        case let .menuBarRequest(m): m.encode(into: &w)
+        case let .menuBarTree(m): m.encode(into: &w)
+        case let .menuBarInvoke(m): m.encode(into: &w)
+        case let .menuBarResult(m): m.encode(into: &w)
+        case let .curtainSet(m): m.encode(into: &w)
+        case let .curtainState(m): m.encode(into: &w)
         case let .unknown(_, body):
             w.bytes(body)
         }
@@ -329,6 +362,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case DarkoWire.Sub.inputResync: return DarkoInputResync.decode(&r).map { .inputResync($0) }
         case DarkoWire.Sub.inputResyncAck: return DarkoInputResyncAck.decode(&r).map { .inputResyncAck($0) }
         case DarkoWire.Sub.inputLeaseAck: return DarkoInputLeaseAck.decode(&r).map { .inputLeaseAck($0) }
+        case DarkoWire.Sub.menuBarRequest: return DarkoMenuBarRequest.decode(&r).map { .menuBarRequest($0) }
+        case DarkoWire.Sub.menuBarTree: return DarkoMenuBarTree.decode(&r).map { .menuBarTree($0) }
+        case DarkoWire.Sub.menuBarInvoke: return DarkoMenuBarInvoke.decode(&r).map { .menuBarInvoke($0) }
+        case DarkoWire.Sub.menuBarResult: return DarkoMenuBarResult.decode(&r).map { .menuBarResult($0) }
+        case DarkoWire.Sub.curtainSet: return DarkoCurtainSet.decode(&r).map { .curtainSet($0) }
+        case DarkoWire.Sub.curtainState: return DarkoCurtainState.decode(&r).map { .curtainState($0) }
         default:
             return .unknown(sub: sub, body: Array(payload))
         }

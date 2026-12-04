@@ -214,6 +214,19 @@ final class HostDirectoryModel {
         try? backend.save(record)
         reload()
     }
+
+    /// The Privacy Curtain goes up on this Mac as this device connects to it (M3: `HostRecordV1.curtainOnConnect`,
+    /// synced; off leaves the record without it, as an M2 record).
+    func setCurtainOnConnect(for fingerprint: String, _ on: Bool) {
+        let fp = HostRecordV1.canonicalFingerprint(fingerprint)
+        guard let backend, var record = backend.record(fingerprint: fp) else { return }
+        let new: Bool? = on ? true : nil
+        guard new != record.curtainOnConnect else { return }
+        record.curtainOnConnect = new
+        record.editedAt = HostRecordV1.quantized(Date())
+        try? backend.save(record)
+        reload()
+    }
 }
 
 // MARK: - Views

@@ -6,9 +6,11 @@ PRODUCT_BUNDLE_IDENTIFIER = $(DARKO_BUNDLE_PREFIX).viewer
 // Upstream's Viewer floor.
 MACOSX_DEPLOYMENT_TARGET = 15.5
 
-// Reused as is: GlassActCommit, SUFeedURL, SUPublicEDKey, SUEnableInstallerLauncherService, Bonjour _glassact._udp.
-// The sandboxed Viewer's data already lives in its own container (bundle ID), so it needs no GlassActAppFolder.
-INFOPLIST_FILE = vendor/glassact/Apps/Viewer-Info.plist
+// Upstream's Viewer-Info.plist keys (GlassActCommit, SUFeedURL, SUPublicEDKey, SUEnableInstallerLauncherService,
+// Bonjour _glassact._udp) plus Bonjour _darko-p2p._udp for Direct Wireless (M3). Keep its keys in step with
+// vendor/glassact/Apps/Viewer-Info.plist on every submodule bump. The sandboxed Viewer's data already lives in its
+// own container (bundle ID), so it needs no GlassActAppFolder.
+INFOPLIST_FILE = Config/InfoPlists/DarkoViewer-Info.plist
 INFOPLIST_KEY_CFBundleDisplayName = Darko Viewer
 INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities
 INFOPLIST_KEY_NSPrincipalClass = NSApplication

@@ -10,8 +10,14 @@
 // M2: a DEBUG launch fake (`LaunchFakes`: `--darko-fake-displays`, `--darko-fake-locked-stays`,
 // `--darko-fake-window-min`) shows the session screen with no connection; the lock going off (turned off, or the
 // passcode gone) deletes every saved Mac password (`AppLock.onDisabled`).
+// M3 (menu bar blueprint §4.4): the app delegate is a `UIResponder` in every build, and its `buildMenu(with:)` puts the
+// Mac's menus of the session in the app's one window into the iPad's menu bar (SillMenuUI's `MacMenuBar`, focus from
+// `MacMenuHub.shared`, rebuilt through `UIMenuSystem.main.setNeedsRebuild()`); no key commands are added (plain ⌘
+// shortcuts belong to the Mac); `-DarkoMenuDump` (DEBUG) prints each build and shows its line at the bottom of the
+// window (`darko.menuDump`, for the UI tests).
 import DuoDerived
 import GlassActSession
+import SillMenuUI
 import SillPosture
 import SwiftUI
 import UIKit
@@ -21,9 +27,7 @@ struct DarkoDisplayApp: App {
     /// The unit tests' host: no session, no lock prompt, no Bonjour, no push registration.
     static let hostingUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
-    #if DARKO_CLOUDKIT
     @UIApplicationDelegateAdaptor(PushRegistration.self) private var pushRegistration
-    #endif
 
     /// The one host directory, shared by every window: two iPad windows never run competing sync engines over the
     /// same store file. The unit tests' host gets an empty one (the tests make their own).
@@ -41,19 +45,67 @@ struct DarkoDisplayApp: App {
     }
 }
 
-#if DARKO_CLOUDKIT
-/// CKSyncEngine's silent pushes (UIBackgroundModes remote-notification, `aps-environment`): the app registers once at
-/// launch, as the Mac Viewer does, and the engine handles the pushes itself. Nothing syncs before the app lock opens:
-/// the shared host directory starts at the first window's first unlock.
+/// The app delegate. Under `DARKO_CLOUDKIT`, CKSyncEngine's silent pushes (UIBackgroundModes remote-notification,
+/// `aps-environment`): the app registers once at launch, as the Mac Viewer does, and the engine handles the pushes
+/// itself. Nothing syncs before the app lock opens: the shared host directory starts at the first window's first
+/// unlock. In every build, the iPad's menu bar (a responder, so `buildMenu(with:)` reaches it).
 @MainActor
-final class PushRegistration: NSObject, UIApplicationDelegate {
+final class PushRegistration: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        #if DARKO_CLOUDKIT
         if !DarkoDisplayApp.hostingUnitTests { application.registerForRemoteNotifications() }
+        #endif
         return true
     }
+
+    /// The main menu: the Mac's menus of the session in the app's one window, after View (`MacMenuBar`). Only
+    /// menus: no `UIKeyCommand` or `UICommand` (the Mac's own shortcuts reach it as keys).
+    override func buildMenu(with builder: any UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .main else { return }
+        let line = MacMenuBar.build(builder)
+        #if DEBUG
+        if MenuBarDump.enabled {
+            print("menubar: \(line)")
+            MenuBarDump.shared.line = line
+        }
+        #else
+        _ = line
+        #endif
+    }
+}
+
+#if DEBUG
+/// `-DarkoMenuDump 1`: the main menu's last build, as `MacMenuBar.build` described it.
+@MainActor @Observable
+final class MenuBarDump {
+    static let shared = MenuBarDump()
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: "DarkoMenuDump") }
+    var line = ""
 }
 #endif
+
+/// DEBUG `-DarkoMenuDump 1`: the menu bar's last build in a line at the bottom of the window (`darko.menuDump`).
+/// Nothing in a release build.
+struct MenuBarDumpOverlay: ViewModifier {
+    func body(content: Content) -> some View {
+        #if DEBUG
+        content.overlay(alignment: .bottom) {
+            if MenuBarDump.enabled, !MenuBarDump.shared.line.isEmpty {
+                Text("menubar: \(MenuBarDump.shared.line)")
+                    .font(.caption2.monospaced())
+                    .padding(4)
+                    .background(.thinMaterial, in: .rect(cornerRadius: 6))
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("darko.menuDump")
+            }
+        }
+        #else
+        content
+        #endif
+    }
+}
 
 /// What one window owns (the host directory is the app's, shared).
 @MainActor
@@ -97,6 +149,7 @@ struct SessionWindow: View {
                    canvasOverride: Self.canvasOverride)
             .layoutHarness()
             .readsDuoPosture()
+            .modifier(MenuBarDumpOverlay())
             .focusedSceneValue(\.sessionModel, model)
             .background(SceneTitle(title: model.phase == .inSession ? model.sessionName : nil))
             .onChange(of: scenePhase) { old, new in scenePhaseChanged(from: old, to: new) }

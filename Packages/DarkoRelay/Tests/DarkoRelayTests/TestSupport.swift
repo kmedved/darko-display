@@ -6,6 +6,7 @@ import CryptoKit
 import DarkoRelay
 import Foundation
 import GlassActTransport
+import Network
 import Security
 
 /// A value behind a lock, for counters and boxes shared with callback queues.
@@ -278,3 +279,19 @@ func makeIdentity(_ name: String) throws -> (identity: SecIdentity, fingerprint:
 let repositoryRoot: URL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
+
+/// lo0, as Network.framework reports it: a `LinkCandidate` pins its dial to an `NWInterface`, which has no public
+/// initializer.
+func loopbackInterface() async -> NWInterface? {
+    let monitor = NWPathMonitor(requiredInterfaceType: .loopback)
+    let pending = Locked<CheckedContinuation<NWInterface?, Never>?>(nil)
+    return await withCheckedContinuation { continuation in
+        pending.set(continuation)
+        monitor.pathUpdateHandler = { path in
+            guard let continuation = pending.mutate({ c in defer { c = nil }; return c }) else { return }
+            monitor.cancel()
+            continuation.resume(returning: path.availableInterfaces.first { $0.type == .loopback })
+        }
+        monitor.start(queue: DispatchQueue(label: "test.loopback.monitor"))
+    }
+}

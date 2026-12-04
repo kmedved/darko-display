@@ -18,12 +18,12 @@ struct DarkoWireProductivityTests {
                 && DarkoWire.Sub.windowAaCaps == 0x42)
         #expect(DarkoFeatures.autoUnlock.rawValue == 4 && DarkoFeatures.overview.rawValue == 8
                 && DarkoFeatures.windowAa.rawValue == 16)
-        #expect(DarkoFeatures.all.rawValue == 0x3F)
+        #expect(DarkoFeatures.all.rawValue == 0xFF) // M3 adds the menu bar (1 << 6) and the curtain (1 << 7)
         #expect(DarkoWire.extVersion == 1) // additive sub-ops only
         // The features in force are the intersection: an M1 Host keeps M2 off.
         #expect(DarkoFeatures.all.intersection([.fidelity, .audio]) == [.fidelity, .audio])
         let hello = DarkoExtMessage.extHello(DarkoExtHello())
-        #expect(hello.encodePayload() == [0x01, 0x3F, 0x00, 0x00, 0x00, 0x01, 0x01])
+        #expect(hello.encodePayload() == [0x01, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x01])
     }
 
     // MARK: Exact bytes

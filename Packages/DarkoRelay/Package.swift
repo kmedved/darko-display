@@ -6,7 +6,8 @@
 //   CoreFoundation, so no linker settings are needed here.
 // - DarkoRelay: the signaling client (Server/SignalingWorker), the ICE packet path under Glass Act's QUIC
 //   (`ICEPacketTransport: PacketTransport`), one ICE negotiation (`ICESession`), the Host's relay coordinator
-//   (`RelayHost`, macOS), and the Viewer's path race (`ConnectionPathSelector`).
+//   (`RelayHost`, macOS), and the Viewer's path race (`ConnectionPathSelector`), which also tries the nearby links
+//   of DarkoDirect (USB, Direct Wireless) in their place in the order (Milestone 3).
 //
 // The xcframework must exist before package resolution (SwiftPM validates binary targets then), so run
 // `just ice` / `scripts/build-ice.sh --if-needed` first. vendor/glassact links its Rust static library from
@@ -35,6 +36,7 @@ let package = Package(
     dependencies: [
         .package(path: "../../vendor/glassact"),
         .package(path: "../DarkoKit"),
+        .package(path: "../DarkoDirect"),
     ],
     targets: [
         .binaryTarget(name: "DarkoICE", path: "Binaries/DarkoICE.xcframework"),
@@ -44,6 +46,7 @@ let package = Package(
                 "DarkoICE",
                 .product(name: "GlassActViewer", package: "glassact"),
                 .product(name: "DarkoSync", package: "DarkoKit"),
+                .product(name: "DarkoDirect", package: "DarkoDirect"),
             ],
             swiftSettings: strictLibrary
         ),
@@ -55,6 +58,7 @@ let package = Package(
                 "DarkoRelay",
                 .product(name: "GlassActViewer", package: "glassact"),
                 .product(name: "DarkoSync", package: "DarkoKit"),
+                .product(name: "DarkoDirect", package: "DarkoDirect"),
             ],
             swiftSettings: strict
         ),

@@ -7,6 +7,21 @@ This package is licensed under the Apache License, Version 2.0 (see LICENSE).
 Sill ships no NOTICE file of its own, so none is carried forward. Every source
 file derived from Sill names the Sill file it came from, carries Sill's
 copyright notice, and states the changes made to it (Apache-2.0 §4(b), §4(c)).
+No target here imports Glass Act, DarkoKit, DarkoEngine or DarkoAudio.
+
+SillPosture and SillTextScale / SillTextScaleUI (the Viewer's Duo postures and
+its Aa control) add these files derived from Sill:
+
+  Sources/SillPosture/DuoPosture.swift               from iOSClient/DuoPosture.swift
+  Sources/SillPosture/DuoPostureReader.swift         from iOSClient/DuoPostureReader.swift
+  Sources/SillTextScale/TextScale.swift              from Sources/StreamProtocol/TextScale.swift
+  Sources/SillTextScaleUI/TextScaleControl.swift     from iOSClient/StreamScreen.swift (TextScaleControl)
+  Sources/SillTextScaleUI/TextScaleRuler.swift       from iOSClient/StreamScreen.swift (TextScaleControl's ruler)
+
+and these tests, written for darko-display, that check Sill's values:
+
+  Tests/SillDerivedTests/SillPostureTests.swift
+  Tests/SillDerivedTests/SillTextScaleTests.swift
 
 SillWindowResize (the Mac Host's per-window Aa, sizing and restore; macOS only)
 adds these files derived from Sill's Sources/SillHost and Tests/checks:
@@ -29,3 +44,60 @@ and these files written for darko-display (Apache-2.0, no Sill code):
   Tests/SillDerivedTests/WindowAaFakes.swift
   Tests/SillDerivedTests/WindowLedgerStoreTests.swift
   Tests/SillDerivedTests/WindowAaResizerTests.swift
+
+SillMenuMirror (the Mac Host's mirror of the streamed app's menu bar; pure
+types on every platform, the Accessibility reader macOS only) adds these files
+derived from Sill:
+
+  Sources/SillMenuMirror/MenuFormat.swift            from Sources/SillHost/MenuFormat.swift
+                                                     (with Sources/StreamProtocol/SafeText.swift's
+                                                     bounds and Sources/StreamProtocol/MacMenu.swift's
+                                                     item and path)
+  Sources/SillMenuMirror/MenuPolicy.swift            from Sources/SillHost/MenuPolicy.swift
+  Sources/SillMenuMirror/MenuReader.swift            from Sources/SillHost/MenuReader.swift
+  Sources/SillMenuMirror/MenuMirror.swift            from Sources/SillHost/MenuMirror.swift
+  Tests/SillDerivedTests/SillMenuFormatTests.swift   from Tests/checks/menus/main.swift
+  Tests/SillDerivedTests/SillMenuPolicyTests.swift   from Tests/checks/menus/main.swift
+
+and this test written for darko-display (Apache-2.0, no Sill code):
+
+  Tests/SillDerivedTests/SillMenuMirrorTests.swift
+
+SillMenuUI (the Viewer's Mac menus: the iPad's menu bar and the Menus button;
+the model on every platform, UIKit iOS only) adds these files derived from Sill:
+
+  Sources/SillMenuUI/MacMenuSource.swift             from Sources/StreamProtocol/MacMenu.swift
+                                                     (with Sources/StreamProtocol/SafeText.swift)
+  Sources/SillMenuUI/MacMenuState.swift              from iOSClient/MacMenuState.swift
+  Sources/SillMenuUI/MacMenuModel.swift              from iOSClient/StreamClient.swift
+                                                     (its "The Mac's menus" extension)
+  Sources/SillMenuUI/MacMenuHub.swift                from iOSClient/MacMenuHub.swift
+  Sources/SillMenuUI/MacMenuElements.swift           from iOSClient/MacMenuElements.swift
+  Sources/SillMenuUI/MacMenuBar.swift                from iOSClient/SillAppDelegate.swift
+                                                     (its MacMenuBar enum)
+
+and this test written for darko-display (Apache-2.0, no Sill code):
+
+  Tests/SillDerivedTests/SillMenuModelTests.swift
+
+SillPrivacyCurtain (the Mac Host's Privacy Curtain; the policy on every
+platform, the windows, the pointer and the watchdog macOS only) adds these
+files derived from Sill:
+
+  Sources/SillPrivacyCurtain/CurtainPolicy.swift     from Sources/SillHost/DarkenPolicy.swift
+                                                     (with Sources/SillHost/PrivacyPolicy.swift's
+                                                     lock confirmation)
+  Sources/SillPrivacyCurtain/WindowCurtain.swift     from Sources/SillHost/PrivacyCurtain.swift
+                                                     (WindowCurtain and CurtainView)
+  Sources/SillPrivacyCurtain/PointerHider.swift      from Sources/SillHost/PrivacyCurtain.swift
+                                                     (PointerHider and PointerCalls)
+  Sources/SillPrivacyCurtain/CurtainWatchdog.swift   from Sources/SillHost/PrivacyWatchdog.swift
+  Tests/SillDerivedTests/CurtainPolicyTests.swift    from Tests/checks/darken/main.swift
+
+and these tests written for darko-display (Apache-2.0, no Sill code):
+
+  Tests/SillDerivedTests/CurtainWatchdogTests.swift
+  Tests/SillDerivedTests/PointerHiderTests.swift
+
+The curtain never touches display gamma and never calls
+CGDisplayRestoreColorSyncSettings().

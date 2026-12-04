@@ -1,5 +1,6 @@
 import { type Role, authMessage, fingerprint, roomFor, toBase64 } from "../src/auth";
 import { type Attachment, type Ports, RoomCore, type ServerMessage } from "../src/core";
+import type { HostPolicy } from "../src/fleet";
 import { CloudflareTurn, type FetchFn, type Turn } from "../src/turn";
 
 export const TTL = 14_400;
@@ -121,6 +122,9 @@ export class FakeCloudflare {
 
 // ---- RoomCore harness ------------------------------------------------------------------------
 
+/** A Host policy enrolling exactly these keys (what a parsed ALLOWED_HOST_FPS gives). */
+export const enrolled = (...keys: Key[]): HostPolicy => ({ kind: "enrolled", fps: new Set(keys.map((k) => k.fp)) });
+
 export interface HelloOverrides {
   nonce?: string;
   ts?: number;
@@ -139,6 +143,7 @@ export class Harness {
   /** What `persist` wrote: the hibernation source of truth (Room nulls it on close). */
   readonly atts = new Map<string, Attachment>();
   readonly alarms: number[] = [];
+  readonly logs: string[] = [];
   readonly store = new Map<string, unknown>();
   readonly cf = new FakeCloudflare();
   readonly turn: Turn;
@@ -147,10 +152,12 @@ export class Harness {
 
   constructor(
     readonly room: string,
+    /** Fleet enrollment; changing it takes effect at the next `hibernate()`, like a redeploy. */
+    public hosts: HostPolicy,
     turn?: Turn,
   ) {
     this.turn = turn ?? new CloudflareTurn("key-id", "api-token", this.cf.fetch);
-    this.core = new RoomCore(room, this.ports(), TTL);
+    this.core = new RoomCore(room, this.ports(), TTL, hosts);
   }
 
   ports(): Ports {
@@ -172,12 +179,14 @@ export class Harness {
       },
       persist: (id, att) => void this.atts.set(id, structuredClone(att)),
       schedule: (at) => void this.alarms.push(at),
+      log: (msg) => void this.logs.push(msg),
     };
   }
 
   /** Hibernation: drop the core, rebuild one from the persisted attachments + storage only. */
   async hibernate(): Promise<void> {
-    this.core = new RoomCore(this.room, this.ports(), TTL, [...this.atts.values()].map((a) => structuredClone(a)));
+    const restored = [...this.atts.values()].map((a) => structuredClone(a));
+    this.core = new RoomCore(this.room, this.ports(), TTL, this.hosts, restored);
     await this.core.reconcile();
   }
 

@@ -240,5 +240,12 @@ import Testing
         }
         #expect(RelayPathLabel.text(for: PacketPathInfo(kind: .ice, route: .relayed, isRemotePath: true))
             == "Internet · Relayed")
+        // Milestone 3's nearby links; a dialed address's kind never relabels them.
+        let usb = PacketPathInfo(kind: .usb, isRemotePath: false)
+        let p2p = PacketPathInfo(kind: .peerToPeer, isRemotePath: false)
+        #expect(RelayPathLabel.text(for: usb) == "Direct · USB")
+        #expect(RelayPathLabel.text(for: p2p) == "Direct · P2P Wi-Fi")
+        #expect(RelayPathLabel.text(for: usb, directKind: .tailscale, directHost: "100.101.1.2") == "Direct · USB")
+        #expect(RelayPathLabel.text(for: p2p, directKind: .tailscale) == "Direct · P2P Wi-Fi")
     }
 }

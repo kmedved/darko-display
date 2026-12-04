@@ -14,9 +14,12 @@
 //   Mac Viewer's sound when its window is occluded.
 // - Inputs are DarkoAudioWire's messages (stamps from `captureUS`, Host mach µs) and Glass Act's
 //   presented pictures (`picturePresented`), with the playout's `pictureLead` (default `.presented`).
-// - Picture in Picture (Sill's PictureInPicturePolicy) is left out (darko-display M3); iOS keeps the app
-//   and scene foreground rules, `.playback` with `.mixWithOthers`, interruptions, route changes
-//   (headphones out mutes) and media-services resets.
+// - Picture in Picture as Sill's: `setPictureInPicture(active:paused:)` (two Bools for Sill's
+//   PictureInPicturePolicy.State) makes the sound heard while this Viewer's picture plays there
+//   (`PictureInPictureAudio.heard`); `holdSessionForPictureInPicture` and `preparePictureInPictureCategory`
+//   hold and prepare `SharedSession` as Sill's do, with os.Logger lines; `isHeard` reads the rule's answer.
+//   iOS keeps the app and scene foreground rules, `.playback` with `.mixWithOthers`, interruptions, route
+//   changes (headphones out mutes) and media-services resets.
 // - iOS 27 APIs where iOS 27 deprecates Sill's: interruptions from `didBecomeInactiveNotification` /
 //   `resumptionRecommendationNotification`, and the throwing `connectNode`, `playAudio` and
 //   `installAudioTap` (the Mac, deployment 14.4, keeps the older calls).
@@ -54,7 +57,8 @@ public enum ViewerClock {
 /// output. Every line of ours runs on `queue`.
 ///
 /// The engine runs while a format has come, sound is not muted, the app is heard (iOS: the app and its
-/// scene in the foreground; macOS: always, a Viewer plays behind other windows as a video player does),
+/// scene in the foreground, or its picture playing in Picture in Picture; macOS: always, a Viewer plays
+/// behind other windows as a video player does),
 /// and a packet came within 10 s. iOS: the audio session (`.playback`, mixing with other audio, so it
 /// never stops the person's music) is active only while an engine runs. macOS: a latency-critical
 /// activity is held while it runs, so App Nap never coalesces the queue's timers. It stops on mute, in
@@ -90,7 +94,14 @@ public final class AudioOutput: @unchecked Sendable {
     private var muted = false
     private var appForeground = true
     private var sceneForeground = true
-    private var heard: Bool { appForeground && sceneForeground }
+    /// This Viewer's picture in Picture in Picture (AVKit's didStart … didStop), and paused there.
+    private var pipActive = false
+    private var pipPaused = false
+    /// The app and the scene in the foreground, or Picture in Picture playing (PictureInPictureAudio.heard).
+    private var heard: Bool {
+        PictureInPictureAudio.heard(appForeground: appForeground, sceneForeground: sceneForeground,
+                                    pipActive: pipActive, pipPaused: pipPaused)
+    }
     /// The session's connection is live (between `sessionStarted` and `sessionEnded`).
     private var sessionLive = false
     /// A start that failed (iOS: the session refused during a call): no start until it may work again.
@@ -256,6 +267,22 @@ public final class AudioOutput: @unchecked Sendable {
             foregroundChanged()
         }
     }
+
+    /// This Viewer's Picture in Picture: while it plays (active, not paused), the sound is heard with the
+    /// app in the background; paused or stopped, it is not, and the engine stops after a fade. Any thread.
+    public func setPictureInPicture(active: Bool, paused: Bool) {
+        queue.async { [self] in
+            guard pipActive != active || pipPaused != paused else { return }
+            pipActive = active
+            pipPaused = paused
+            playoutSay("audio: Picture in Picture \(active ? (paused ? "paused" : "playing") : "off"): sound \(heard ? "heard" : "not heard")")
+            foregroundChanged()
+        }
+    }
+
+    /// Whether the sound is heard now (the foreground rules and Picture in Picture; mute aside). Waits for
+    /// `queue`: never call it from there.
+    public var isHeard: Bool { queue.sync { heard } }
 
     /// The session goes away from home or comes home (the cover's start and bounds). Any thread.
     public func setAway(_ on: Bool) { queue.async { [self] in away = on; model.away(on) } }
@@ -529,7 +556,7 @@ public final class AudioOutput: @unchecked Sendable {
 
     private func foregroundChanged() {
         updateSilence()
-        if !heard { stopEngine(reason: "in the background", fade: true) }
+        if !heard { stopEngine(reason: pipActive ? "Picture in Picture paused" : "in the background", fade: true) }
     }
 
     /// Nothing is decoded while the sound cannot be heard: muted, in the background, or with a start
@@ -939,7 +966,7 @@ private enum SharedSession {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var engines = 0
 
-    /// Activated (`.playback`, mixing with other audio) for one more engine.
+    /// Activated (`.playback`, mixing with other audio) for one more engine, or Picture in Picture's hold.
     static func take() throws {
         lock.lock()
         defer { lock.unlock() }
@@ -951,13 +978,61 @@ private enum SharedSession {
         engines += 1
     }
 
-    /// One engine fewer; the last lets the session go.
+    /// The category every holder sets (`take`), set without activating anything: Picture in Picture needs a
+    /// `.playback` session. Not under the lock: it is the category `take` sets too, so the order of the two
+    /// does not matter, and the main thread, which calls this, must never wait behind another holder's
+    /// activation.
+    static func prepareCategory() {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        } catch {
+            playoutSay("audio: Picture in Picture: the audio session's category: \(error.localizedDescription)")
+        }
+    }
+
+    /// One engine (or Picture in Picture's hold) fewer; the last lets the session go.
     static func give() {
         lock.lock()
         defer { lock.unlock() }
         engines = max(0, engines - 1)
         guard engines == 0 else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+extension AudioOutput {
+    /// Picture in Picture's hold on the app's audio session: `.playback`, mixing with other audio, active
+    /// while a window's picture is offered for Picture in Picture in the foreground or shows there
+    /// (PictureInPictureHold), so iOS finds a playback session when it decides, and never stops the
+    /// person's music: one more holder beside the engines that play (`SharedSession`). Returns whether it
+    /// holds the session now. Any thread, off the main one: activating a session can block a while
+    /// (PictureInPictureSessionHold calls it on a queue of its own).
+    public static func holdSessionForPictureInPicture(_ hold: Bool) -> Bool {
+        if hold {
+            do {
+                try SharedSession.take()
+                return true
+            } catch {
+                playoutSay("audio: Picture in Picture: the audio session: \(error.localizedDescription)")
+                return false
+            }
+        }
+        SharedSession.give()
+        return false
+    }
+
+    /// The category Picture in Picture needs (`.playback`, mixing with other audio, as every engine sets
+    /// it), without making the session active: set once a window's picture can go there, before AVKit's
+    /// controller is made. Main thread: it takes no lock.
+    public static func preparePictureInPictureCategory() {
+        SharedSession.prepareCategory()
+    }
+}
+
+extension PictureInPictureSessionHold {
+    /// A hold on this app's audio session (`AudioOutput.holdSessionForPictureInPicture`).
+    public convenience init() {
+        self.init(hold: { AudioOutput.holdSessionForPictureInPicture($0) })
     }
 }
 #endif

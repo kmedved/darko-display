@@ -106,9 +106,10 @@ public enum RelayRoom {
 
 /// How a session's path reads in the UI (blueprint §3.4 "Indicator").
 public enum RelayPathLabel {
-    /// "Direct · LAN", "Direct · Tailscale", "Internet · P2P", "Internet · Relayed (UDP)" / "(TCP)" / "(TLS 443)" /
-    /// "(DTLS)", or "Internet · Relayed" when only the peer is relayed. `directKind`: what the dialed address was
-    /// for a direct UDP path (nil: inferred from `directHost`, else LAN).
+    /// "Direct · LAN", "Direct · Tailscale", "Direct · USB", "Direct · P2P Wi-Fi" (Direct Wireless, AWDL),
+    /// "Internet · P2P", "Internet · Relayed (UDP)" / "(TCP)" / "(TLS 443)" / "(DTLS)", or "Internet · Relayed" when
+    /// only the peer is relayed. `directKind`: what the dialed address was for a direct UDP path (nil: inferred from
+    /// `directHost`, else LAN).
     public static func text(for info: PacketPathInfo, directKind: HostAddress.Kind? = nil,
                             directHost: String? = nil) -> String {
         switch info.kind {
@@ -125,7 +126,7 @@ public enum RelayPathLabel {
             let kind = directKind ?? directHost.map(inferredKind(forHost:)) ?? .lan
             return kind == .lan ? "Direct · LAN" : "Direct · Tailscale"
         case .peerToPeer:
-            return "Direct · Peer to peer"
+            return "Direct · P2P Wi-Fi"
         case .usb:
             return "Direct · USB"
         }

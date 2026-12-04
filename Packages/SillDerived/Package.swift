@@ -1,6 +1,6 @@
 // swift-tools-version: 6.4
-// SillDerived — the iPhone Duo's posture rules, the Aa text-scale control and the Mac Host's per-window Aa
-// sizing and restore, derived from Sill.
+// SillDerived — the iPhone Duo's posture rules, the Aa text-scale control, the Mac Host's per-window Aa
+// sizing and restore, Mac menu bar forwarding and the Privacy Curtain, derived from Sill.
 //
 // Licensed under the Apache License, Version 2.0 (see LICENSE). Portions derived from Sill
 // (https://github.com/Saffsanity/sill @16a7d44), Copyright 2026 Noah Saffer (see NOTICE).
@@ -38,14 +38,28 @@ let package = Package(
         // ledger and the orchestrator. macOS only (`#if os(macOS)`; empty elsewhere). System
         // frameworks only: no GlassAct, no ScreenCaptureKit, no DarkoKit.
         .library(name: "SillWindowResize", targets: ["SillWindowResize"]),
+        // Mac menu bar forwarding, Host side: Sill's lazy Accessibility menu reads and presses behind a
+        // MenuReading protocol (the live AXMenuReader is macOS only), the pure format and policy, and the
+        // one-subscriber mirror. Builds everywhere; Foundation and ApplicationServices only.
+        .library(name: "SillMenuMirror", targets: ["SillMenuMirror"]),
+        // Mac menu bar forwarding, Viewer side: the pure menu state, the window focus rule, and (iOS) the
+        // UIKit deferred menus and the iPadOS menu bar insertion, against a neutral MacMenuSource.
+        .library(name: "SillMenuUI", targets: ["SillMenuUI"]),
+        // The Privacy Curtain: the pure state machine everywhere; the black windows, the pointer hide and
+        // the hang watchdog on macOS. AppKit and CoreGraphics only: no ScreenCaptureKit, no GlassAct.
+        .library(name: "SillPrivacyCurtain", targets: ["SillPrivacyCurtain"]),
     ],
     targets: [
         .target(name: "SillPosture", swiftSettings: strictLibrary),
         .target(name: "SillTextScale", swiftSettings: strictLibrary),
         .target(name: "SillTextScaleUI", dependencies: ["SillTextScale"], swiftSettings: strictLibrary),
         .target(name: "SillWindowResize", swiftSettings: strictLibrary),
+        .target(name: "SillMenuMirror", swiftSettings: strictLibrary),
+        .target(name: "SillMenuUI", swiftSettings: strictLibrary),
+        .target(name: "SillPrivacyCurtain", swiftSettings: strictLibrary),
         .testTarget(name: "SillDerivedTests",
-                    dependencies: ["SillPosture", "SillTextScale", "SillTextScaleUI", "SillWindowResize"],
+                    dependencies: ["SillPosture", "SillTextScale", "SillTextScaleUI", "SillWindowResize",
+                                   "SillMenuMirror", "SillMenuUI", "SillPrivacyCurtain"],
                     swiftSettings: strict),
     ],
     swiftLanguageModes: [.v6]

@@ -4,6 +4,10 @@
 // (`--darko-fake-displays 3`), Auto-Unlock stopping when the Mac stays locked (`--darko-fake-locked-stays`), and
 // Per-Window Aa's minimum-size line (`--darko-fake-window-min 900x700`). The two banners show in every layout, so
 // those tests run in whatever pose the simulator is in (folded: the cover).
+// M3: the Mac's menus with no Mac (`--darko-fake-menus`: three menus, a nested submenu, a disabled item, a 500-item
+// menu with more on the Mac, a press recorded as the Menus button's value), the iPad menu bar's build with them
+// (`-DarkoMenuDump 1` shows its line, `darko.menuDump`; skipped on iPhone), and Picture in Picture's switch in Settings
+// (`-DarkoPiPSupported 1` for a simulator that says it can't).
 import XCTest
 
 final class DarkoDisplayUITests: XCTestCase {
@@ -101,6 +105,129 @@ final class DarkoDisplayUITests: XCTestCase {
         XCTAssertTrue(line.waitForExistence(timeout: 20), "no minimum-size line")
         XCTAssertTrue(line.label.contains("900×700"), "label: \(line.label)")
         XCTAssertTrue(line.label.contains("Preview"), "label: \(line.label)")
+    }
+
+    // MARK: Milestone 3
+
+    /// The Mac's menus, answered by the fake: File (New Window, a nested Open Recent, a disabled Close), Edit and
+    /// Long; a press in Open Recent is recorded on the Menus button.
+    @MainActor
+    func testFakeMacMenus() throws {
+        let app = launch(["-DarkoLayout", "400x600", "--darko-fake-menus"])
+        let menus = app.buttons["darko.menus"]
+        XCTAssertTrue(menus.waitForExistence(timeout: 20), "no Menus button")
+        menus.tap()
+        for title in ["File", "Edit", "Long"] {
+            XCTAssertTrue(app.buttons[title].waitForExistence(timeout: 5), "no \(title) menu")
+        }
+        app.buttons["File"].tap()
+        XCTAssertTrue(menuRow(app, "New Window").waitForExistence(timeout: 5), "File didn't open")
+        let close = menuRow(app, "Close")
+        XCTAssertTrue(close.exists, "no Close")
+        XCTAssertFalse(close.isEnabled, "Close is disabled on the Mac")
+        menuRow(app, "Open Recent").tap()
+        let report = menuRow(app, "Report.pages")
+        XCTAssertTrue(report.waitForExistence(timeout: 5), "Open Recent didn't open")
+        XCTAssertTrue(menuRow(app, "Budget.numbers").exists)
+        report.tap()
+
+        expectation(for: NSPredicate(format: "value CONTAINS %@", "Report.pages"), evaluatedWith: menus)
+        waitForExpectations(timeout: 5)
+        let value = menus.value as? String ?? ""
+        XCTAssertTrue(value.hasPrefix("Pressed"), "value: \(value)")
+        XCTAssertTrue(value.contains("v7"), "the press carries the menus' version: \(value)")
+    }
+
+    /// A 500-item menu, with the Mac saying 25 more didn't fit: the last row says so.
+    @MainActor
+    func testFakeMacMenusLongMenu() throws {
+        let app = launch(["-DarkoLayout", "400x600", "--darko-fake-menus"])
+        let menus = app.buttons["darko.menus"]
+        XCTAssertTrue(menus.waitForExistence(timeout: 20), "no Menus button")
+        menus.tap()
+        let long = app.buttons["Long"]
+        XCTAssertTrue(long.waitForExistence(timeout: 5), "no Long menu")
+        long.tap()
+        XCTAssertTrue(menuRow(app, "Item 1").waitForExistence(timeout: 5), "Long didn't open")
+        let items = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Item "))
+        XCTAssertGreaterThan(items.count, 5)
+        let more = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "25 more on the Mac"))
+            .firstMatch
+        // Swipe the menu's list, not a row, at the default speed: a swipe as short as one row, or a fast one on iPad,
+        // reads as a press, which picks the row and closes the menu. The iPad needs about 35 of these.
+        let list = app.collectionViews.firstMatch
+        var swipes = 0
+        while !more.exists, swipes < 80 {
+            XCTAssertTrue(list.exists, "the menu closed: \(menus.value as? String ?? "")")
+            list.swipeUp()
+            swipes += 1
+        }
+        XCTAssertTrue(more.exists, "no “25 more on the Mac” row after \(swipes) swipes")
+    }
+
+    /// iPad: the menu bar's build puts the fake's three menus in (after View). The menu bar is the iPad's only.
+    @MainActor
+    func testIPadMenuBarHasTheMacMenus() throws {
+        let app = launch(["-DarkoLayout", "400x600", "--darko-fake-menus", "-DarkoMenuDump", "1"])
+        XCTAssertTrue(app.buttons["darko.menus"].waitForExistence(timeout: 20), "no Menus button")
+        let dump = app.staticTexts["darko.menuDump"]
+        XCTAssertTrue(dump.waitForExistence(timeout: 10), "no menu bar build")
+        if dump.label.contains("not an iPad") { throw XCTSkip("The menu bar is the iPad's") }
+        expectation(for: NSPredicate(format: "label CONTAINS %@", "3 Mac menus"), evaluatedWith: dump)
+        waitForExpectations(timeout: 10)
+        XCTAssertTrue(dump.label.contains("after View") || dump.label.contains("before Window")
+                      || dump.label.contains("at the end of the bar"), "label: \(dump.label)")
+    }
+
+    /// Picture in Picture's switch in Settings turns on and off, with the footnote about the app switcher's cover.
+    /// (Off by default and greyed out with App Lock at Immediately: the unit tests; this run bypasses the lock.)
+    @MainActor
+    func testPictureInPictureSetting() throws {
+        // The phone portrait in the harness, as the other session tests: a folded Duo simulator shows the cover's
+        // list of Macs, which has no Settings button.
+        let app = launch(["-DarkoLayout", "400x600", "-DarkoPiPSupported", "1"])
+        let settings = app.buttons["darko.settingsButton"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 20), "no Settings button")
+        settings.tap()
+        let toggle = app.switches["darko.pipToggle"]
+        let footer = app.staticTexts["darko.pipFooter"]
+        XCTAssertTrue(app.collectionViews.firstMatch.waitForExistence(timeout: 5), "no Settings sheet")
+        // A Form shows only the rows in view, and a full swipe can leave the switch at the bottom edge with its
+        // footnote below it: short drags until both are on screen.
+        var drags = 0
+        while !(toggle.exists && toggle.isHittable && footer.exists), drags < 16 {
+            let start = app.collectionViews.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -150)))
+            drags += 1
+        }
+        XCTAssertTrue(toggle.exists, "no Picture in Picture switch")
+        XCTAssertTrue(toggle.isEnabled, "the switch is greyed out with the lock off")
+        XCTAssertTrue(footer.exists, "no footnote")
+        XCTAssertTrue(footer.label.contains("app switcher"), "footer: \(footer.label)")
+
+        let before = toggle.value as? String
+        flip(toggle)
+        expectation(for: NSPredicate(format: "value != %@", before ?? ""), evaluatedWith: toggle)
+        waitForExpectations(timeout: 5)
+        flip(toggle)
+        expectation(for: NSPredicate(format: "value == %@", before ?? ""), evaluatedWith: toggle)
+        waitForExpectations(timeout: 5)
+        // Leave it off for the next run (the default).
+        if toggle.value as? String == "1" { flip(toggle) }
+    }
+
+    /// A row of a menu by its title. iOS reads a row's subtitle (the Mac's shortcut) after its title:
+    /// "New Window, ⌘N".
+    @MainActor
+    private func menuRow(_ app: XCUIApplication, _ title: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + ", ")).firstMatch
+    }
+
+    /// A Form's switch: its own control, not the row's label.
+    @MainActor
+    private func flip(_ toggle: XCUIElement) {
+        let inner = toggle.switches.firstMatch
+        (inner.exists ? inner : toggle).tap()
     }
 
     /// The app with the lock bypassed and these launch fakes.

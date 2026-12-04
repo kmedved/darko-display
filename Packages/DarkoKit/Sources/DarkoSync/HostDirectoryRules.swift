@@ -57,13 +57,14 @@ public enum HostDirectoryRules {
         return b.editedAt >= a.editedAt ? b : a
     }
 
-    /// A removal at `time`: addresses, prefs and relay overrides cleared, `removed` set. The fingerprint (and so the record name)
-    /// stays; the name stays so a list of removed Hosts can still say which.
+    /// A removal at `time`: addresses, prefs, relay overrides and the curtain choice cleared, `removed` set. The
+    /// fingerprint (and so the record name) stays; the name stays so a list of removed Hosts can still say which.
     public static func tombstone(_ r: HostRecordV1, at time: Date) -> HostRecordV1 {
         var t = r
         t.addrs = []
         t.prefs = .empty
         t.relay = nil
+        t.curtainOnConnect = nil
         t.removed = true
         t.editedAt = HostRecordV1.quantized(time)
         return t

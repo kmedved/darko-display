@@ -1,4 +1,5 @@
 import Foundation
+import os
 import GlassActWire
 import GlassActCore
 import GlassActTransport
@@ -405,7 +406,7 @@ final class TestDarkoStream: DarkoStreamTransport, @unchecked Sendable {
 final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
     enum Event: Equatable {
         case started, ended, muted(Bool), foreground(Bool), picture(Int), message(AudioStreamMessage)
-        case away(Bool), refresh(Double), streamFPS(Int), rtt(Int?)
+        case away(Bool), refresh(Double), streamFPS(Int), rtt(Int?), pictureInPicture(active: Bool, paused: Bool)
     }
     private let lock = NSLock()
     private var log: [Event] = []
@@ -443,6 +444,7 @@ final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
     func sessionEnded() { add(.ended) }
     func setMuted(_ on: Bool) { add(.muted(on)) }
     func setSceneForeground(_ on: Bool) { add(.foreground(on)) }
+    func setPictureInPicture(active: Bool, paused: Bool) { add(.pictureInPicture(active: active, paused: paused)) }
     func setAway(_ on: Bool) { add(.away(on)) }
     func setRefresh(_ seconds: Double) { add(.refresh(seconds)) }
     func setStreamFPS(_ fps: Int) { add(.streamFPS(fps)) }
@@ -493,4 +495,15 @@ func waitUntil(_ pair: DarkoPair, timeout: Double = 15, stepMS: Int = 20,
         try? await Task.sleep(for: .milliseconds(10))
     }
     return condition()
+}
+
+/// The lease's clock on both sides (monotonic µs), moved by the test.
+final class LeaseClock: Sendable {
+    private let now = OSAllocatedUnfairLock<UInt64>(initialState: 1_000_000)
+
+    var nowUS: UInt64 { now.withLock { $0 } }
+
+    func advance(ms: UInt64) {
+        now.withLock { $0 += ms * 1000 }
+    }
 }

@@ -11,6 +11,7 @@
 // ledger and expire with their TTL, unless the viewer leaves the allowlist first.
 
 import { HEX64, type Role, fromBase64, hex, isP256Point, roomFor, toBase64, verifyHello } from "./auth";
+import { type HostPolicy, hostAllowed } from "./fleet";
 import type { IceServer, Turn, TurnCredential } from "./turn";
 
 export const LIMITS = {
@@ -35,7 +36,7 @@ export const CloseCode = {
   tryAgain: 1013, //        8 sockets already pending auth
   badRequest: 4400, //      malformed or out-of-order message
   authFailed: 4401, //      nonce, challenge age, clock skew, signature
-  forbidden: 4403, //       host key for another room, viewer not allowlisted, viewer sent allow
+  forbidden: 4403, //       host key not enrolled or for another room, viewer not allowlisted, viewer sent allow
   hostOffline: 4404,
   authTimeout: 4408, //     no valid hello within 10 s
   replaced: 4409, //        a newer host socket took over
@@ -141,6 +142,8 @@ export class RoomCore {
     readonly room: string,
     private readonly ports: Ports,
     private readonly ttlS: number,
+    /** Which keys may host (fleet enrollment); checked before anything else a host hello does. */
+    private readonly hosts: HostPolicy,
     restored: Iterable<Attachment> = [],
   ) {
     for (const a of restored) if (a.room === room) this.conns.set(a.id, a);
@@ -280,10 +283,17 @@ export class RoomCore {
 
   /**
    * After a hibernation wake: settle anything the restored attachments can't support
-   * (an interrupted join, a session whose host socket is gone, two hosts), then sweep.
-   * A healthy room is left untouched.
+   * (a host the policy no longer admits, an interrupted join, a session whose host socket is
+   * gone, two hosts), then sweep. A healthy room is left untouched.
    */
   async reconcile(): Promise<void> {
+    // A host outside the policy is cut off, and its sessions' TURN revoked rather than detached.
+    const refused: Ended[] = [];
+    for (const a of [...this.conns.values()]) {
+      if (a.role !== "host" || hostAllowed(this.hosts, a.fp ?? "")) continue;
+      this.ports.send(a.id, { t: "error", code: "not-allowed" });
+      refused.push(...this.teardown(a.id, [CloseCode.forbidden, "not-allowed"]));
+    }
     const ended: Ended[] = [];
     const hosts = [...this.conns.values()].filter((a) => a.role === "host").sort((a, b) => b.at - a.at);
     for (const old of hosts.slice(1)) {
@@ -302,6 +312,7 @@ export class RoomCore {
       }
     }
     this.sweepExpired();
+    await this.end(refused);
     await this.detach(ended);
   }
 
@@ -345,7 +356,13 @@ export class RoomCore {
   }
 
   private async registerHost(att: Attachment, fp: string, dev: string): Promise<void> {
-    // Possession of the key whose room this is *is* the registration.
+    // Fleet enrollment first, before anything is replaced, stored or minted: a key outside
+    // ALLOWED_HOST_FPS learns nothing more, not even whether it owns this room.
+    if (!hostAllowed(this.hosts, fp)) {
+      this.ports.log?.(`host not enrolled, refused: ${fp} (${this.hosts.kind === "none" ? "ALLOWED_HOST_FPS is empty" : "not in ALLOWED_HOST_FPS"})`);
+      return this.fail(att.id, CloseCode.forbidden, "not-allowed");
+    }
+    // Then possession of the key whose room this is *is* the registration.
     const owns = (await roomFor(fp)) === this.room;
     if (!this.conns.has(att.id)) return;
     if (!owns) return this.fail(att.id, CloseCode.forbidden, "wrong-room");

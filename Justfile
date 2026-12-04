@@ -31,12 +31,13 @@ gen: ice
 rust:
     cd vendor/glassact && scripts/build-rust
 
-# The four Swift packages' tests on this Mac: DarkoKit, SillDerived, DarkoAudio, DarkoEngine
+# The Swift packages' tests on this Mac: DarkoKit, SillDerived, DarkoAudio, DarkoEngine, DarkoDirect (real QUIC on loopback)
 test-logic: rust
     swift test --package-path Packages/DarkoKit
     swift test --package-path Packages/SillDerived
     swift test --package-path Packages/DarkoAudio
     swift test --package-path Packages/DarkoEngine
+    swift test --package-path Packages/DarkoDirect
 
 # DarkoRelay's tests on this Mac (links DarkoICE.xcframework and Glass Act's Rust library)
 test-relay: ice rust
@@ -50,10 +51,10 @@ test-ice:
 test-worker:
     cd Server/SignalingWorker && { [ -d node_modules ] || npm ci; } && npm run typecheck && npx vitest run
 
-# vendor/glassact: its fast suite, then the fork's Darko tests in full (DarkoStreamTests is real QUIC, not in the fast lane)
+# vendor/glassact: its fast suite (ScreenCaptureUpdateTests included), then the fork's Darko tests in full (DarkoStreamTests and QUICSessionTakeoverTests are real QUIC, not in the fast lane)
 test-glassact: rust
     cd vendor/glassact && GLASSACT_FAST=1 swift test
-    cd vendor/glassact && swift test --filter 'DarkoWireTests|DarkoFidelityTests|DarkoStreamTests'
+    cd vendor/glassact && swift test --filter 'DarkoWireTests|DarkoFidelityTests|DarkoStreamTests|QUICSessionTakeoverTests'
 
 # Darko Host and Darko Viewer: Debug, arm64, unsigned → .build/dd/Build/Products/Debug/
 build-mac *ARGS: gen
@@ -80,7 +81,7 @@ test-ios-ui *ARGS: gen
 # Everything above, in order
 test-all: test-ice test-worker test-logic test-relay test-glassact build-mac test-ios test-ios-ui
 
-# Move vendor/glassact to REF (default: the fork branch's tip on origin), check the Host plist, regenerate
+# Move vendor/glassact to REF (default: the fork branch's tip on origin), check the Host and Viewer plists, regenerate
 bump-glassact REF="origin/darko-v26.12.0": ice
     git -C vendor/glassact fetch origin
     git -C vendor/glassact checkout --detach {{REF}}
@@ -88,6 +89,10 @@ bump-glassact REF="origin/darko-v26.12.0": ice
     @diff <(grep -o '<key>[^<]*</key>' vendor/glassact/Apps/Host-Info.plist | sort) \
         <(grep -o '<key>[^<]*</key>' Config/InfoPlists/DarkoHost-Info.plist | grep -v GlassActAppFolder | sort) \
         || { echo "error: vendor/glassact/Apps/Host-Info.plist's keys changed: update Config/InfoPlists/DarkoHost-Info.plist" >&2; exit 1; }
+    # Config/InfoPlists/DarkoViewer-Info.plist mirrors upstream's Viewer-Info.plist key for key (plus _darko-p2p._udp).
+    @diff <(grep -o '<key>[^<]*</key>' vendor/glassact/Apps/Viewer-Info.plist | sort) \
+        <(grep -o '<key>[^<]*</key>' Config/InfoPlists/DarkoViewer-Info.plist | sort) \
+        || { echo "error: vendor/glassact/Apps/Viewer-Info.plist's keys changed: update Config/InfoPlists/DarkoViewer-Info.plist" >&2; exit 1; }
     xcodegen generate
     @git -C vendor/glassact log --oneline -1
     @echo "vendor/glassact moved. Next: just test-all, then commit the submodule pointer."

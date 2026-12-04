@@ -3,6 +3,10 @@ name = "darko-signaling"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
+# No per-version preview URLs (<version>-darko-signaling.<subdomain>.workers.dev). They'd be a
+# second way in that a custom zone's WAF never sees, possibly running an older version.
+# Keep this false; with a custom domain also set workers_dev = false (README, WAF section).
+preview_urls = false
 
 [observability]
 enabled = true
@@ -14,9 +18,17 @@ enabled = true
 # session's length, because TURN allocations can't be refreshed past it.
 TURN_TTL_S = "14400"
 
-# Secrets, set with `npx wrangler secret put …` (never in this file):
+# Secrets, set with `npx wrangler secret put …` or `npx wrangler deploy --secrets-file …`
+# (never in this file):
 #   TURN_KEY_ID          Cloudflare Realtime TURN key ID
 #   TURN_KEY_API_TOKEN   that key's API token
+#   ALLOWED_HOST_FPS     the fleet's Host key IDs: lowercase 64-hex QUICIdentity.fingerprint
+#                        values, separated by commas and/or whitespace. Only these keys may
+#                        host a room (and so cause TURN to be minted). Missing, empty, or
+#                        no valid entry: every Host is refused with `not-allowed` (4403).
+#
+# ALLOW_ANY_HOST = "1" lets any key host while ALLOWED_HOST_FPS is empty. Local development
+# only: put it in .dev.vars for `wrangler dev`, never here or in a deployed secret.
 
 [[durable_objects.bindings]]
 name = "ROOMS"

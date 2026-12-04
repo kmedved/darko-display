@@ -8,6 +8,8 @@
 // M2 / Carbon A.3: the pane a new dial asks for is exactly the session's picture pane in the resolved layout
 // (`SessionContainer.pictureSlotSize`, the safe area measured on a reader that keeps to it), so no RESIZE follows the
 // first picture; the window's app lock feeds the session's Mac Auto-Unlock (its context, and each time it opens).
+// M3: the window's app lock feeds Picture in Picture (whether it is on, its relock time, its state and when the app
+// went to the background; locking it at a due restore), and a change to its settings looks again at the offer.
 import DarkoCore
 import DuoDerived
 import LocalAuthentication
@@ -89,10 +91,22 @@ struct RootRouter: View {
                 // Mac Auto-Unlock reads the saved password with the app lock's own context (no second prompt).
                 if !locked { model.appLockPassed() }
             }
+            .onChange(of: lock.required) { model.pip.refresh() }
+            .onChange(of: lock.relockAfter) { model.pip.refresh() }
             .onAppear {
                 let lock = self.lock
                 model.appLockContext = { [weak lock] in lock?.autoUnlockContext as? LAContext }
                 model.appLockOn = { [weak lock] in lock?.required ?? false }
+                model.pip.appLock = { [weak lock] in
+                    guard let lock else { return DarkoPictureInPicture.AppLockInfo() }
+                    return DarkoPictureInPicture.AppLockInfo(
+                        required: lock.required, relockSeconds: lock.relockAfter.seconds, locked: lock.locked,
+                        backgroundedAt: lock.backgroundedAt,
+                        due: AppLock.shouldLock(required: lock.required, backgroundedAt: lock.backgroundedAt,
+                                                now: Date(), relockAfter: lock.relockAfter))
+                }
+                model.pip.lockApp = { [weak lock] in lock?.lockNow() }
+                model.pip.refresh()
             }
     }
 

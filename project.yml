@@ -8,7 +8,8 @@
 # presets → each target's `settings` below. Keep `settings` here to what has no xcconfig of its own (the test
 # bundles); see Config/Project.xcconfig for the rest.
 #
-# Three apps, each compiled from upstream's app sources in vendor/glassact plus our own:
+# Three apps, each compiled from upstream's app sources in vendor/glassact plus our own (each bundles every license and
+# notice through scripts/xcode/bundle-notices.sh; Licenses/ is only a file group):
 #   DarkoHost     (macOS 14.4)  vendor/glassact/Apps/{Host,Shared} + Apps/MacHost
 #   DarkoViewer   (macOS 15.5)  vendor/glassact/Apps/{Viewer,Shared} + Apps/MacViewer
 #   DarkoDisplay  (iOS 27.0)    Apps/iOS + two leaf files of vendor/glassact/Apps/iPad
@@ -47,6 +48,10 @@ packages:
   # target DarkoICE.xcframework (Go/DarkoICE, git-ignored) comes from `just ice` / scripts/build-ice.sh.
   DarkoRelay:
     path: Packages/DarkoRelay
+  # Nearby links under Glass Act's QUIC (M3): USB (iPhone / iPad NCM) and Direct Wireless (AWDL). Network.framework
+  # and CryptoKit only; DarkoRelay's path race depends on it too.
+  DarkoDirect:
+    path: Packages/DarkoDirect
   # Upstream's pin (vendor/glassact/Apps/GlassActApps.xcodeproj), Mac apps only.
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
@@ -106,8 +111,16 @@ targets:
       # Per-window Aa (Apache-2.0, Darko Host only; the GlassAct glue stays in Apps/MacHost).
       - package: SillDerived
         product: SillWindowResize
+      # The Mac's menu bar for the Viewer (lazy Accessibility mirror) and the Privacy Curtain (Apache-2.0, M3).
+      - package: SillDerived
+        product: SillMenuMirror
+      - package: SillDerived
+        product: SillPrivacyCurtain
       - package: DarkoRelay
         product: DarkoRelay
+      # Direct Wireless: the `_darko-p2p._udp` listener, advertised only while idle (M3).
+      - package: DarkoDirect
+        product: DarkoDirect
     preBuildScripts:
       - name: Rust AV1 library
         # The AV1 encoder's CPU half and the decoder (rust/av1, rust/quic), which the glassact package links, and
@@ -158,6 +171,9 @@ targets:
         product: DarkoViewerEngine
       - package: DarkoRelay
         product: DarkoRelay
+      # Direct Wireless to a saved Mac (M3 phase C; a Mac-to-Mac cable is already LAN, so no USB step).
+      - package: DarkoDirect
+        product: DarkoDirect
     preBuildScripts:
       - name: Rust AV1 library
         # The AV1 decoder (rust/av1) and QUIC (rust/quic), which the glassact package links.
@@ -199,10 +215,19 @@ targets:
         product: SillTextScale
       - package: SillDerived
         product: SillTextScaleUI
+      # The Mac's menus: the iPad's menu bar and the Menus button (Apache-2.0, M3).
+      - package: SillDerived
+        product: SillMenuUI
       - package: DarkoEngine
         product: DarkoViewerEngine
+      # Also linked through DarkoViewerEngine; explicit so Picture in Picture (Apps/iOS/Darko/PiP) can import it.
+      - package: DarkoAudio
+        product: DarkoAudioPlayout
       - package: DarkoRelay
         product: DarkoRelay
+      # USB and Direct Wireless: the nearby links' browse, transport and upgrade policy (M3).
+      - package: DarkoDirect
+        product: DarkoDirect
     preBuildScripts:
       - name: Rust AV1 library
         # iphoneos / iphonesimulator → vendor/glassact/.build/rust/$(PLATFORM_NAME) (LIBRARY_SEARCH_PATHS, G8).
@@ -215,7 +240,9 @@ targets:
         basedOnDependencyAnalysis: false
         showEnvVars: false
 
-  # Tier 1 (UI blueprint §14): app-hosted unit tests, `scripts/test-ios.sh` on three simulators.
+  # Tier 1 (UI blueprint §14): app-hosted unit tests, `scripts/test-ios.sh` on three simulators. No package products
+  # here: the bundle loads into DarkoDisplay.app (BUNDLE_LOADER), whose modules (DarkoDirect, SillMenuUI, …) it
+  # imports; linking a static product again would put a second copy of its types in the bundle.
   DarkoDisplayTests:
     type: bundle.unit-test
     platform: iOS

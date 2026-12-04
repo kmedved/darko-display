@@ -6,3 +6,17 @@ Portions derived from Sill (https://github.com/Saffsanity/sill @16a7d44), Copyri
 This package is licensed under the Apache License, Version 2.0 (see LICENSE).
 Every source file derived from Sill names the Sill file it came from, carries
 Sill's copyright notice, and lists the changes made to it (Apache-2.0 §4(b)).
+
+Picture in Picture (darko-display M3) adds, from Sill's iOS client:
+
+  Sources/DarkoAudioPlayout/PictureInPictureAudio.swift
+      from iOSClient/PictureInPicturePolicy.swift (soundHeard) and
+      iOSClient/PictureInPicture.swift (holdSession and its SessionHold)
+  Sources/DarkoAudioPlayout/AudioOutput.swift
+      setPictureInPicture, holdSessionForPictureInPicture,
+      preparePictureInPictureCategory and SharedSession.prepareCategory,
+      from iOSClient/AudioOutput.swift (the file it already derives from)
+
+and this test written for darko-display (Apache-2.0, no Sill code):
+
+  Tests/DarkoAudioTests/PictureInPictureAudioTests.swift

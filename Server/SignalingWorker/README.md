@@ -8,6 +8,11 @@ things:
 2. **TURN credentials.** It mints short-lived [Cloudflare Realtime TURN][cf-turn] credentials,
    but only for Viewers the Host has allowlisted, and only while the Host is online.
 
+Only Hosts enrolled in the `ALLOWED_HOST_FPS` secret may open a room. Owning a room proves only
+that a client holds *some* key, and each Host picks its own Viewers, so without enrollment
+anyone who found the URL could host, allowlist themselves, and spend your TURN bandwidth. The
+Worker fails closed: with no valid `ALLOWED_HOST_FPS`, every Host is refused.
+
 Screen pixels never pass through the Worker. Both the Worker and TURN are trusted **for
 availability only**. QUIC mutual TLS with pinned P-256 keys runs end to end, so a hostile Worker
 or relay can drop traffic but cannot read or impersonate it.
@@ -20,15 +25,21 @@ answers `ping` with `pong` and doesn't wake the object.
 src/index.ts   edge router: GET /health, GET /v1/rooms/:room/ws → the room's Durable Object
 src/room.ts    Durable Object glue (hibernation, alarm, attachments) → RoomCore
 src/core.ts    RoomCore: the whole protocol as a pure state machine (ports: storage, turn, clock, …)
+src/fleet.ts   Host enrollment: ALLOWED_HOST_FPS / ALLOW_ANY_HOST → HostPolicy (fails closed)
 src/auth.ts    key IDs, room IDs, the signed hello string, strict DER → raw ECDSA, WebCrypto verify
 src/turn.ts    Cloudflare Realtime TURN mint / revoke, response normalization, URL filter
-test/          Vitest: auth, turn, core (every §3.3 rule), room/index glue
+test/          Vitest: auth, turn, core (every §3.3 rule), fleet enrollment, room/index glue
 ```
 
 ## Deploy
 
 You need Node 22.12 or later and a Cloudflare account. The Workers **free plan** is enough,
 because SQLite-backed Durable Objects are free-tier.
+
+**Permissions for the first bootstrap.** The account member who sets this up needs **Workers
+Admin** (deploy the Worker, apply its Durable Object migration, set secrets) and **Calls Write**
+(Realtime, formerly Calls: create the TURN key). An account Administrator has both. Later
+deploys and secret changes need only Workers Admin.
 
 ```sh
 cd Server/SignalingWorker
@@ -39,28 +50,76 @@ npx wrangler login
 **1. Create a TURN key.** In the Cloudflare dashboard, go to **Realtime → TURN Server → Create**.
 Copy the **Key ID** and the **API token**; the token is shown only once.
 
-**2. Store them as Worker secrets.** Never put them in `wrangler.toml`.
+**2. Deploy with its secrets.** There are three, and none goes in `wrangler.toml`:
+
+| Secret | Value |
+|---|---|
+| `TURN_KEY_ID` | the TURN key's ID |
+| `TURN_KEY_API_TOKEN` | that key's API token |
+| `ALLOWED_HOST_FPS` | your Hosts' key IDs: lowercase 64-hex `QUICIdentity.fingerprint`, separated by commas and/or whitespace. Leave it empty on the very first deploy if you don't have them yet (step 3). |
+
+Put them in a file **outside the repository** and deploy with it, so the first version already
+has every secret:
 
 ```sh
-npx wrangler secret put TURN_KEY_ID
-npx wrangler secret put TURN_KEY_API_TOKEN
-```
-
-**3. Deploy.**
-
-```sh
-npx wrangler deploy          # or: npm run deploy
+cat > ~/darko-signaling.secrets.env <<'EOF'
+TURN_KEY_ID=…
+TURN_KEY_API_TOKEN=…
+ALLOWED_HOST_FPS=
+EOF
+chmod 600 ~/darko-signaling.secrets.env
+npx wrangler deploy --secrets-file ~/darko-signaling.secrets.env   # or: npm run deploy -- --secrets-file …
 ```
 
 Wrangler prints the URL, for example `https://darko-signaling.<your-subdomain>.workers.dev`.
 The first deploy also applies the `v1` migration, which creates the SQLite-backed `Room` class.
+`--secrets-file` adds to the existing secrets; it never deletes one. You can also set them one
+at a time with `npx wrangler secret put TURN_KEY_ID` (and so on); each `secret put` deploys a
+new version.
 
-**4. Check that it's up.**
+**3. Enroll your Hosts.** A Host's key ID is its 64-hex SPKI fingerprint. The Host app's copyable
+`ga1…` key string is a different encoding of the same key and isn't accepted here. The reliable
+way to get the hex form is to let the Worker tell you. Point the Host at the Worker (see
+[Point darko-display at it](#point-darko-display-at-it)) and watch the logs:
+
+```sh
+npx wrangler tail
+# [room 3f9c0a12] host not enrolled, refused: <64 hex digits> (ALLOWED_HOST_FPS is empty)
+```
+
+An un-enrolled Host stays at **Zero-VPN Relay: Connecting…** in its status menu. Enroll it,
+listing every Host you run:
+
+```sh
+npx wrangler secret put ALLOWED_HOST_FPS
+# paste: 9a41…,  c07e…   (case and spacing don't matter; malformed entries are dropped and logged)
+```
+
+Setting the secret deploys a new version, and the Host gets in on its next reconnect (it retries
+with backoff). To retire a Host, list the others without it. The new version refuses its hellos,
+cuts off a socket it still has open when the room wakes, and revokes that socket's live
+sessions' TURN credentials. With no valid entry at all, the log says `ALLOWED_HOST_FPS has no
+valid Host key IDs` and every Host is refused.
+
+**4. Check that it works.** `/health` only proves the Worker answers:
 
 ```sh
 curl https://darko-signaling.<your-subdomain>.workers.dev/health    # → ok
-npx wrangler tail                                                    # live logs (mint/revoke failures show here)
+npx wrangler tail                                                    # live logs (refusals, mint/revoke failures)
 ```
+
+Before you rely on the relay, also verify one real relayed session end to end, with TURN
+forced:
+
+1. On the Host, the status menu reads **Zero-VPN Relay: Online**, and `wrangler tail` shows no
+   `host not enrolled` line for it.
+2. Put a Viewer on a network that blocks outbound UDP, such as a TCP-only guest Wi-Fi or a
+   firewall rule, with Tailscale off on both ends. No direct path can form there, so the only way
+   in is TURN over TLS on port 443.
+3. Connect. The Host's status menu shows `1 relayed session`, its fidelity line ends in
+   **· Relayed**, and the picture moves.
+4. `wrangler tail` shows no `turn mint failed` or `turn-unavailable` while the Viewer joins, and
+   the TURN key's usage in the dashboard (**Realtime → TURN Server**) goes up.
 
 `TURN_TTL_S` in `wrangler.toml` sets the credential lifetime. The default is `14400` (4 h).
 Values are clamped to 60 s–48 h, and 48 h is Cloudflare's maximum. The TTL does two jobs:
@@ -86,8 +145,12 @@ serve the Worker from a custom domain:
    this to `wrangler.toml` and redeploy:
    ```toml
    routes = [{ pattern = "relay.example.com", custom_domain = true }]
-   workers_dev = false   # so the rule can't be bypassed through workers.dev
+   workers_dev = false    # so the rule can't be bypassed through darko-signaling.<subdomain>.workers.dev
+   preview_urls = false   # nor through <version>-darko-signaling.<subdomain>.workers.dev
    ```
+   `preview_urls = false` is already set in `wrangler.toml`. Keep it: preview URLs are on
+   `workers.dev` too, so they'd skip the zone's WAF, and they can run an older version.
+   With `workers_dev = false`, point `RelayDefaults.signalingURL` at the custom domain.
 2. Create the rule. Go to **your zone → Security → WAF → Rate limiting rules → Create rule**:
    - **If incoming requests match:** `starts_with(http.request.uri.path, "/v1/rooms/")`
    - **With the same characteristics:** IP
@@ -149,8 +212,10 @@ can't be replayed on another socket, in another room, or under the other role.
 3. `ts` is within ±30 s of the server clock.
 4. The signature verifies.
 
-**Host.** The host must own the room: `roomFor(fingerprint(pub)) == room`. Possessing the key is
-the registration. A newer host socket replaces an older one: the old socket gets error
+**Host.** The host's key ID must be enrolled in `ALLOWED_HOST_FPS`. If it isn't, or the list is
+empty, the hello is refused with error `not-allowed` and close 4403, before anything is
+replaced, stored or minted. The enrolled host must also own the room:
+`roomFor(fingerprint(pub)) == room`. A newer host socket replaces an older one: the old socket gets error
 `replaced` and close 4409. Its viewers get `peer-gone`, but their TURN credentials are not
 revoked, so media that's still flowing survives the takeover.
 
@@ -207,7 +272,7 @@ For clients, this means:
 | 1013 | `too-many-pending`: 8 sockets in this room are already unauthenticated. Normally refused before the upgrade, with HTTP 429 and `Retry-After: 10`. |
 | 4400 | `bad-request`: malformed JSON or fields, a binary frame, a non-hello first message, or a second hello |
 | 4401 | `bad-nonce`, `challenge-expired`, `clock-skew`, `bad-signature` |
-| 4403 | `wrong-room` (the host key doesn't own this room), `not-allowed`, `forbidden` (a viewer sent `allow`) |
+| 4403 | `not-allowed` (a host key not in `ALLOWED_HOST_FPS`, or a viewer not on the host's allowlist), `wrong-room` (an enrolled host key that doesn't own this room), `forbidden` (a viewer sent `allow`) |
 | 4404 | host offline (message `{"t":"host-offline"}`) |
 | 4408 | `auth-timeout`: no valid hello within 10 s (the Durable Object's alarm) |
 | 4409 | `replaced`: a newer host socket took over |
@@ -242,6 +307,11 @@ npm run typecheck      # tsc, strict
 npm run dev            # wrangler dev: real workerd on http://localhost:8787 (no TURN secrets → turn-unavailable)
 npx wrangler deploy --dry-run --outdir dist   # bundle and validate the config without deploying
 ```
+
+`wrangler dev` refuses every Host too, until you enroll one. Put `ALLOWED_HOST_FPS=<key ID>`,
+or `ALLOW_ANY_HOST=1` to admit any key, in `.dev.vars` (git-ignored). `ALLOW_ANY_HOST` counts
+only as the exact string `1`, and only while `ALLOWED_HOST_FPS` is empty. Never set it on a
+deployed Worker.
 
 `test/vectors/swift-p256.json` holds Swift-generated golden signatures. When it exists, it's
 verified automatically; see `test/vectors/README.md`. `test/auth.test.ts` also checks

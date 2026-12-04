@@ -1,6 +1,8 @@
-// DarkoEngine — the Viewer side of darko-display's extensions (engine blueprint §3, §4, §6; extras blueprint §1–§4):
-// the fidelity mode, the Mac's sound, and the M2 extras (Auto-Unlock, All Screens, per-window Aa, the input freshness
-// lease) for DarkoViewer (Mac) and DarkoDisplay (iOS), attached to a Glass Act ViewerController before it starts.
+// DarkoEngine — the Viewer side of darko-display's extensions (engine blueprint §3, §4, §6; extras blueprint §1–§4;
+// M3 blueprint §1.3, §2.3, §3.3, §4.4): the fidelity mode, the Mac's sound, the M2 extras (Auto-Unlock, All Screens,
+// per-window Aa, the input freshness lease) and the M3 ones (the Mac's menu bar, the Privacy Curtain, Picture in
+// Picture's sound) for DarkoViewer (Mac) and DarkoDisplay (iOS), attached to a Glass Act ViewerController before it
+// starts.
 
 public import Foundation
 public import Observation
@@ -32,19 +34,26 @@ import os
 ///
 /// **Sound.** The darko stream's (`0xDA`) bytes leave the apply queue at once for the session's audio queue, where an
 /// `AudioStreamDeframer` turns them into `AUDIO_FORMAT` / `AUDIO_PACKETS` for the output (`AudioOutput`); presented
-/// pictures go to it for lip sync. The path's away (WAN, ICE, relayed: `setAway`) is not the scene's foreground
-/// (`setSceneActive`), and the link's round trip reaches the output once a second, so a WAN or TURN path never reads
-/// as a Mac clock step.
+/// pictures go to it for lip sync. The path's away (WAN, ICE, peer-to-peer Wi‑Fi, relayed: `setAway`) is not the
+/// scene's foreground (`setSceneActive`), nor is Picture in Picture (`setPictureInPicture`), and the link's round trip
+/// reaches the output once a second, so a WAN or TURN path never reads as a Mac clock step.
 ///
 /// **All Screens.** Snapshots ride the bulk stream (`0xDB`) only, into their own `DarkoStreamDeframer` and
 /// `OverviewThumbAssembler` on their own queue: nothing of them touches the audio's stream.
+///
+/// **Menu bar and curtain** (`.menuBar`, `.privacyCurtain`). A `MENUBAR_TREE` comes inline (`DARKO_EXT 0x61`) or, when
+/// over 8 KiB, as bulk TLV `0x20` (decoded on the bulk queue): both reach `onMenuBarTree`, and the app correlates by
+/// token and version. `MENUBAR_RESULT` reaches `onMenuBarResult`, `CURTAIN_STATE` `curtainState` and
+/// `onCurtainState`.
 ///
 /// **Input freshness lease** (with `.inputLease` in force): every input the person makes is stamped at recognition
 /// (`controller.onPrepareInput`, on main, before the hop to the engine queue) with the Host's current lease, or
 /// dropped once that lease has aged out ("Connection paused"; releases still go). After a fresh lease and a presented
 /// surface the session sends `INPUT_RESYNC`; the gate reopens only on the Host's `INPUT_RESYNC_ACK` for it. Every
 /// lease is echoed at once (`INPUT_LEASE_ACK`), so the Host can let go of a held button or key itself when the echoes
-/// stop.
+/// stop. A menu press (`sendMenuBarInvoke`) passes the same gate and carries the same stamp. The lease's timing is the
+/// Host's age limit alone: the path's away (`isAwayPath`, peer-to-peer Wi‑Fi included) is the sound's and never
+/// loosens it.
 ///
 /// Main actor; observable for SwiftUI. The engine hooks run on the controller's queue and hop here.
 @MainActor
@@ -148,6 +157,11 @@ public final class DarkoViewerSession {
     public private(set) var windowAaCaps: DarkoWindowAaCaps?
     /// The Host's last `WINDOW_AA_STATE`.
     public private(set) var windowAaState: DarkoWindowAaState?
+    /// The Host's last `CURTAIN_STATE` (nil before any this connection).
+    public private(set) var curtainState: DarkoCurtainState?
+    /// Picture in Picture as the app last set it (`setPictureInPicture`): showing, and paused there.
+    public private(set) var pictureInPictureActive = false
+    public private(set) var pictureInPicturePaused = false
     /// The input lease closed the gate after it had been open (lease aged out, or the Host moved to a new
     /// generation): new presses, moves, scrolls and keys are dropped. Show `inputLeasePauseReason`.
     public private(set) var inputLeasePaused = false
@@ -202,6 +216,12 @@ public final class DarkoViewerSession {
     /// Main actor: every `WINDOW_AA_CAPS` / `WINDOW_AA_STATE`.
     @ObservationIgnored public var onWindowAaCaps: ((DarkoWindowAaCaps) -> Void)?
     @ObservationIgnored public var onWindowAaState: ((DarkoWindowAaState) -> Void)?
+    /// Main actor: every `MENUBAR_TREE`, inline or from the bulk stream (an answer by its token, or an unasked top
+    /// level with token 0), and every `MENUBAR_RESULT`.
+    @ObservationIgnored public var onMenuBarTree: ((DarkoMenuBarTree) -> Void)?
+    @ObservationIgnored public var onMenuBarResult: ((DarkoMenuBarResult) -> Void)?
+    /// Main actor: every `CURTAIN_STATE` (also kept as `curtainState`).
+    @ObservationIgnored public var onCurtainState: ((DarkoCurtainState) -> Void)?
     /// Main actor: the lease gate closed (or closed for a new reason). Clear gesture and modifier state now; held
     /// keys and buttons are released through the controller (`releaseHeldInput`).
     @ObservationIgnored public var onInputLeasePaused: ((ViewerInputPauseReason) -> Void)?
@@ -389,9 +409,11 @@ public final class DarkoViewerSession {
         return offersVideo ? base : Self.noVideoDecoders
     }
 
-    /// Whether a packet path counts as away for the sound: WAN (`isRemotePath`), ICE, or relayed.
+    /// Whether a packet path counts as away for the sound: WAN (`isRemotePath`), ICE, peer-to-peer Wi‑Fi (AWDL: about
+    /// 75 ms typical and 265 ms worst round trips, past the home bounds' 150 ms ceiling), or relayed. USB is home.
+    /// The sound's jitter target only: the input lease's freshness (input, menu presses) never reads it.
     public nonisolated static func isAwayPath(_ info: PacketPathInfo) -> Bool {
-        info.isRemotePath || info.kind == .ice || info.route == .relayed
+        info.isRemotePath || info.kind == .ice || info.kind == .peerToPeer || info.route == .relayed
     }
 
     // MARK: - Attach
@@ -483,10 +505,16 @@ public final class DarkoViewerSession {
         let deliver: @Sendable (OverviewThumbAssembler.Thumbnail) -> Void = { [weak self] thumbnail in
             self?.onMain { $0.thumbnailArrived(thumbnail, generation: generation) }
         }
-        bulkQueue.async { bulkPump.begin(generation: generation, deliver: deliver) }
+        let deliverMenu: @Sendable (DarkoMenuBarTree) -> Void = { [weak self] tree in
+            self?.onMain { $0.menuTreeArrived(tree, generation: generation) }
+        }
+        bulkQueue.async { bulkPump.begin(generation: generation, deliver: deliver, deliverMenu: deliverMenu) }
         isAway = away
         output.sessionStarted(away: away)
         output.setMuted(muted)
+        if pictureInPictureActive {
+            output.setPictureInPicture(active: true, paused: pictureInPicturePaused)
+        }
         queue.async { [weak self, weak engine] in
             guard let self, let engine else { return }
             engine.onHello = { [weak self, weak engine] caps in
@@ -558,6 +586,7 @@ public final class DarkoViewerSession {
         lastOverviewState = nil
         windowAaCaps = nil
         windowAaState = nil
+        curtainState = nil
         stockFallback = nil
         needsReconnectForStockFallback = false
         keyframeAppliedSinceHello = false
@@ -576,6 +605,14 @@ public final class DarkoViewerSession {
     /// background audio in M1). Separate from the path's away (`setAway`).
     public func setSceneActive(_ active: Bool) {
         playback?.setSceneForeground(active)
+    }
+
+    /// This Viewer's Picture in Picture (iOS): while it plays (`active`, not `paused`) the Mac's sound is heard with
+    /// the app in the background; paused or stopped, it follows the scene again. Separate from `setSceneActive`.
+    public func setPictureInPicture(active: Bool, paused: Bool) {
+        pictureInPictureActive = active
+        pictureInPicturePaused = active && paused
+        playback?.setPictureInPicture(active: active, paused: pictureInPicturePaused)
     }
 
     /// The path is WAN, Tailscale or relayed (`true`), as the app knows it (Carbon B.2): the sound's jitter target
@@ -754,6 +791,51 @@ public final class DarkoViewerSession {
         return true
     }
 
+    // MARK: - M3 requests (main)
+
+    /// Asks for the Mac's top level (subscribing to its changes) or one menu's items (`MENUBAR_REQUEST`; with
+    /// `.menuBar` in force, false otherwise). The answer comes as `onMenuBarTree` with the request's token, inline or
+    /// from the bulk stream; give up after `DarkoMenuWire.answerTimeout`.
+    @discardableResult
+    public func sendMenuBarRequest(_ request: DarkoMenuBarRequest) -> Bool {
+        guard activeFeatures.contains(.menuBar) else { return false }
+        sendToHost(.menuBarRequest(request))
+        return true
+    }
+
+    /// Presses a menu item (`MENUBAR_INVOKE`; with `.menuBar` in force, false otherwise). Call it where the person
+    /// chose the item: with `.inputLease` in force the press is stamped here and now with the input lease, exactly as
+    /// a click is (`leaseGeneration`, `leaseToken`), and the Host makes it only while that stamp is still fresh by its
+    /// own clock; while the lease gate is closed ("Connection paused", resyncing, or no lease yet) nothing is sent and
+    /// the answer is false at once, so the caller can say so instead of waiting out `DarkoMenuWire.answerTimeout`.
+    /// The answer comes as `onMenuBarResult` with the invoke's token and version.
+    @discardableResult
+    public func sendMenuBarInvoke(_ invoke: DarkoMenuBarInvoke) -> Bool {
+        guard activeFeatures.contains(.menuBar) else { return false }
+        var stamped = invoke
+        if activeFeatures.contains(.inputLease) {
+            guard let fresh = lease.freshLease(nowUS: leaseClock()) else {
+                leaseCountersStorage.menuInvokesRefused += 1
+                return false
+            }
+            stamped.leaseGeneration = UInt32(fresh.generation)
+            stamped.leaseToken = fresh.token
+            leaseCountersStorage.menuInvokesStamped += 1
+        }
+        sendToHost(.menuBarInvoke(stamped))
+        return true
+    }
+
+    /// Asks for the Privacy Curtain on or off (`CURTAIN_SET`; with `.privacyCurtain` in force, false otherwise). The
+    /// answer comes as `curtainState` / `onCurtainState` with the set's `seq`, at once or once the Host's capture
+    /// exclusion holds.
+    @discardableResult
+    public func sendCurtainSet(_ set: DarkoCurtainSet) -> Bool {
+        guard activeFeatures.contains(.privacyCurtain) else { return false }
+        sendToHost(.curtainSet(set))
+        return true
+    }
+
     // MARK: - Input freshness lease (main)
 
     /// What happens to one input the person just made (`controller.onPrepareInput`, synchronously at recognition):
@@ -811,6 +893,9 @@ public final class DarkoViewerSession {
         /// `INPUT_RESYNC_ACK`s received, and those that reopened the gate (the rest were superseded).
         public var resyncAcksReceived = 0
         public var resyncAcksAccepted = 0
+        /// Menu presses (`MENUBAR_INVOKE`) stamped with the lease, and those refused unsent while the gate was closed.
+        public var menuInvokesStamped = 0
+        public var menuInvokesRefused = 0
     }
 
     public var inputLeaseCounters: InputLeaseCounters { leaseCountersStorage }
@@ -1078,8 +1163,15 @@ public final class DarkoViewerSession {
         case .inputResyncAck(let ack):
             guard activeFeatures.contains(.inputLease) else { return }
             resyncAckArrived(ack)
+        case .menuBarTree(let tree):
+            onMenuBarTree?(tree)
+        case .menuBarResult(let result):
+            onMenuBarResult?(result)
+        case .curtainState(let state):
+            curtainState = state
+            onCurtainState?(state)
         case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
-             .inputResync, .inputLeaseAck, .unknown:
+             .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
     }
@@ -1087,6 +1179,12 @@ public final class DarkoViewerSession {
     private func thumbnailArrived(_ thumbnail: OverviewThumbAssembler.Thumbnail, generation: UInt64) {
         guard isAttached, generation == self.generation else { return }
         onOverviewThumb?(thumbnail)
+    }
+
+    /// A menu tree too large to go inline, from the bulk stream.
+    private func menuTreeArrived(_ tree: DarkoMenuBarTree, generation: UInt64) {
+        guard isAttached, generation == self.generation else { return }
+        onMenuBarTree?(tree)
     }
 
     private func say(_ line: String) {
@@ -1185,6 +1283,9 @@ public final class DarkoViewerSession {
         public var thumbnails = 0
         /// Partial snapshots dropped (reset, superseded, timed out, out of order…).
         public var partialsDropped = 0
+        /// `MENU_TREE`s (TLV `0x20`) that decoded and went to `onMenuBarTree`, and those that didn't decode.
+        public var menuTrees = 0
+        public var badMenuTrees = 0
         public var skippedUnknown = 0
         public var resets = 0
         public var malformed = 0
@@ -1242,26 +1343,30 @@ private final class StreamPump: @unchecked Sendable {
     }
 }
 
-/// The bulk stream's deframer and the snapshots' assembler, apart from the audio's. Confined to the session's bulk
-/// queue.
+/// The bulk stream's deframer, the snapshots' assembler and the large menu trees, apart from the audio's. Confined to
+/// the session's bulk queue.
 private final class BulkPump: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var deframer = DarkoStreamDeframer()
     private var assembler = OverviewThumbAssembler()
     private var deliver: (@Sendable (OverviewThumbAssembler.Thumbnail) -> Void)?
+    private var deliverMenu: (@Sendable (DarkoMenuBarTree) -> Void)?
     private var malformedSeen = false
     private var dropsSeen = 0
     var counters = DarkoViewerSession.BulkCounters()
 
-    func begin(generation: UInt64, deliver: @escaping @Sendable (OverviewThumbAssembler.Thumbnail) -> Void) {
+    func begin(generation: UInt64, deliver: @escaping @Sendable (OverviewThumbAssembler.Thumbnail) -> Void,
+               deliverMenu: @escaping @Sendable (DarkoMenuBarTree) -> Void) {
         self.generation = generation
         self.deliver = deliver
+        self.deliverMenu = deliverMenu
         fresh()
     }
 
     func end(generation: UInt64) {
         self.generation = generation
         deliver = nil
+        deliverMenu = nil
         fresh()
     }
 
@@ -1296,11 +1401,20 @@ private final class BulkPump: @unchecked Sendable {
     }
 
     func feed(_ data: Data, generation: UInt64) {
-        guard generation == self.generation, let deliver else { return }
+        guard generation == self.generation, let deliver, let deliverMenu else { return }
         counters.bytes += data.count
         deframer.append(data)
         let now = ProcessInfo.processInfo.systemUptime
         while let (type, body) = deframer.next() {
+            if type == DarkoStreamType.menuTree.rawValue {
+                if let tree = DarkoMenuBarTree.decode(body: body) {
+                    counters.menuTrees += 1
+                    deliverMenu(tree)
+                } else {
+                    counters.badMenuTrees += 1
+                }
+                continue
+            }
             guard type == DarkoStreamType.overviewThumb.rawValue else {
                 counters.skippedUnknown += 1
                 continue

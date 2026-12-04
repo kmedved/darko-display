@@ -13,6 +13,9 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_glassact._udp</string>
+		<!-- darko-display: Direct Wireless (DarkoDirect's DirectWirelessHost), advertised over peer-to-peer Wi-Fi
+		     only while the Host is idle and the user turned it on. -->
+		<string>_darko-p2p._udp</string>
 	</array>
 	<!-- darko-display: the fork's AppPaths.folderName reads this (UI blueprint §5, G12), so Darko Host keeps its
 	     identity, approvals and logs apart from a stock Glass Act Host's. A custom key: Xcode's INFOPLIST_KEY_*

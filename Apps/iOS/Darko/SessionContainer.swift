@@ -17,10 +17,13 @@
 // estimate shares, so the handshake asks for the size the session shows (Carbon A.3); over the session, the input
 // lease's "Connection paused", Auto-Unlock's notice and Per-Window Aa's minimum-size line; All Screens as a sheet; a
 // Mac that locks while on the cover opens on its password field.
+// M3: the canvas is Picture in Picture's (its layer, its feeder, its window's scene), and its window's scene puts the
+// session's Mac menus in the iPad's menu bar (`MacMenuHub`).
 import DarkoCore
 import DuoDerived
 import GlassActCore
 import GlassActSession
+import SillMenuUI
 import SwiftUI
 import UIKit
 
@@ -392,6 +395,10 @@ struct CanvasRepresentable: UIViewRepresentable {
 
     final class Coordinator {
         var generation = 0
+        /// The session's Picture in Picture, which shows this canvas's layer.
+        weak var pip: DarkoPictureInPicture?
+        /// The session's Mac menus, in the iPad's menu bar while this canvas is in a window.
+        weak var menus: MacMenuModel?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -416,6 +423,17 @@ struct CanvasRepresentable: UIViewRepresentable {
         presentation.canvas = view
         apply(to: view)
         view.startPresenting()
+        // Picture in Picture shows this canvas (its layer, its feeder) and watches its window's scene; the iPad's menu
+        // bar shows the Mac's menus of the session in the app's one window (MacMenuHub).
+        let pip = model.pip
+        let menus = model.menus.model
+        view.onWindowSceneChanged = { [weak pip, weak menus] scene in
+            pip?.sceneChanged(scene)
+            if let menus { MacMenuHub.shared.session(menus, scene: scene.map(ObjectIdentifier.init)) }
+        }
+        context.coordinator.pip = pip
+        context.coordinator.menus = menus
+        pip.attach(canvas: view)
         return view
     }
 
@@ -446,6 +464,8 @@ struct CanvasRepresentable: UIViewRepresentable {
 
     static func dismantleUIView(_ view: CanvasView, coordinator: Coordinator) {
         view.releaseHeldInput()
+        coordinator.pip?.detach(canvas: view)
+        if let menus = coordinator.menus { MacMenuHub.shared.session(menus, scene: nil) }
         view.stopPresenting()
     }
 }

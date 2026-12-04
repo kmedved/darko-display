@@ -2,7 +2,7 @@ import DarkoCore
 import Foundation
 import Testing
 
-@Suite("Darko stream: deframer, OVERVIEW_THUMB, assembler")
+@Suite("Darko stream: deframer, OVERVIEW_THUMB, MENU_TREE, assembler")
 struct DarkoStreamTests {
     /// A made-up JPEG-sized blob (not an image; the assembler never decodes).
     static func image(_ n: Int, seed: UInt64 = 1) -> Data {
@@ -34,7 +34,7 @@ struct DarkoStreamTests {
         let tlv = [UInt8](c.encodeTLV())
         #expect(Array(tlv.prefix(2)) == [0x10, 29] && tlv.count == 31)
         #expect(DarkoStreamType.overviewThumb.rawValue == 0x10 && DarkoStreamType.audioFormat.rawValue == 0x01
-                && DarkoStreamType.audioPackets.rawValue == 0x02)
+                && DarkoStreamType.audioPackets.rawValue == 0x02 && DarkoStreamType.menuTree.rawValue == 0x20)
     }
 
     @Test func chunkBounds() {
@@ -157,6 +157,66 @@ struct DarkoStreamTests {
         var empty = DarkoStreamDeframer()
         empty.append([0x01, 0x00])
         #expect(empty.next()?.body.isEmpty == true)
+    }
+
+    // MARK: 0x20 MENU_TREE
+
+    /// A Mac menu too large to go inline rides the bulk stream as TLV 0x20, between thumbnail chunks, through any
+    /// read split; 60 KiB passes, a body over 64 KiB is malformed.
+    @Test func menuTreeThroughTheDeframer() throws {
+        let items = (0 ..< 500).map { i in
+            DarkoMenuBarItem(index: UInt16(i), title: String(repeating: "f", count: 255),
+                             key: String(repeating: "k", count: 32))
+        }
+        let big = try #require(DarkoMenuBarTree.fitting(token: 7, version: 3, appPID: 501, path: [5, 9],
+                                                        app: "Pages", bundleID: "com.apple.iWork.Pages",
+                                                        items: items))
+        #expect(big.flags.contains(.truncatedByBytes))
+        let tlv = try #require(big.encodeTLV())
+        #expect(tlv.first == 0x20 && tlv.count > 60_000)
+        let thumb = Self.chunks(Self.image(9_000))
+        var stream = Data()
+        stream.append(thumb[0].encodeTLV())
+        stream.append(tlv)
+        stream.append(thumb[1].encodeTLV())
+        for split in [1, 997, 8192, stream.count] {
+            var deframer = DarkoStreamDeframer()
+            var trees: [DarkoMenuBarTree] = []
+            var types: [UInt8] = []
+            var i = stream.startIndex
+            while i < stream.endIndex {
+                let end = min(i + split, stream.endIndex)
+                deframer.append(stream[i ..< end])
+                i = end
+                for f in deframer.drain() {
+                    types.append(f.type)
+                    if f.type == DarkoStreamType.menuTree.rawValue, let t = DarkoMenuBarTree.decode(body: f.body) {
+                        trees.append(t)
+                    }
+                }
+            }
+            #expect(types == [0x10, 0x20, 0x10], "split \(split)")
+            #expect(trees == [big], "split \(split)")
+            #expect(!deframer.isMalformed && deframer.pendingByteCount == 0)
+        }
+
+        // Exactly 60 KiB of payload goes whole.
+        let sixty = try #require(DarkoStream.encodeTLV(type: DarkoStreamType.menuTree.rawValue,
+                                                       body: Data(count: DarkoMenuWire.maxTreePayloadBytes)))
+        var exact = DarkoStreamDeframer()
+        exact.append(sixty)
+        #expect(exact.next()?.body.count == 61_440)
+        // 64 KiB + 1 can't be made and, announced, is malformed.
+        #expect(DarkoStream.encodeTLV(type: DarkoStreamType.menuTree.rawValue, body: Data(count: 65_537)) == nil)
+        var over = DarkoStreamDeframer()
+        over.append([0x20, 0x81, 0x80, 0x04]) // 65,537
+        #expect(over.next() == nil && over.isMalformed)
+        // A malformed tree body is skipped by its reader, not the stream.
+        var junk = DarkoStreamDeframer()
+        junk.append(DarkoStream.encodeTLV(type: 0x20, body: Data([1, 2, 3]))!)
+        let next = junk.next()
+        let frame = try #require(next)
+        #expect(frame.type == 0x20 && DarkoMenuBarTree.decode(body: frame.body) == nil && !junk.isMalformed)
     }
 
     // MARK: Assembler

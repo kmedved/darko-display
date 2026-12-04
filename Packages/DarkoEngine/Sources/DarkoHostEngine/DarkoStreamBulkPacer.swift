@@ -1,4 +1,5 @@
-// DarkoEngine — All Screens thumbnails onto the bulk stream, paced (extras blueprint §1.3, §3.1; Carbon B.3, #8).
+// DarkoEngine — All Screens thumbnails onto the bulk stream, paced (extras blueprint §1.3, §3.1; Carbon B.3, #8), and
+// the M3 menu trees too large to go inline, at once (M3 blueprint §1.3).
 // Derived in approach from Duo Desktop's `sendDisplaySnapshots` pacing (MIT, Copyright (c) 2026 Ben Thompson); no
 // Duo code copied.
 
@@ -16,6 +17,10 @@ public import DarkoCore
 ///   it (`onAbort`, so the Host sends `OVERVIEW_STATE failed`); the next ones go on a reopened stream;
 /// - `close()` (the session ended) drops everything; nothing more is sent.
 ///
+/// `sendNow(_:)` puts one whole TLV (a `MENU_TREE`, type `0x20`) on the stream at once, between two chunks, without
+/// waiting for the thumbnails queued: a menu never waits behind a 512 KiB snapshot. Every TLV is written whole, so the
+/// Viewer's deframer sees them interleaved, never mixed.
+///
 /// Thread-safe: every call from any thread; the work runs on the pacer's own serial queue. The timer runs only
 /// while something is queued.
 public final class DarkoStreamBulkPacer: @unchecked Sendable {   // state confined to `queue`
@@ -30,6 +35,11 @@ public final class DarkoStreamBulkPacer: @unchecked Sendable {   // state confin
         public var thumbnailsCancelled = 0
         /// Dropped mid-send by a stream reset (reported through `onAbort`).
         public var thumbnailsAborted = 0
+        /// Whole TLVs sent at once (`sendNow`), and their bytes (not in `bytesSent`).
+        public var immediateSent = 0
+        public var immediateBytesSent = 0
+        /// Whole TLVs `sendNow`'s `unless` dropped unsent.
+        public var immediateDropped = 0
     }
 
     private struct Thumbnail {
@@ -70,6 +80,23 @@ public final class DarkoStreamBulkPacer: @unchecked Sendable {   // state confin
             pending.append(thumbnail)
             countersStorage.thumbnailsQueued += 1
             armTimer()
+        }
+    }
+
+    /// One whole TLV onto the bulk stream at once, ahead of the thumbnails still queued (after the chunk being sent,
+    /// if any): a `MENU_TREE` (`DarkoMenuBarTree.route()`'s `.bulk`). Nothing after `close()`. `unless`, asked on the
+    /// pacer's queue right before the write: true drops the TLV unsent (a menu tree whose screen locked on its way).
+    public func sendNow(_ tlv: Data, unless isStale: (@Sendable () -> Bool)? = nil) {
+        guard !tlv.isEmpty else { return }
+        queue.async { [self] in
+            guard !closed else { return }
+            if let isStale, isStale() {
+                countersStorage.immediateDropped += 1
+                return
+            }
+            countersStorage.immediateSent += 1
+            countersStorage.immediateBytesSent += tlv.count
+            transmit(tlv)
         }
     }
 

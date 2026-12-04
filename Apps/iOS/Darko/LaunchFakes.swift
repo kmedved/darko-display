@@ -8,6 +8,14 @@
 //   --darko-fake-locked            the same Mac, locked, before anything is typed (the cover's password spot)
 //   --darko-fake-window-min WxH    a single window (“Preview”) on a Host that sizes windows, which can't get smaller
 //                                  than W×H pt: the Per-Window Aa minimum-size line (`darko.windowAaClamp`)
+//   --darko-fake-menus             M3: the Mac's menus answered here (`FakeMacMenus`: File with a nested Open Recent
+//                                  and a disabled Close, Edit, a 500-item menu with more on the Mac); each press is
+//                                  `darko.menus`'s accessibility value
+//   --darko-fake-curtain           M3: a Host that offers the Privacy Curtain, lowered; raising it answers at once
+//
+// Read elsewhere (DEBUG too): `-DarkoPiPSupported 1` (Picture in Picture on a device or simulator that says it can't),
+// `-DarkoPiPStartAt <seconds>` (starts Picture in Picture that long after it is first offered) and `-DarkoMenuDump 1`
+// (each build of the iPad menu bar, printed and shown at the bottom of the window, `darko.menuDump`).
 //
 // Nothing here is compiled into a release build; nothing is saved (the fakes' defaults are a scratch suite, the
 // password vault is in memory).
@@ -24,6 +32,8 @@ enum LaunchFakes {
     static let lockedStaysFlag = "--darko-fake-locked-stays"
     static let lockedFlag = "--darko-fake-locked"
     static let windowMinFlag = "--darko-fake-window-min"
+    static let menusFlag = "--darko-fake-menus"
+    static let curtainFlag = "--darko-fake-curtain"
 
     /// The fakes' Mac: its key (any 64 hex digits) and the defaults suite its Auto-Unlock switches live in.
     static let fakeFingerprint = String(repeating: "ab", count: 32)
@@ -37,7 +47,8 @@ enum LaunchFakes {
 
     static func canvasOverride(for args: [String]) -> CGSize? {
         if let size = windowMin(args) { return CGSize(width: size.width * 2, height: size.height * 2) }
-        if displays(args) != nil || args.contains(lockedStaysFlag) || args.contains(lockedFlag) {
+        if displays(args) != nil || args.contains(lockedStaysFlag) || args.contains(lockedFlag)
+            || args.contains(menusFlag) || args.contains(curtainFlag) {
             return CGSize(width: 3840, height: 2160)
         }
         return nil
@@ -62,6 +73,11 @@ enum LaunchFakes {
                                                       flags: [.minClamped], appliedAaX100: 100,
                                                       actualWidth: w, actualHeight: h),
                             windowID: fakeWindowID, app: fakeWindowApp)
+        }
+        if args.contains(menusFlag) { model.menus.applyFake(FakeMacMenus()) }
+        if args.contains(curtainFlag) {
+            model.applyFake(curtain: DarkoCurtainState(active: false, status: .off,
+                                                       flags: [.locksOnLocalInput, .locksOnLift]))
         }
     }
 

@@ -18,9 +18,10 @@ import SwiftUI
 func makeViewerExtensions() -> [any ViewerExtension] { [DarkoViewerExtension()] }
 
 /// darko-display on the Mac Viewer: the fidelity mode and the Mac's sound (`DarkoViewerSession`, attached to each
-/// dial before it starts), the Zero-VPN path a saved Mac's Connect races for (`ViewerRelayDial`), All Screens and
-/// Next / Previous Screen (`AllScreensPanel`), Auto-Unlock (`MacAutoUnlock`), the input lease's pause
-/// (`InputLeaseHUD`), their settings and View menu items, and the host directory in the connect window.
+/// dial before it starts), the Zero-VPN relay or Direct Wireless link a saved Mac's Connect races for
+/// (`ViewerPathDial`), All Screens and Next / Previous Screen (`AllScreensPanel`), Auto-Unlock (`MacAutoUnlock`), the
+/// Privacy Curtain (`PrivacyCurtainControl`), the input lease's pause (`InputLeaseHUD`), their settings and View menu
+/// items, and the host directory in the connect window.
 @MainActor
 final class DarkoViewerExtension: ViewerExtension {
     let settings: DarkoViewerSettings
@@ -28,6 +29,7 @@ final class DarkoViewerExtension: ViewerExtension {
     /// The session's path and round trip (Settings › Picture, the View menu).
     let live = DarkoLiveConnection()
     let screens: AllScreensPanel
+    let curtain: PrivacyCurtainControl
     private let leaseHUD = InputLeaseHUD()
     /// Auto-Unlock for the dial in progress (a pinned dial to a Mac with it on).
     private(set) var autoUnlock: MacAutoUnlock?
@@ -43,17 +45,19 @@ final class DarkoViewerExtension: ViewerExtension {
     /// Stock Hosts this Viewer already redialed without video by itself (address keys): once each, never a loop.
     private var tileOnlyRedials: Set<String> = []
     private var observers: [any NSObjectProtocol] = []
-    private lazy var menu = DarkoViewMenu(settings: settings, live: live, screens: screens,
+    private lazy var menu = DarkoViewMenu(settings: settings, live: live, screens: screens, curtain: curtain,
                                           autoUnlockNotice: { [weak self] in self?.autoUnlock?.notice })
 
     init() {
         settings = DarkoViewerSettings()
         directory = HostDirectoryModel()
         screens = AllScreensPanel(darko: settings.session)
+        curtain = PrivacyCurtainControl(session: settings.session)
         session.onLog = { line in
             print("darko-viewer: \(line)")
             SessionLog.shared.text("darko", line)
         }
+        curtain.onLog = { [weak self] line in self?.session.onLog?(line) }
         wireSession()
     }
 
@@ -73,7 +77,7 @@ final class DarkoViewerExtension: ViewerExtension {
     }
 
     func settingsPictureSection() -> AnyView? {
-        AnyView(DarkoPictureSettings(settings: settings, live: live))
+        AnyView(DarkoPictureSettings(settings: settings, live: live, curtain: curtain))
     }
 
     func viewMenuItems() -> [NSMenuItem] {
@@ -89,12 +93,13 @@ final class DarkoViewerExtension: ViewerExtension {
         return session.videoDecoders(base: decoders, knownStockHost: known.map { !$0 } ?? false)
     }
 
-    /// A saved Mac's Connect that the relay won (`HostDirectoryModel.connect`): its controller over the ICE path.
-    /// Every other dial is the Viewer's own `ViewerController(host:)`.
+    /// A saved Mac's Connect that the relay or a Direct Wireless link won (`HostDirectoryModel.connect`), or the
+    /// Viewer's redial after a link failed over to its standby relay: its controller over that path. Every other dial
+    /// is the Viewer's own `ViewerController(host:)`.
     func makeController(for target: ViewerDialTarget) -> ViewerController? {
         lastTarget = target
-        directory.relayDial.noteIdentity(target.identity)
-        return directory.relayDial.takeController(for: target)
+        directory.pathDial.noteIdentity(target.identity)
+        return directory.pathDial.takeController(for: target)
     }
 
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {
@@ -131,7 +136,11 @@ final class DarkoViewerExtension: ViewerExtension {
         live.begin(controller, host: host)
         screens.attach(controller)
         autoUnlock = makeAutoUnlock(controller, host: host, port: port)
+        curtain.dialWillStart(fingerprint: dialTarget(host: host, port: port)?.fingerprint)
+        // Nothing browses peer-to-peer Wi-Fi while a session is up: AWDL would cost it jitter (`NearbyPolicy`).
+        directory.links.setConnected(true)
         watchForHello(generation: generation)
+        watchForExtHello(generation: generation)
     }
 
     func sessionDidEnd() {
@@ -145,7 +154,9 @@ final class DarkoViewerExtension: ViewerExtension {
         leaseHUD.hide()
         autoUnlock?.sessionEnded()
         autoUnlock = nil
-        directory.relayDial.sessionEnded(failed: failed, deviceName: lastTarget?.deviceName ?? ViewerSession.computerName)
+        curtain.dialEnded(failed: failed)
+        directory.pathDial.sessionEnded(failed: failed, deviceName: lastTarget?.deviceName ?? ViewerSession.computerName)
+        directory.links.setConnected(false)
     }
 
     // MARK: The session's callbacks (set once; each reads the dial in progress)
@@ -160,6 +171,7 @@ final class DarkoViewerExtension: ViewerExtension {
         session.onWindowAaCaps = { [weak self] _ in self?.screens.displaysChanged() }
         session.onLockState = { [weak self] state in self?.lockStateArrived(state) }
         session.onUnlockResult = { [weak self] result in self?.autoUnlock?.unlockResultArrived(result) }
+        session.onCurtainState = { [weak self] state in self?.curtain.stateArrived(state) }
     }
 
     /// Carbon B.2: Tailscale, MagicDNS and any WAN or relayed path are away for the sound's jitter target.
@@ -186,11 +198,17 @@ final class DarkoViewerExtension: ViewerExtension {
         }
     }
 
+    /// What `makeController(for:)` was asked for this dial (nil: another address's).
+    private func dialTarget(host: String, port: UInt16) -> ViewerDialTarget? {
+        guard let target = lastTarget, target.host == host, target.port == port else { return nil }
+        return target
+    }
+
     // MARK: Auto-Unlock
 
     /// Only for a pinned dial (never trust on first use) to a Mac whose Auto-Unlock is on here.
     private func makeAutoUnlock(_ controller: ViewerController, host: String, port: UInt16) -> MacAutoUnlock? {
-        guard let target = lastTarget, target.host == host, target.port == port, !target.fingerprint.isEmpty,
+        guard let target = dialTarget(host: host, port: port), !target.fingerprint.isEmpty,
               AutoUnlockRules.isOn(target.fingerprint, in: .standard) else { return nil }
         let fp = HostRecordV1.canonicalFingerprint(target.fingerprint)
         let name = directory.hosts.first { $0.fp == fp }?.name ?? HostDirectoryModel.defaultName(for: host)
@@ -228,7 +246,33 @@ final class DarkoViewerExtension: ViewerExtension {
         if let observed {
             directory.sessionVerified(host: dial.host, port: dial.port, fingerprint: observed)
         }
+        // The pinned handshake passed: a link's standby relay ends (`bye`), and a Mac reached over peer-to-peer
+        // Wi-Fi is remembered for Direct Wireless.
+        directory.pathDial.sessionReady(pathKind: dial.controller.pathInfo.kind)
         autoUnlock?.sessionReady(features: session.activeFeatures, path: unlockPath, observedFingerprint: observed)
+    }
+
+    // MARK: The Host's EXT_HELLO
+
+    /// Waits for the Host's `EXT_HELLO` on this dial (it follows the HELLO): the features in force are known then.
+    private func watchForExtHello(generation: Int) {
+        withObservationTracking {
+            _ = session.hostExtHello
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.extHelloChanged(generation: generation) }
+            }
+        }
+    }
+
+    /// The saved Mac's "Curtain Screen While Connected" goes out once the Host has said it offers the curtain.
+    private func extHelloChanged(generation: Int) {
+        guard generation == dialGeneration, let dial else { return }
+        guard session.hostExtHello != nil else { return watchForExtHello(generation: generation) }
+        let record = dialTarget(host: dial.host, port: dial.port).flatMap { target in
+            target.fingerprint.isEmpty ? nil : directory.record(fingerprint: target.fingerprint)
+        }
+        curtain.extHelloArrived(curtainOnConnect: record?.curtainOnConnect == true)
     }
 
     /// Carbon A.1: Strict Lossless's first dial to a Host not seen before offered video, and the Host turned out to be
@@ -347,16 +391,20 @@ final class DarkoViewerSettings {
 
 // MARK: - Settings › Picture
 
-/// The rows at the end of Settings › Picture: the fidelity mode, the sound, the session's path, and the Zero-VPN
-/// relay.
+/// The rows at the end of Settings › Picture: the fidelity mode, the sound, the session's path, the Privacy Curtain
+/// (while the Host offers it), and the Zero-VPN relay.
 struct DarkoPictureSettings: View {
     let settings: DarkoViewerSettings
     let live: DarkoLiveConnection
+    let curtain: PrivacyCurtainControl
 
     var body: some View {
         FidelityPicker(settings: settings)
         AudioSettingsRows(settings: settings)
         ConnectionStatusRows(live: live, session: settings.session)
+        if live.connected {
+            PrivacyCurtainRows(curtain: curtain)
+        }
         RelaySettingsRows()
     }
 }

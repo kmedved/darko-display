@@ -1,12 +1,14 @@
 // The Durable Object for one room, on the WebSocket Hibernation API: the runtime holds the
 // sockets while the object sleeps, answers "ping" with "pong" itself, and wakes the object
 // only for real messages. All state is in socket attachments (rebuilt in the constructor)
-// plus three storage keys (`allow`, `mint:<fp>`, `detached`).
+// plus three storage keys (`allow`, `mint:<fp>`, `detached`). The Host policy comes from
+// `ALLOWED_HOST_FPS` / `ALLOW_ANY_HOST` (fleet.ts), fixed for the object's lifetime.
 
 import { DurableObject } from "cloudflare:workers";
 import { hex } from "./auth";
 import { type Attachment, type Ports, RoomCore } from "./core";
 import type { Env } from "./env";
+import { hostPolicy } from "./fleet";
 import { CloudflareTurn, parseTtl } from "./turn";
 
 const WS_PATH = /^\/v1\/rooms\/([0-9a-f]{64})\/ws$/;
@@ -128,7 +130,8 @@ export class Room extends DurableObject<Env> {
       schedule: (at) => void ctx.storage.setAlarm(at),
       log: (msg) => console.warn(`[room ${room.slice(0, 8)}] ${msg}`),
     };
-    this.core = new RoomCore(room, ports, parseTtl(this.env.TURN_TTL_S), restored);
+    const hosts = hostPolicy(this.env, ports.log);
+    this.core = new RoomCore(room, ports, parseTtl(this.env.TURN_TTL_S), hosts, restored);
     return this.core;
   }
 }

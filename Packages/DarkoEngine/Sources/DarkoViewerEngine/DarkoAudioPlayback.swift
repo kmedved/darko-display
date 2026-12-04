@@ -13,6 +13,9 @@ public protocol DarkoAudioPlayback: AnyObject, Sendable {
     func setMuted(_ on: Bool)
     /// The Viewer's scene (iOS) or window went to the background (`false`) or came back. Never the path's away.
     func setSceneForeground(_ on: Bool)
+    /// This Viewer's Picture in Picture: while it plays (`active`, not `paused`) the sound is heard with the app in
+    /// the background; paused or stopped, the scene's foreground rules again.
+    func setPictureInPicture(active: Bool, paused: Bool)
     /// The path became WAN or relayed (`true`), or local again: the jitter target's floor (Carbon B.2).
     func setAway(_ on: Bool)
     /// The panel's refresh period, seconds.

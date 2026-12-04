@@ -8,7 +8,11 @@
 // the Duo's cover); the download link points at darko-display; accessibility identifiers for the UI tests.
 // M2: the settings sheet's Zero-VPN Relay section (this device's switch and its signaling server, `RelayDefaults`);
 // turning the app lock off deletes every saved Mac password (Auto-Unlock reads them only through the lock).
+// M3: Nearby's "Wired" badge (a Mac listed on the USB cable, dialed over it), Direct Wireless rows (`DirectLinks`: a
+// saved Mac whose tag verifies, or one with its pairing window open) and "Search Nearby"; the settings sheet's Picture
+// in Picture section (off by default; unavailable while the app lock relocks Immediately).
 import DarkoCore
+import DarkoDirect
 import DarkoRelay
 import DuoDerived
 import GlassActCore
@@ -122,11 +126,65 @@ struct ConnectScreen: View {
                 GlassEffectContainer(spacing: 16) {
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(model.nearby.hosts) { host in
-                            MacCard(host: host) { model.choose(host) }
+                            MacCard(host: host, wired: model.isWired(host)) { model.choose(host) }
                         }
                     }
                 }
             }
+            if !model.nearby.isBlocked, let links = model.directLinks { directPart(links) }
+        }
+    }
+
+    /// Direct Wireless (peer-to-peer Wi-Fi, no network needed): the Macs found that way, and "Search Nearby" when
+    /// nothing turned up on the network. Plain glass buttons: none of them opens a menu.
+    @ViewBuilder private func directPart(_ links: DirectLinks) -> some View {
+        if !links.directRows.isEmpty {
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    ForEach(links.directRows) { row in
+                        Button { model.choose(direct: row) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .font(.title2)
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 32)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.name).font(.headline).lineLimit(1)
+                                    Text(Self.directSubtitle(row)).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityLabel("Connect to \(row.name), \(Self.directSubtitle(row))")
+                        .accessibilityIdentifier("darko.direct.\(row.service)")
+                    }
+                }
+            }
+        }
+        if links.isBrowsingPeerToPeer, links.directRows.isEmpty {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Searching nearby over Wi-Fi…").font(.subheadline).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("darko.searchingNearby")
+        } else if links.showSearchButton, !links.isBrowsingPeerToPeer {
+            Button("Search Nearby", systemImage: "antenna.radiowaves.left.and.right") { model.searchNearby() }
+                .buttonStyle(.glass)
+                .frame(minHeight: 44)
+                .accessibilityHint("Finds a Mac close by over Wi-Fi, even without a network.")
+                .accessibilityIdentifier("darko.searchNearby")
+        }
+    }
+
+    static func directSubtitle(_ row: DirectRow) -> String {
+        switch row.match {
+        case .saved: "Direct · P2P Wi-Fi"
+        case .pairing: "Direct · P2P Wi-Fi · New Mac"
         }
     }
 
@@ -228,9 +286,11 @@ private struct SectionTitle: View {
     }
 }
 
-/// A nearby Mac: a large target with its kind of computer.
+/// A nearby Mac: a large target with its kind of computer, badged "Wired" while it's listed on the USB cable.
+/// Interactive glass: this card must never gain a menu (iOS 27.2 crashes on interactive glass with a menu).
 private struct MacCard: View {
     let host: NearbyHost
+    var wired = false
     let action: () -> Void
 
     var body: some View {
@@ -241,6 +301,17 @@ private struct MacCard: View {
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.tint)
                     .frame(height: 44)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .topTrailing) {
+                        if wired {
+                            Label("Wired", systemImage: "cable.connector")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.tint.opacity(0.15), in: .capsule)
+                                .accessibilityIdentifier("darko.wiredBadge")
+                        }
+                    }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(host.name)
                         .font(.headline)
@@ -259,7 +330,7 @@ private struct MacCard: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 28))
         .hoverEffect(.lift)
-        .accessibilityLabel("Connect to \(host.name)")
+        .accessibilityLabel(wired ? "Connect to \(host.name) over USB" : "Connect to \(host.name)")
         .accessibilityHint(host.isLaptop ? "MacBook" : "Mac")
     }
 }
@@ -464,6 +535,7 @@ struct SettingsSheet: View {
     let lock: AppLock
     @Environment(\.dismiss) private var dismiss
     @State private var confirmingTurnOff = false
+    @State private var pipOn = false
 
     var body: some View {
         NavigationStack {
@@ -495,6 +567,7 @@ struct SettingsSheet: View {
                          : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon and macOS 27.")
                 }
                 lockSection
+                pipSection
                 RelaySettingsSection(defaults: model.settingsDefaults)
                 Section {
                     LabeledContent("This device’s key") {
@@ -554,6 +627,35 @@ struct SettingsSheet: View {
         } message: {
             Text("Anyone holding this device unlocked could then see and use your Macs. Passwords saved for Unlock Automatically are deleted.")
         }
+    }
+
+    /// Picture in Picture (blueprint §2): off until turned on here; not while the app lock relocks Immediately (the
+    /// Mac would stay on screen past the lock).
+    private var pipSection: some View {
+        let blocked = lock.required && lock.relockAfter == .immediately
+        let supported = model.pip.supported
+        return Section {
+            Toggle("Picture in Picture", isOn: Binding(get: { pipOn && supported && !blocked }, set: { on in
+                pipOn = on
+                model.pip.setSwitch(on)
+            }))
+            .disabled(blocked || !supported)
+            .accessibilityIdentifier("darko.pipToggle")
+        } header: {
+            Text("Picture in Picture")
+        } footer: {
+            Text(Self.pipFooter(supported: supported, blocked: blocked, method: UnlockMethod.current))
+                .accessibilityIdentifier("darko.pipFooter")
+        }
+        .onAppear { pipOn = model.pip.switchOn }
+    }
+
+    static func pipFooter(supported: Bool, blocked: Bool, method: UnlockMethod) -> String {
+        if !supported { return "This device can’t show Picture in Picture." }
+        if blocked {
+            return "Not available while \(method.settingName) is set to Immediately: the Mac’s screen would stay in view after Darko locks. Choose 1 minute or longer to use it."
+        }
+        return "Keeps the Mac’s screen in a small window, with its sound, when you switch to another app during a session. The cover that hides Darko in the app switcher can’t cover that window; it closes before Darko locks again."
     }
 }
 

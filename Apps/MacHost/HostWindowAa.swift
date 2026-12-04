@@ -5,7 +5,8 @@
 //
 // Crash safety: the ledger's stranded windows go back first thing at launch (`recoverAtLaunch`), the app's Quit puts
 // every window back (`WindowAaShutdown.releaseForQuit`, from `NSApplication.willTerminateNotification`), and SIGINT,
-// SIGTERM and SIGHUP do the same before exiting (`WindowAaShutdown.install`).
+// SIGTERM and SIGHUP do the same before exiting (`WindowAaShutdown.install`). Both lift the Privacy Curtain first
+// (`recoverAndArmShutdown(beforeRestore:)`).
 
 import AppKit
 import CoreGraphics
@@ -42,12 +43,17 @@ final class HostWindowAa {
     // MARK: Launch and quit
 
     /// First thing at launch, before anything can move a window: what a crash left moved goes back
-    /// (`WindowLedgerStore.recoverAtLaunch`). Then the Quit and signal paths are armed.
-    func recoverAndArmShutdown() {
+    /// (`WindowLedgerStore.recoverAtLaunch`). Then the Quit and signal paths are armed. `beforeRestore` runs first in
+    /// both, synchronously, before the windows go back (which can take up to the shutdown's 3 s watchdog): the Privacy
+    /// Curtain's `HostCurtain.liftNow`, so the screen is lit whatever the restore does.
+    func recoverAndArmShutdown(beforeRestore: @escaping @MainActor () -> Void = {}) {
         recovered = resizer.recoverAtLaunch()
         if !recovered.isEmpty { log("Per-window Aa: \(recovered.count) window(s) from the last run looked at") }
         let resizer = resizer
-        let shutdown = WindowAaShutdown(log: log) { _ = resizer.restoreAll() }
+        let shutdown = WindowAaShutdown(log: log) {
+            beforeRestore()
+            _ = resizer.restoreAll()
+        }
         shutdown.install()
         self.shutdown = shutdown
         observers.append(NotificationCenter.default.addObserver(

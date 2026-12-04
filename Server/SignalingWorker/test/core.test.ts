@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { toBase64 } from "../src/auth";
 import { CloseCode, DETACHED_KEY, type Detached, LIMITS } from "../src/core";
-import { DeferredTurn, Harness, type Key, TTL, newKey, until } from "./helpers";
+import { DeferredTurn, Harness, type Key, TTL, enrolled, newKey, until } from "./helpers";
 
 let hostKey: Key;
 let alice: Key; // allowlisted viewer
@@ -11,7 +11,7 @@ let h: Harness;
 
 beforeEach(async () => {
   [hostKey, alice, bob, mallory] = await Promise.all([newKey(), newKey(), newKey(), newKey()]);
-  h = new Harness(hostKey.room);
+  h = new Harness(hostKey.room, enrolled(hostKey));
 });
 
 const allowAB = () => ({ v: 1, fps: [alice.fp, bob.fp] });
@@ -41,9 +41,10 @@ describe("host", () => {
     expect(h.core.hostId()).toBe(id);
   });
 
-  it("rejects a host key that does not own the room", async () => {
+  it("rejects a host key that does not own the room, even an enrolled one", async () => {
+    h = new Harness(hostKey.room, enrolled(hostKey, alice));
     const id = h.connect();
-    await h.hello(id, alice, "host"); // valid signature, but roomFor(alice) ≠ room
+    await h.hello(id, alice, "host"); // enrolled, valid signature, but roomFor(alice) ≠ room
     expect(h.last(id)).toEqual({ t: "error", code: "wrong-room" });
     expect(h.closed.get(id)).toEqual({ code: CloseCode.forbidden, reason: "wrong-room" });
     expect(h.core.hostId()).toBeUndefined();
@@ -115,7 +116,7 @@ describe("allowlist", () => {
       { v: 2, fps: [alice.fp.toUpperCase()] },
       { v: 2, fps: [alice.fp.slice(1)] },
     ]) {
-      const hh = new Harness(hostKey.room);
+      const hh = new Harness(hostKey.room, enrolled(hostKey));
       const id = await hh.host(hostKey);
       await hh.send(id, { t: "allow", ...bad });
       expect(hh.closed.get(id)?.code, JSON.stringify(bad)).toBe(CloseCode.badRequest);
@@ -332,7 +333,7 @@ describe("viewer join", () => {
 
   it("counts a join still minting against the session cap", async () => {
     const turn = new DeferredTurn();
-    const hd = new Harness(hostKey.room, turn);
+    const hd = new Harness(hostKey.room, enrolled(hostKey), turn);
     await hd.host(hostKey, allowAB());
     const p1 = hd.viewer(alice);
     const p2 = hd.viewer(bob);
@@ -371,7 +372,7 @@ describe("viewer join", () => {
 
   it("a mint failure closes the viewer 1011 and revokes the half that succeeded", async () => {
     const turn = new DeferredTurn();
-    const hd = new Harness(hostKey.room, turn);
+    const hd = new Harness(hostKey.room, enrolled(hostKey), turn);
     const host = await hd.host(hostKey, allowAB());
     const p = hd.viewer(alice);
     await until(() => turn.pending.length === 2);
@@ -386,7 +387,7 @@ describe("viewer join", () => {
 
   it("if the host leaves while minting, the credentials are revoked and the viewer hears host-offline", async () => {
     const turn = new DeferredTurn();
-    const hd = new Harness(hostKey.room, turn);
+    const hd = new Harness(hostKey.room, enrolled(hostKey), turn);
     const host = await hd.host(hostKey, allowAB());
     const p = hd.viewer(alice);
     await until(() => turn.pending.length === 2);
@@ -400,7 +401,7 @@ describe("viewer join", () => {
 
   it("if the viewer leaves while minting, the credentials are revoked and the host hears nothing", async () => {
     const turn = new DeferredTurn();
-    const hd = new Harness(hostKey.room, turn);
+    const hd = new Harness(hostKey.room, enrolled(hostKey), turn);
     const host = await hd.host(hostKey, allowAB());
     const p = hd.viewer(alice);
     await until(() => turn.pending.length === 2);

@@ -4,7 +4,9 @@
 // sync id; an allow-list of addresses and display prefs only (never a secret, never the viewer identity); removal is
 // a dated tombstone in the same record (`removed`) rather than a nil computer; choices stay raw words so a newer
 // build's values still read. M2 (transport blueprint §3.5) adds `relay`, still `v: 1`: optional overrides only, so
-// an M1 device that edits the record and drops the key does no harm.
+// an M1 device that edits the record and drops the key does no harm. M3 (M3 blueprint §4.4) adds
+// `curtainOnConnect` the same way: a per-Mac choice that follows the Host to every device, top-level rather than in
+// `prefs` because a connection rewrites `prefs` from the session's own state.
 import CryptoKit
 import DarkoCore
 import Foundation
@@ -88,7 +90,8 @@ public struct RelayConfig: Codable, Equatable, Sendable {
 
 /// The synced record (`DarkoHost`, encrypted `payload` field), JSON:
 /// `{"v":1,"fp":…,"keyAlg":"p256-spki-sha256","name":…,"addrs":[…],"prefs":{…},"editedAt":"…Z","removed":false}`,
-/// plus `"relay":{…}` only when an override is set (omitted when nil, so an M1 record re-encodes byte for byte).
+/// plus `"relay":{…}` only when an override is set and `"curtainOnConnect":…` only when chosen (each omitted when nil,
+/// so an M1 or M2 record re-encodes byte for byte).
 public struct HostRecordV1: Codable, Equatable, Sendable {
     public static let version = 1
     public static let keyAlgorithm = "p256-spki-sha256"
@@ -107,9 +110,13 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
     public var removed: Bool
     /// Relay overrides (M2). Nil: every relay setting at its default.
     public var relay: RelayConfig?
+    /// "Curtain this Mac's screen while I'm connected" (M3): sent as `CURTAIN_SET` after `EXT_HELLO` when true. Nil:
+    /// the default (off). An M1/M2 device that edits the record drops it, which only ever means the default.
+    public var curtainOnConnect: Bool?
 
     public init(fp: String, name: String, addrs: [HostAddress] = [], prefs: HostPrefs = .empty, editedAt: Date,
-                removed: Bool = false, keyAlg: String = HostRecordV1.keyAlgorithm, relay: RelayConfig? = nil) {
+                removed: Bool = false, keyAlg: String = HostRecordV1.keyAlgorithm, relay: RelayConfig? = nil,
+                curtainOnConnect: Bool? = nil) {
         v = Self.version
         self.fp = Self.canonicalFingerprint(fp)
         self.keyAlg = keyAlg
@@ -119,6 +126,7 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         self.editedAt = Self.quantized(editedAt)
         self.removed = removed
         self.relay = relay
+        self.curtainOnConnect = curtainOnConnect
     }
 
     /// The CloudKit record name: `"h-" + hex(SHA256("darko-display.host.v1|" + fp))[0..<32]`. Deterministic, so two
@@ -175,9 +183,10 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
 
     // MARK: Decoding with defaults
 
-    /// The synthesized `encode(to:)` writes optionals with `encodeIfPresent`, so a nil `relay` writes no key.
+    /// The synthesized `encode(to:)` writes optionals with `encodeIfPresent`, so a nil `relay` or `curtainOnConnect`
+    /// writes no key.
     private enum CodingKeys: String, CodingKey {
-        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed, relay
+        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed, relay, curtainOnConnect
     }
 
     public init(from decoder: any Decoder) throws {
@@ -191,5 +200,6 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         editedAt = Self.quantized(try c.decode(Date.self, forKey: .editedAt))
         removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
         relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay)
+        curtainOnConnect = try c.decodeIfPresent(Bool.self, forKey: .curtainOnConnect)
     }
 }

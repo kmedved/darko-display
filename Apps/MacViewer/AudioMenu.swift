@@ -90,21 +90,23 @@ struct AudioStatus: Equatable {
 
 // MARK: - View menu
 
-/// The View menu's darko-display items (fidelity, sound, the connection, All Screens): the target of their actions,
-/// which sets their checkmarks and status lines as the menu opens.
+/// The View menu's darko-display items (fidelity, sound, the connection, the Privacy Curtain, All Screens): the
+/// target of their actions, which sets their checkmarks and status lines as the menu opens.
 @MainActor
 final class DarkoViewMenu: NSObject, NSMenuItemValidation {
     let settings: DarkoViewerSettings
     let live: DarkoLiveConnection
     let screens: AllScreensPanel
+    let curtain: PrivacyCurtainControl
     /// What Auto-Unlock has to say for the session in progress (nil: nothing).
     let autoUnlockNotice: () -> String?
 
     init(settings: DarkoViewerSettings, live: DarkoLiveConnection, screens: AllScreensPanel,
-         autoUnlockNotice: @escaping () -> String?) {
+         curtain: PrivacyCurtainControl, autoUnlockNotice: @escaping () -> String?) {
         self.settings = settings
         self.live = live
         self.screens = screens
+        self.curtain = curtain
         self.autoUnlockNotice = autoUnlockNotice
         super.init()
     }
@@ -112,7 +114,8 @@ final class DarkoViewMenu: NSObject, NSMenuItemValidation {
     /// Built once, at launch (the View menu's end).
     func items() -> [NSMenuItem] {
         [NSMenuItem.separator()] + fidelityItems() + [NSMenuItem.separator()] + audioItems()
-            + [NSMenuItem.separator()] + connectionItems() + [NSMenuItem.separator()] + screenItems()
+            + [NSMenuItem.separator()] + connectionItems() + [NSMenuItem.separator()] + curtainItems()
+            + [NSMenuItem.separator()] + screenItems()
     }
 
     private func audioItems() -> [NSMenuItem] {
@@ -214,8 +217,7 @@ final class DarkoViewMenu: NSObject, NSMenuItemValidation {
         case #selector(connectionStatus(_:)):
             item.title = live.pathText ?? "Not Connected"
             item.subtitle = live.rttText.map { "Round trip \($0)" }
-            item.image = NSImage(systemSymbolName: live.isRelayed ? "network" : "point.3.connected.trianglepath.dotted",
-                                 accessibilityDescription: nil)
+            item.image = NSImage(systemSymbolName: live.pathSymbol, accessibilityDescription: nil)
             return false
         case #selector(inputLeaseStatus(_:)):
             let session = settings.session
@@ -229,6 +231,8 @@ final class DarkoViewMenu: NSObject, NSMenuItemValidation {
             item.title = "Auto-Unlock"
             item.subtitle = notice
             return false
+        case #selector(toggleCurtain(_:)), #selector(curtainStatus(_:)):
+            return validateCurtain(item)
         case #selector(showAllScreens(_:)):
             return screens.canPick
         case #selector(nextScreen(_:)):

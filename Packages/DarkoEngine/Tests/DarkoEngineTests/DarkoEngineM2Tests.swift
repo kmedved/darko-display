@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import os
+import CoreGraphics
 import GlassActWire
 import GlassActCore
 import GlassActTransport
@@ -17,12 +18,13 @@ import DarkoViewerEngine
 extension DarkoEngineTests {
     // MARK: M2.1 Negotiation
 
-    /// `EXT_HELLO` both ways: what is in force is what both sides offer, for each of the six bits missing on either
-    /// side; a feature not in force sends nothing of its own and its Viewer calls refuse.
+    /// `EXT_HELLO` both ways: what is in force is what both sides offer, for each of the six M2 bits missing on
+    /// either side (M3's two: `m3_extHello_menuBarAndCurtainBits`); a feature not in force sends nothing of its own
+    /// and its Viewer calls refuse.
     @Test func m2_extHello_intersectsEveryFeatureBit() async throws {
         let bits: [DarkoFeatures] = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease]
-        #expect(bits.reduce(DarkoFeatures()) { $0.union($1) } == .all)
-        #expect(DarkoFeatures.all.rawValue == 0x3F)
+        #expect(bits.reduce(DarkoFeatures()) { $0.union($1) } == DarkoFeatures(rawValue: 0x3F))
+        #expect(DarkoFeatures.all.rawValue == 0xFF)
         for bit in bits {
             for hostLacks in [true, false] {
                 var options = M2Rig.options
@@ -933,17 +935,6 @@ private func isAllow(_ action: ViewerController.PreparedInputAction) -> Bool {
     if case .allow = action { true } else { false }
 }
 
-/// The lease's clock on both sides (monotonic µs), moved by the test.
-private final class LeaseClock: Sendable {
-    private let now = OSAllocatedUnfairLock<UInt64>(initialState: 1_000_000)
-
-    var nowUS: UInt64 { now.withLock { $0 } }
-
-    func advance(ms: UInt64) {
-        now.withLock { $0 += ms * 1000 }
-    }
-}
-
 private struct M2Input: Equatable, Sendable {
     var kind: Int
     var x: Int
@@ -996,11 +987,12 @@ private final class M2Sources {
 }
 
 /// All Screens' snapshots, made up: each display's image is a pattern of `imageBytes` bytes.
-private final class FakeCapturer: OverviewCapturing, Sendable {
+final class FakeCapturer: OverviewCapturing, Sendable {
     private struct State {
         var displays: [UInt32]
         var imageBytes: Int
         var excluded: [Set<UInt32>] = []
+        var excludedWindows: [Set<CGWindowID>] = []
         var captures = 0
     }
     private let state: OSAllocatedUnfairLock<State>
@@ -1015,6 +1007,8 @@ private final class FakeCapturer: OverviewCapturing, Sendable {
     }
 
     var excludedSets: [Set<UInt32>] { state.withLock { $0.excluded } }
+    /// The windows each capture left out.
+    var excludedWindowSets: [Set<CGWindowID>] { state.withLock { $0.excludedWindows } }
     var captureCount: Int { state.withLock { $0.captures } }
 
     static func image(displayID: UInt32, bytes: Int) -> Data {
@@ -1028,10 +1022,12 @@ private final class FakeCapturer: OverviewCapturing, Sendable {
         }
     }
 
-    func capture(displayID: UInt32, maxSide: Int, quality: Double) async throws -> OverviewCapture {
+    func capture(displayID: UInt32, maxSide: Int, quality: Double,
+                 excludingWindows excludedWindows: Set<CGWindowID>) async throws -> OverviewCapture {
         let bytes = try state.withLock { s -> Int in
             guard s.displays.contains(displayID) else { throw OverviewCaptureError.noSuchDisplay(displayID) }
             s.captures += 1
+            s.excludedWindows.append(excludedWindows)
             return s.imageBytes
         }
         return OverviewCapture(image: Self.image(displayID: displayID, bytes: bytes), width: 320, height: 200,

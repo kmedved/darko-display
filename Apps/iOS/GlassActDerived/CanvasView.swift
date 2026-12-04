@@ -18,11 +18,18 @@
 // the deck their place (`onPointerPlaced`, B.4); the KeyBar's Hide Keyboard is reported (`onSoftwareKeyboardHidden`,
 // B.5); the screen's refresh rate goes to the sound (`onDisplayRefresh`, B.2); a screen switch from the trackpad's
 // edge crossing slides the new picture in (`crossingSlide`, cross-fading under Reduce Motion).
+// M3 (PiP blueprint §2.1): Picture in Picture's layer sits below the picture (`pipLayer`, the same frame); each blit's
+// surface is teed into its feeder while offered (`setPiPTee`), and with the app in the background a timer of its own
+// blits on the engine's queue with the display link's presenter (`setPiPPump`), handing its last frame back to the
+// picture when it stops; nothing is fed while the app lock pauses the picture or it is hidden; the Mac's cursor is
+// handed to the feeder in canvas pixels; the window's scene is reported (`onWindowSceneChanged`).
+import AVFoundation
 import DarkoCore
 import DuoDerived
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import IOSurface
 import UIKit
 
 /// §5 present path, and the picture's touch, pointer and keyboard input. Each display-link tick starts at most one
@@ -40,6 +47,18 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     private let contentLayer = CALayer()
     private let cursorLayer = CALayer()
+
+    /// Picture in Picture's layer (AVKit's content source), below the picture with the same frame.
+    let pipLayer = AVSampleBufferDisplayLayer()
+    /// The engine queue's side of Picture in Picture: the presenter shared with the pump, the feeder, the last surface.
+    private let pipBox: PiPQueueBox
+    private var feeder: PiPFrameFeeder?
+    private var pipTee = false
+    private var pump: DispatchSourceTimer?
+    private var pumpFPS = 0
+    private var pipSprites = PiPCursorSprites()
+    /// The window scene the canvas is in changed (Picture in Picture watches its own scene).
+    var onWindowSceneChanged: ((UIWindowScene?) -> Void)?
 
     /// How the picture is laid out (the session's presentation model sets it).
     var presentation: PresentationMode = .fit(zoom: 1, pan: .zero) {
@@ -60,7 +79,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     var deadBand: CGRect?
     /// Hidden until the first exact keyframe (Strict Lossless on a stock host).
     var hidesPicture = false {
-        didSet { contentLayer.opacity = hidesPicture ? 0 : 1 }
+        didSet {
+            contentLayer.opacity = hidesPicture ? 0 : 1
+            pipLayer.opacity = hidesPicture ? 0 : 1
+            updatePiPFeedAllowed()
+        }
     }
     /// The view's size settled (rotation, a posture, Split View, Stage Manager).
     var onSizeSettled: ((CGSize) -> Void)?
@@ -114,6 +137,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         self.touch = touch
         self.grid = grid
         presenter = SurfacePresenter(grid: grid)
+        pipBox = PiPQueueBox(presenter: presenter, generation: 0)
         super.init(frame: .zero)
         backgroundColor = .black
         clipsToBounds = true
@@ -125,6 +149,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         contentLayer.minificationFilter = .trilinear
         contentLayer.contentsGravity = .resize
         contentLayer.actions = Self.noActions
+        pipLayer.videoGravity = .resize
+        pipLayer.actions = Self.noActions
+        layer.addSublayer(pipLayer)
         layer.addSublayer(contentLayer)
         cursorLayer.isHidden = true
         cursorLayer.magnificationFilter = .nearest
@@ -162,6 +189,13 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         grid = newGrid
         presenter = SurfacePresenter(grid: newGrid)
         presenterGeneration += 1
+        let box = pipBox, newPresenter = presenter, generation = presenterGeneration
+        controller.queue.async {
+            box.presenter = newPresenter
+            box.generation = generation
+            box.lastSurface = nil
+            box.feeder?.reset(grid: newGrid)
+        }
         touch.setCanvas(width: newGrid.width, height: newGrid.height, fullWidth: fullWidth)
         relayout()
     }
@@ -177,11 +211,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     func stopPresenting() {
         link?.invalidate()
         link = nil
+        setPiPPump(false, fps: 0)
     }
 
     /// The app lock is up: no new frames reach the screen (and no blits run) until it opens.
     var paused = false {
-        didSet { link?.isPaused = paused }
+        didSet {
+            link?.isPaused = paused
+            updatePiPFeedAllowed()
+        }
     }
 
     @objc private func present() {
@@ -192,8 +230,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let presenter = self.presenter
         let generation = presenterGeneration
         let controller = self.controller
+        let box = pipBox, tee = pipTee
         controller.queue.async { [weak self] in
             let frame = presenter.blit(from: engine)
+            if let frame { box.landed(frame.surface, tee: tee) }
             let first = frame == nil ? nil : controller.takeFirstPicture()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -218,6 +258,53 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         if !frame.captureTimestampsUS.isEmpty {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
         }
+    }
+
+    // MARK: - Picture in Picture (M3 blueprint §2.1)
+
+    /// Tee each blit's surface into the feeder (offered, the display link running).
+    func setPiPTee(_ on: Bool) {
+        pipTee = on
+    }
+
+    /// Blit on a timer of the feeder's own, on the engine's queue, with the display link's presenter (its
+    /// `drainDirtyTiles` consumes what it reads, so there is one presenter). Stopping hands the last frame back to
+    /// the picture, so it is current when the app comes back.
+    func setPiPPump(_ on: Bool, fps: Int) {
+        if on, fps > 0 {
+            guard pump == nil || pumpFPS != fps else { return }
+            pump?.cancel()
+            let box = pipBox, engine = controller.engine
+            let timer = DispatchSource.makeTimerSource(queue: controller.queue)
+            timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / fps), leeway: .milliseconds(4))
+            timer.setEventHandler { box.pumpTick(engine: engine) }
+            controller.queue.async { box.pumpStarted() }
+            timer.resume()
+            pump = timer
+            pumpFPS = fps
+        } else if let timer = pump {
+            timer.cancel()
+            pump = nil
+            pumpFPS = 0
+            let box = pipBox
+            controller.queue.async { [weak self] in
+                guard let last = box.pumpStopped() else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.pumpLanded(last.surface, generation: last.generation) }
+                }
+            }
+        }
+    }
+
+    private func pumpLanded(_ surface: IOSurface, generation: Int) {
+        guard generation == presenterGeneration, !blitInFlight else { return }
+        contentLayer.contents = surface
+    }
+
+    /// Nothing is fed while the app lock pauses the picture or it is hidden (Strict Lossless's first keyframe).
+    private func updatePiPFeedAllowed() {
+        let box = pipBox, allowed = !paused && !hidesPicture
+        controller.queue.async { box.feedAllowed = allowed }
     }
 
     // MARK: - Geometry
@@ -298,6 +385,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         clampPan()
         let frame = pictureFrame
         contentLayer.frame = frame
+        pipLayer.frame = frame
         // Nearest when one received pixel is a whole number of screen pixels; smooth otherwise.
         let perPixel = frame.width * screenScale / CGFloat(max(1, grid.width))
         contentLayer.magnificationFilter = abs(perPixel - perPixel.rounded()) < 0.001 ? .nearest : .linear
@@ -392,6 +480,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let frame = pictureFrame
         contentLayer.actions = ["contents": NSNull()] // animate this one move
         contentLayer.frame = frame
+        pipLayer.frame = frame
         CATransaction.commit()
         contentLayer.actions = Self.noActions
     }
@@ -440,6 +529,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         guard controller.cursorVisible || local != nil, let image = controller.cursorImage,
               grid.width > 0, contentLayer.bounds.width > 0 else {
             cursorLayer.isHidden = true
+            feeder?.setCursor(.hidden)
             return
         }
         // Canvas pixels scale by `k` into the content layer; the pointer keeps its own size in points whatever the
@@ -452,6 +542,14 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         cursorLayer.frame = CGRect(x: x * k - controller.cursorHotspot.x * p, y: y * k - controller.cursorHotspot.y * p,
                                    width: CGFloat(image.width) * p, height: CGFloat(image.height) * p)
         cursorLayer.isHidden = false
+        if let feeder {
+            // In canvas pixels: the Mac's cursor at its size on the Mac (image pixels → Mac points → canvas pixels).
+            let f = canvasPxPerMacPt / max(controller.cursorScale, 1)
+            let sprite = pipSprites.sprite(for: image, width: Int((CGFloat(image.width) * f).rounded()),
+                                           height: Int((CGFloat(image.height) * f).rounded()))
+            feeder.setCursor(PiPCursor(sprite: sprite, x: Int((x - controller.cursorHotspot.x * f).rounded()),
+                                       y: Int((y - controller.cursorHotspot.y * f).rounded()), visible: sprite != nil))
+        }
     }
 
     // MARK: - Input mapping
@@ -855,6 +953,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        onWindowSceneChanged?(window?.windowScene)
         guard let window else { return }
         becomeFirstResponder()
         onDisplayRefresh?(Double(window.screen.maximumFramesPerSecond))
@@ -922,5 +1021,69 @@ extension CanvasView: UIPointerInteractionDelegate {
     /// The host draws the pointer (cursor metadata): hide the device's own over the picture.
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
         .hidden()
+    }
+}
+
+extension CanvasView: PiPCanvas {
+    func pipFeeder() -> PiPFrameFeeder {
+        if let feeder { return feeder }
+        let made = PiPFrameFeeder(renderer: pipLayer.sampleBufferRenderer)
+        feeder = made
+        let box = pipBox
+        controller.queue.async { box.feeder = made }
+        updateCursorLayer()
+        return made
+    }
+
+    var pipFrameBytes: Int { PiPPolicy.frameBytes(width: grid.width, height: grid.height) }
+
+    var pipScene: UIWindowScene? { window?.windowScene }
+}
+
+/// Picture in Picture's state on the engine's queue (`controller.queue`), and only there: the presenter the display
+/// link and the pump share, its generation, the feeder, whether feeding is allowed, and the last surface blitted.
+private final class PiPQueueBox: @unchecked Sendable {
+    var presenter: SurfacePresenter
+    var generation: Int
+    var feeder: PiPFrameFeeder?
+    var feedAllowed = true
+    var lastSurface: IOSurface?
+    /// The pump blitted since it started (its last frame goes back to the picture).
+    private var pumped = false
+    /// The pump's first tick pushes the current picture even when nothing changed.
+    private var pushedSinceStart = false
+
+    init(presenter: SurfacePresenter, generation: Int) {
+        self.presenter = presenter
+        self.generation = generation
+    }
+
+    /// A display-link blit landed (teed while offered).
+    func landed(_ surface: IOSurface, tee: Bool) {
+        lastSurface = surface
+        if tee, feedAllowed { feeder?.push(surface) }
+    }
+
+    func pumpStarted() {
+        pumped = false
+        pushedSinceStart = false
+    }
+
+    func pumpTick(engine: ViewerEngine) {
+        if presenter.wantsBlit(from: engine), let frame = presenter.blit(from: engine) {
+            lastSurface = frame.surface
+            pumped = true
+            if feedAllowed { feeder?.push(frame.surface) }
+        } else if !pushedSinceStart, feedAllowed, let surface = lastSurface {
+            feeder?.push(surface)
+        }
+        pushedSinceStart = true
+    }
+
+    /// The pump stopped: its last frame, if it made any.
+    func pumpStopped() -> (surface: IOSurface, generation: Int)? {
+        defer { pumped = false }
+        guard pumped, let lastSurface else { return nil }
+        return (lastSurface, generation)
     }
 }

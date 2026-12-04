@@ -9,6 +9,9 @@
 // opens before this screen exists); the window title and the Session menu's actions are unchanged.
 // M2: the Connection sheet shows the route (LAN, Tailscale or the Zero-VPN relay), the round trip and the processing
 // delay above the minimum path, and opens a saved Mac's settings (Auto-Unlock, the relay).
+// M3: the Mac's menus (`MacMenusControl`, a UIKit pull-down) after Fidelity when the Host offers `.menuBar`, and the
+// Privacy Curtain (`CurtainControl`) after Sound when it offers `.privacyCurtain`; the capsule's glass stays plain
+// `.regular` (never `.interactive()`) for both; the route badge names USB and Direct Wireless links.
 import DarkoCore
 import DarkoSync
 import DuoDerived
@@ -75,11 +78,17 @@ struct SessionControls: View {
         ViewMenu(model: model).target("view")
         AaStepper(model: model, open: $aaOpen).target("aa")
         FidelityMenu(model: model).target("fidelity")
+        if model.darko.activeFeatures.contains(.menuBar) || model.menus.hasMenus {
+            MacMenusControl(source: model.menus).target("menus")
+        }
     }
 
     /// The session's own: sound, typing, the clipboard, the connection.
     @ViewBuilder private var sessionControls: some View {
         AudioControls(model: model).target("audio")
+        if model.curtainAvailable || model.curtainState != nil {
+            CurtainControl(model: model).target("curtain")
+        }
         if presentation.layout == .phonePortrait || presentation.layout == .duoFlatPortrait {
             Button(presentation.deckWanted ? "Hide Trackpad" : "Show Trackpad",
                    systemImage: presentation.deckWanted ? "rectangle.bottomhalf.filled" : "rectangle.bottomhalf.inset.filled") {
@@ -124,7 +133,7 @@ struct ConnectionInfo: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(model.sessionName, systemImage: "desktopcomputer").font(.headline)
             if let route = model.pathLabel {
-                Label(route, systemImage: model.route == .relay ? "cloud" : "network")
+                Label(route, systemImage: Self.routeSymbol(model.route))
                     .font(.callout.weight(.semibold))
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .background(.tint.opacity(0.15), in: .capsule)
@@ -171,6 +180,16 @@ struct ConnectionInfo: View {
         .accessibilityIdentifier("darko.connectionInfo")
         .sheet(isPresented: Binding(get: { settingsFor != nil }, set: { if !$0 { settingsFor = nil } })) {
             if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
+        }
+    }
+
+    /// The route badge's symbol: the relay's cloud, a USB cable, Direct Wireless, or the network.
+    static func routeSymbol(_ route: SessionModel.Route?) -> String {
+        switch route {
+        case .relay?: "cloud"
+        case .link(.usb)?: "cable.connector"
+        case .link?: "wifi"
+        case .direct?, nil: "network"
         }
     }
 

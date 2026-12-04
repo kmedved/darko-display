@@ -8,14 +8,18 @@
 	<key>GlassActCommit</key>
 	<string>$(GLASSACT_COMMIT)</string>
 	<!-- Finding hosts on the local network (Glass Act's Bonjour service). -->
+	<!-- _darko-p2p._udp: Direct Wireless (AWDL), browsed only on Search Nearby or for a Mac once reached that way. -->
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_glassact._udp</string>
+		<string>_darko-p2p._udp</string>
 	</array>
-	<!-- CKSyncEngine's silent pushes for the CloudKit host directory. -->
+	<!-- remote-notification: CKSyncEngine's silent pushes for the CloudKit host directory. audio: Picture in Picture
+	     (off by default) and the Mac's sound while it plays; the session never runs in the background otherwise. -->
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
+		<string>audio</string>
 	</array>
 </dict>
 </plist>

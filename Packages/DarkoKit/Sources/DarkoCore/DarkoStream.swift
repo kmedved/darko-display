@@ -3,7 +3,8 @@
 // OVERVIEW_THUMB`, 8 KiB chunks) ride only the dedicated bulk stream (first byte 0xDB, Glass Act's
 // `QUICTransport.darkoBulkPreamble`, DESIGN §15) at bulk priority: the Viewer reads it through
 // `onDarkoBulkStream` / `onDarkoBulkStreamReset`, never through the 0xDA audio stream's callbacks, so a 30–40 KB
-// picture stalls neither the control stream an edge-crossing waits on nor the audio. Both streams use the same
+// picture stalls neither the control stream an edge-crossing waits on nor the audio. M3 adds `0x20 MENU_TREE` on
+// the bulk stream: a Mac menu too large to go inline on control (over 8 KiB). Both streams use the same
 // framing, Glass Act's TLV: `type u8 · length LEB128 (at most 4 bytes) · body`, with a 64 KiB body cap; each stream
 // gets its own `DarkoStreamDeframer`. Pure: audio bodies are handed on as bytes (`AudioStreamMessage.parseBody`
 // lives in DarkoAudio).
@@ -14,6 +15,9 @@ public enum DarkoStreamType: UInt8, Sendable, CaseIterable {
     case audioFormat = 0x01
     case audioPackets = 0x02
     case overviewThumb = 0x10
+    /// A `MENUBAR_TREE` too large to go inline (bulk stream only): the same payload as `DARKO_EXT 0x61`
+    /// (`DarkoMenuBarTree.decode(body:)`), at most 60 KiB, under the 64 KiB body cap.
+    case menuTree = 0x20
 }
 
 public enum DarkoStream {

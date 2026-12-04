@@ -6,9 +6,9 @@ PRODUCT_BUNDLE_IDENTIFIER = $(DARKO_BUNDLE_PREFIX).host
 MACOSX_DEPLOYMENT_TARGET = 14.4
 
 // Upstream's Host-Info.plist keys (GlassActCommit, SUFeedURL, SUPublicEDKey, Bonjour _glassact._udp) plus
-// GlassActAppFolder = $(DARKO_APP_FOLDER), so Darko Host keeps its identity, approvals and logs in
-// "Darko Display", apart from a stock Glass Act Host's (G12). Keep its keys in step with
-// vendor/glassact/Apps/Host-Info.plist on every submodule bump.
+// GlassActAppFolder = $(DARKO_APP_FOLDER), so Darko Host keeps its identity, approvals and logs in "Darko Display",
+// apart from a stock Glass Act Host's (G12), and Bonjour _darko-p2p._udp for Direct Wireless (M3). Keep its keys in
+// step with vendor/glassact/Apps/Host-Info.plist on every submodule bump.
 INFOPLIST_FILE = Config/InfoPlists/DarkoHost-Info.plist
 INFOPLIST_KEY_CFBundleDisplayName = Darko Host
 INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities

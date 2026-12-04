@@ -11,8 +11,9 @@ func makeHostExtensions() -> [any HostExtension] { [DarkoHostExtension()] }
 
 /// darko-display on the Host: the session bridge (`DarkoHostBridge`), per-window Aa's resizer and its crash safety
 /// (`HostWindowAa`), AAC-ELD warmed at launch, the screen lock and wake for the sound, the input lease and per-window
-/// Aa, Auto-Unlock (`HostUnlockService`), the Zero-VPN relay (`HostRelay`), and what the status menu says about all of
-/// it.
+/// Aa, Auto-Unlock (`HostUnlockService`), the Zero-VPN relay (`HostRelay`), Direct Wireless (`HostDirect`), the Mac's
+/// menu bar on the device (`HostMenuBar`), the Privacy Curtain (`HostCurtain`), and what the status menu says about all
+/// of it.
 @MainActor
 final class DarkoHostExtension: HostExtension {
     /// "Allow Darko Devices to Unlock This Mac" (default on).
@@ -22,6 +23,9 @@ final class DarkoHostExtension: HostExtension {
     private var windowAa: HostWindowAa?
     private var lockMonitor: ScreenLockMonitor?
     private let relay = HostRelay()
+    private let direct = HostDirect()
+    private let menuBar = HostMenuBar()
+    private let curtain = HostCurtain()
     private var observers: [any NSObjectProtocol] = []
     private var workspaceObservers: [any NSObjectProtocol] = []
 
@@ -30,9 +34,10 @@ final class DarkoHostExtension: HostExtension {
     func hostDidLaunch(_ controller: HostController) {
         let log: @MainActor (String) -> Void = { [weak controller] line in controller?.onStatus(line) }
         // First, before anything can move a window: what a crash left moved goes back (the ledger), then Quit and
-        // the signals put every window back. The stage display is Glass Act's `VirtualDisplay`, never mirrored.
+        // the signals put every window back. The stage display is Glass Act's `VirtualDisplay`, never mirrored. Both
+        // lift the Privacy Curtain before anything else (synchronous: the screen is lit whatever the restore does).
         let windowAa = HostWindowAa(log: log)
-        windowAa.recoverAndArmShutdown()
+        windowAa.recoverAndArmShutdown(beforeRestore: { [curtain] in curtain.liftNow() })
         self.windowAa = windowAa
 
         // The first AAC-ELD encoder of a process loads the codec: 13–53 ms, but 1.9–3.3 s on a loaded Mac. In the
@@ -43,11 +48,14 @@ final class DarkoHostExtension: HostExtension {
         }
 
         // Sound stops while the screen is locked and follows the wanted source again at the unlock; `LOCK_STATE`
-        // follows it; per-window Aa retries a way back that a lock held up.
+        // follows it; per-window Aa retries a way back that a lock held up; the menu mirror answers `locked`; the
+        // curtain's rule reads the lock (an unlock by someone at this Mac lifts it).
         let monitor = ScreenLockMonitor()
-        monitor.onChange = { [bridge, weak windowAa] locked in
+        monitor.onChange = { [bridge, weak windowAa, menuBar, curtain] locked in
             bridge.screenLockChanged(locked)
             windowAa?.screenLockChanged(locked)
+            menuBar.screenLockChanged(locked)
+            curtain.screenLockChanged(locked)
         }
         monitor.start()
         if monitor.isLocked {
@@ -55,6 +63,19 @@ final class DarkoHostExtension: HostExtension {
             windowAa.screenLockChanged(true)
         }
         lockMonitor = monitor
+
+        // The M3 extras. The mirror and the curtain read the lock now (and from the monitor after); Direct Wireless
+        // advertises when its setting is on (the key is loaded by now: `HostController.loadIdentity`).
+        // Live View Only check for Mac Menu Bar (mirrors Auto-Unlock & Curtain): fails closed if controller is gone.
+        darko.isPeerViewOnly = { [weak controller] _ in
+            guard let controller else { return true }
+            return controller.agentAccess.admit(agentInput: false) != nil
+        }
+        menuBar.start(controls: controller, darko: darko, locked: monitor.isLocked, log: log)
+        curtain.start(controller: controller, darko: darko, locked: monitor.isLocked,
+                      stageDisplayID: { [weak windowAa] in windowAa?.stageBridge.current?.displayID }, log: log)
+        direct.start(controller: controller)
+        bridge.attach(direct: direct, menuBar: menuBar, curtain: curtain)
 
         // A wake: input from before the sleep is never injected after it (a new lease generation).
         workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
@@ -64,15 +85,18 @@ final class DarkoHostExtension: HostExtension {
         })
 
         // Auto-Unlock: never for agents or view-only keys (the Host's own verdict as well as the key's), never with
-        // the setting off.
+        // the setting off. The curtain hears of the Host's own typing at the lock screen first
+        // (`remoteInputAtLockScreen`): the unlock that follows is the Viewer's, not someone's at this Mac.
         UserDefaults.standard.register(defaults: [Self.allowUnlockKey: true])
-        darko.unlockService = HostUnlockService(environment: .live(
+        var unlockEnvironment = HostUnlockService.Environment.live(
             settingEnabled: { UserDefaults.standard.bool(forKey: DarkoHostExtension.allowUnlockKey) },
             isViewOnly: { [weak controller] _ in
                 // Any denial for plain (non-agent) input: view only, or no session loaded. Fails closed.
                 guard let controller else { return true }
                 return controller.agentAccess.admit(agentInput: false) != nil
-            }))
+            })
+        unlockEnvironment.typer = curtain.notingRemoteInput(unlockEnvironment.typer)
+        darko.unlockService = HostUnlockService(environment: unlockEnvironment)
 
         // The Zero-VPN relay, when on and a signaling Worker is configured.
         relay.start(controller: controller)
@@ -85,10 +109,14 @@ final class DarkoHostExtension: HostExtension {
         ) { [bridge] _ in
             DispatchQueue.main.async { bridge.bandwidthSettingChanged() }
         })
+        // Quit: the curtain lifts first, synchronously, whichever observer runs first (per-window Aa's lifts it too).
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.relay.stop() }
+            MainActor.assumeIsolated {
+                self?.curtain.liftNow()
+                self?.relay.stop()
+            }
         })
     }
 
@@ -123,6 +151,26 @@ final class DarkoHostExtension: HostExtension {
             relay.promptForSignalingURL()
         })
 
+        // Direct Wireless (default off): the checkmark, then, while it is on, the 5-minute window for new devices.
+        let directOn = direct.isEnabled
+        let directItem = ActionMenuItem(title: "Direct Wireless Connection", isOn: directOn) { [direct] in
+            direct.setEnabled(!directOn)
+        }
+        directItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: nil)
+        directItem.subtitle = direct.menuDetail
+        directItem.toolTip = "Approved devices nearby connect straight to this Mac over Wi-Fi, with no network or "
+            + "router between them. Off by default: while it is on, other connections can stutter."
+        items.append(directItem)
+        if directOn, direct.host != nil {
+            let pairingOpen = direct.pairingRemaining != nil
+            let pairing = ActionMenuItem(title: direct.pairingTitle, isOn: pairingOpen) { [direct] in
+                if pairingOpen { direct.cancelPairingWindow() } else { direct.startPairingWindow() }
+            }
+            pairing.toolTip = "For 5 minutes, a new device nearby can ask to connect over Direct Wireless; you approve "
+                + "it here as usual. Choose it again to stop early."
+            items.append(pairing)
+        }
+
         let unlockOn = UserDefaults.standard.bool(forKey: Self.allowUnlockKey)
         let unlock = ActionMenuItem(title: "Allow Darko Devices to Unlock This Mac", isOn: unlockOn) { [weak darko] in
             UserDefaults.standard.set(!unlockOn, forKey: DarkoHostExtension.allowUnlockKey)
@@ -143,6 +191,8 @@ final class DarkoHostExtension: HostExtension {
                 + "windows stay as they are. Off: the window is resized where it is."
             items.append(stage)
         }
+
+        items += curtain.menuItems()
         return items
     }
 

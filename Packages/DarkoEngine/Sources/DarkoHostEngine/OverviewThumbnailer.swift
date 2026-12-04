@@ -34,8 +34,10 @@ public struct OverviewCapture: Equatable, Sendable {
 public protocol OverviewCapturing: Sendable {
     /// The displays the overview shows, without `excluded` (Glass Act's virtual display, the Aa stage).
     func displayIDs(excluding excluded: Set<UInt32>) async throws -> [UInt32]
-    /// One snapshot of `displayID`, its longer side at most `maxSide` pixels, JPEG at `quality` (0…1).
-    func capture(displayID: UInt32, maxSide: Int, quality: Double) async throws -> OverviewCapture
+    /// One snapshot of `displayID`, its longer side at most `maxSide` pixels, JPEG at `quality` (0…1), without the
+    /// windows `excludedWindows` (the Privacy Curtain's black windows: the snapshot shows what is under them).
+    func capture(displayID: UInt32, maxSide: Int, quality: Double,
+                 excludingWindows excludedWindows: Set<CGWindowID>) async throws -> OverviewCapture
 }
 
 public enum OverviewCaptureError: Error, Equatable, Sendable {
@@ -45,7 +47,8 @@ public enum OverviewCaptureError: Error, Equatable, Sendable {
 
 /// ScreenCaptureKit one-shot screenshots (`SCScreenshotManager`), which never touch the session's running
 /// `SCStream`: BGRA, sRGB, no cursor, even dimensions, encoded as JPEG through `CGImageDestination` (macOS writes
-/// neither WebP nor AVIF). The display list is cached for `contentCacheSeconds`.
+/// neither WebP nor AVIF). The display list is cached for `contentCacheSeconds`; a window to leave out that the cached
+/// list doesn't have yet (a curtain window just made) has it read again at once.
 public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked Sendable {   // cache under `cache`
     public static let contentCacheSeconds: Double = 2
 
@@ -57,9 +60,9 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
 
     public init() {}
 
-    private func shareable() async throws -> SCShareableContent {
+    private func shareable(fresh: Bool = false) async throws -> SCShareableContent {
         let now = ProcessInfo.processInfo.systemUptime
-        if let cached = cache.withLockUnchecked({ $0 }), now - cached.at < Self.contentCacheSeconds {
+        if !fresh, let cached = cache.withLockUnchecked({ $0 }), now - cached.at < Self.contentCacheSeconds {
             return cached.content
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -71,13 +74,18 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
         try await shareable().displays.map { UInt32($0.displayID) }.filter { !excluded.contains($0) }
     }
 
-    public func capture(displayID: UInt32, maxSide: Int, quality: Double) async throws -> OverviewCapture {
-        let content = try await shareable()
+    public func capture(displayID: UInt32, maxSide: Int, quality: Double,
+                        excludingWindows excludedWindows: Set<CGWindowID>) async throws -> OverviewCapture {
+        var content = try await shareable()
+        if !excludedWindows.isSubset(of: Set(content.windows.map(\.windowID))) {
+            content = try await shareable(fresh: true)
+        }
         guard let display = content.displays.first(where: { UInt32($0.displayID) == displayID }) else {
             throw OverviewCaptureError.noSuchDisplay(displayID)
         }
         let size = Self.scaledSize(width: display.width, height: display.height, maxSide: maxSide)
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let windows = excludedWindows.isEmpty ? [] : content.windows.filter { excludedWindows.contains($0.windowID) }
+        let filter = SCContentFilter(display: display, excludingWindows: windows)
         let config = SCStreamConfiguration()
         config.width = size.width
         config.height = size.height
@@ -119,7 +127,9 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
 /// the same display replaces the older), and run in turn. A request is refused without capturing anything while the
 /// screen is locked (`.locked`) or without Screen Recording (`.noScreenRecording`); a display that is excluded or
 /// gone is `.notOffered`; a failed capture is `.failed`, and an image past the chunk bounds `.tooLarge`.
-/// `cancel(seq:)` drops pending requests and stops the round in progress after its current capture.
+/// `cancel(seq:)` drops pending requests and stops the round in progress after its current capture. Every capture
+/// leaves out `excludedWindowIDs()` (read at each one), so the Privacy Curtain's black windows never darken a
+/// thumbnail.
 @MainActor
 public final class OverviewThumbnailer {
     /// What happened to one display of a request: its status and, for `.sending`, its chunks.
@@ -152,6 +162,9 @@ public final class OverviewThumbnailer {
     /// Context the session supplies for each round: the screen locked now, and the displays never to show.
     public var isLocked: @MainActor () -> Bool = { false }
     public var excludedDisplayIDs: @MainActor () -> Set<UInt32> = { [] }
+    /// The windows every snapshot leaves out, read at each capture: the Privacy Curtain's (the Host app's
+    /// `HostCurtain` sets it), so All Screens shows the screens as the Viewer's picture does, never black.
+    public var excludedWindowIDs: @MainActor () -> Set<CGWindowID> = { [] }
 
     public init(capturer: any OverviewCapturing = ScreenCaptureOverviewCapturer(),
                 screenRecordingAllowed: @escaping @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() }) {
@@ -231,7 +244,8 @@ public final class OverviewThumbnailer {
             let shot: OverviewCapture
             do {
                 shot = try await capturer.capture(displayID: displayID, maxSide: Int(request.maxSide),
-                                                  quality: Double(request.quality) / 100)
+                                                  quality: Double(request.quality) / 100,
+                                                  excludingWindows: excludedWindowIDs())
             } catch OverviewCaptureError.noSuchDisplay {
                 deliver(displayID, .notOffered)
                 continue

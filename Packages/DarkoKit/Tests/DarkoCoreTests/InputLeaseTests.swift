@@ -243,7 +243,7 @@ struct InputLeaseTests {
                 && DarkoWire.Sub.inputResync == 0x52 && DarkoWire.Sub.inputResyncAck == 0x53
                 && DarkoWire.Sub.inputLeaseAck == 0x54)
         #expect(DarkoFeatures.inputLease.rawValue == 1 << 5)
-        #expect(DarkoFeatures.all.rawValue == 0x3F && DarkoFeatures.all.contains(.inputLease))
+        #expect(DarkoFeatures.all.rawValue == 0xFF && DarkoFeatures.all.contains(.inputLease))
         // A peer without the bit keeps it off: the features in force are the intersection.
         #expect(!DarkoFeatures.all.intersection([.fidelity, .audio, .overview]).contains(.inputLease))
         #expect(DarkoInputLease.payloadLength == 10 && DarkoInputStamp.payloadLength == 7
@@ -725,6 +725,71 @@ struct InputLeaseTests {
         let again = gate.acceptResync(DarkoInputResync(generation: 2, token: l.token, surfacePresentedSeq: 5),
                                       nowUS: t0 + 1_030_000)
         #expect(again.isAccepted && again.syntheticReleases == [.keyUp(keyCode: 56)] && gate.heldKeys.isEmpty)
+    }
+
+    // MARK: Menu press freshness (MENUBAR_INVOKE's stamp)
+
+    /// `isLeaseFresh` is the INPUT gate's own token rule, read-only: not before the first resync, only the current
+    /// generation (u32 on the menu wire; past u16 or 0 never), a token still remembered, within its age limit from
+    /// issue by the Host's clock. It changes nothing: no echo noted, nothing released.
+    @Test func leaseFreshnessForMenuPresses() throws {
+        var gate = HostInputLeaseGate(heartbeatMs: 125)
+        let t0 = ms(0)
+        let first = gate.issueLease(nowUS: t0)
+        #expect(!gate.isLeaseFresh(generation: 1, token: first.token, nowUS: t0), "awaiting the first resync")
+        let accepted = gate.acceptResync(DarkoInputResync(generation: 1, token: first.token, surfacePresentedSeq: 1),
+                                         nowUS: t0)
+        let l = try #require(accepted.lease)
+        #expect(accepted.isAccepted && !gate.awaitingResync)
+
+        #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + 1000))
+        #expect(gate.isLeaseFresh(generation: 1, token: first.token, nowUS: t0 + 1000), "an older, still-young token")
+        #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + l.maxAgeUS), "the age limit itself")
+        #expect(!gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + l.maxAgeUS + 1), "aged out")
+        #expect(!gate.isLeaseFresh(generation: 1, token: 999, nowUS: t0 + 1000), "never issued")
+        #expect(!gate.isLeaseFresh(generation: 2, token: l.token, nowUS: t0 + 1000), "another generation")
+        #expect(!gate.isLeaseFresh(generation: 0, token: 0, nowUS: t0 + 1000), "unstamped")
+        #expect(!gate.isLeaseFresh(generation: 0x1_0001, token: l.token, nowUS: t0 + 1000), "past u16: not truncated")
+
+        // Read-only: the echo the watchdog lives on is untouched, as is what the session holds.
+        gate.stageStamp(DarkoInputStamp(generation: 1, token: l.token))
+        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 5, y: 5, a: 1, b: 0, nowUS: t0 + 2000) == .allow)
+        let echo = gate.lastViewerEchoUS
+        #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + 3000))
+        #expect(gate.lastViewerEchoUS == echo && gate.heldButtons == [0] && gate.generation == 1)
+
+        // An invalidation (a display switch, a blackout) makes every outstanding token stale at once, and the new
+        // generation's are not fresh until the Viewer resyncs on it.
+        _ = gate.invalidateGeneration(reason: .displaySwitch)
+        #expect(!gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + 3000))
+        let next = gate.issueLease(nowUS: t0 + 3000)
+        #expect(!gate.isLeaseFresh(generation: 2, token: next.token, nowUS: t0 + 3000), "awaiting resync")
+    }
+
+    /// The Viewer stamps a menu press with `freshLease`: the newest lease while the gate is open; nil while closed,
+    /// and an aged-out lease closes the gate right there ("Connection paused"), as an input would.
+    @Test @MainActor func viewerFreshLeaseForMenuPresses() {
+        let v = ViewerInputLeaseState()
+        var paused: [ViewerInputPauseReason] = []
+        var resyncs: [DarkoInputResync] = []
+        v.onPaused = { paused.append($0) }
+        v.onNeedsResync = { resyncs.append($0) }
+        let t0 = ms(0)
+        #expect(v.freshLease(nowUS: t0) == nil, "no lease yet")
+        let l1 = lease(1, 10)
+        v.receiveLease(l1, nowUS: t0)
+        #expect(v.freshLease(nowUS: t0) == nil, "a lease alone doesn't open the gate")
+        v.noteSurfacePresented(seq: 1, nowUS: t0 + 1000)
+        let resync = resyncs.last
+        #expect(resync != nil && v.freshLease(nowUS: t0 + 1000) == nil, "waiting for the Host's ack")
+        if let resync { v.receiveResyncAck(DarkoInputResyncAck(acking: resync), nowUS: t0 + 2000) }
+        #expect(v.isOpen && v.freshLease(nowUS: t0 + 2000) == l1)
+        let l2 = lease(1, 11)
+        v.receiveLease(l2, nowUS: t0 + 100_000)
+        #expect(v.freshLease(nowUS: t0 + 100_000) == l2, "the newest lease")
+        #expect(paused.isEmpty)
+        #expect(v.freshLease(nowUS: t0 + 100_000 + l2.maxAgeUS + 1) == nil, "aged out")
+        #expect(paused == [.leaseExpired] && v.isPaused)
     }
 
     // MARK: One-way loss

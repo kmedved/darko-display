@@ -1,6 +1,8 @@
 // DarkoEngine — one Host session's darko-display half: 3-mode fidelity on the engine queue, and the Mac's sound on
 // the darko stream (engine blueprint §3–§6); the M2 extras (extras blueprint §1–§4): the input freshness lease,
-// Auto-Unlock, All Screens snapshots on the bulk stream, and the per-window Aa bridge. The Host app's bridge forwards
+// Auto-Unlock, All Screens snapshots on the bulk stream, and the per-window Aa bridge; the M3 bridges (M3 blueprint
+// §3.2, §4.4): the Mac's menu bar and the Privacy Curtain, whose Apache-2.0 halves (SillMenuMirror,
+// SillPrivacyCurtain) stay in the Host app's glue, behind closures here. The Host app's bridge forwards
 // Glass Act's `HostSessionExtension` seam here (Apps/Host/HostExtensionPoint.swift); the in-memory tests drive the
 // same entry points.
 
@@ -45,7 +47,25 @@ import os
 /// **Main actor**: session start and end, the auto-scale veto, capture-target changes, the screen lock, the audio
 /// pipeline (`AudioPipeline.follow`, status as `AUDIO_STATE`), `LOCK_STATE` and `UNLOCK_REQUEST`
 /// (`unlockService`), `OVERVIEW_REQUEST` (`OverviewThumbnailer`, chunks through `DarkoStreamBulkPacer` on the bulk
-/// stream only), and `WINDOW_AA_SET` (`onWindowAaSet`, the Host app's resizer).
+/// stream only), `WINDOW_AA_SET` (`onWindowAaSet`, the Host app's resizer), `MENUBAR_REQUEST` / `MENUBAR_INVOKE`
+/// (`onMenuBarRequest` / `onMenuBarInvoke`, the Host app's menu mirror) and `CURTAIN_SET` (`onCurtainSet`, the Host
+/// app's curtain).
+///
+/// **Menu bar** (`DarkoFeatures.menuBar`): the session refuses a request or a press itself, before the handler and so
+/// before any accessibility call: `notOffered` without the feature or a handler, `notAllowed` for a view-only key or
+/// an agent, `locked` while the Mac is locked (presses would still reach apps behind the lock screen), and, for a
+/// press, `late` when the input lease is in force and its stamp (taken where the person chose the item) is not fresh
+/// by the Host's gate, and `changed` when its version or app is not the last tree shown this connection (or was shown
+/// before the Mac last locked). The Host app's press handler rechecks all of it with `canCommitMenuInvoke` right
+/// before `AXPress`. A handler's answer is dropped if its connection ended meanwhile; if the Mac locked or unlocked
+/// meanwhile (the menu epoch moved), only a status-only answer goes, never its tree or note, and a tree already on its
+/// way is dropped right before its write. A tree goes inline as `DARKO_EXT 0x61` while it fits in 8 KiB, otherwise as
+/// bulk TLV `0x20` through `DarkoStreamBulkPacer.sendNow`, on the pacer's own queue (never the engine's), ahead of any
+/// queued thumbnails (`DarkoMenuBarTree.route`).
+///
+/// **Privacy Curtain** (`DarkoFeatures.privacyCurtain`): `CURTAIN_SET` goes to `onCurtainSet` with the peer, which
+/// answers at once or later through `sendCurtainState`; without the feature or a handler it is `disabledOnHost`. The
+/// latest state the Host app reported goes again (seq 0) after each `EXT_HELLO`.
 ///
 /// The Host app's bridge passes in its engine queue (`HostControls.encodeQueue`), since every engine call must run
 /// there, and its bandwidth setting: `HostControls.baseRateLimit` at each `configure`, and `baseRateLimitChanged`
@@ -171,6 +191,35 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var heldInputDeadlinesExpired = 0
         public var inputGenerationsInvalidated = 0
         public var relayCeilingChanges = 0
+        // M3
+        /// Host → Viewer sub-ops (or a newer Viewer's) that came from the Viewer: ignored.
+        public var ignoredExtensions = 0
+        public var menuBarRequestsReceived = 0
+        public var menuBarInvokesReceived = 0
+        /// Requests and presses the session answered itself, before the Host app's handler: not offered, not allowed
+        /// (a view-only key or an agent), locked, or (a press) a version or app no longer shown.
+        public var menuBarRefusals = 0
+        /// `MENUBAR_TREE`s written inline (`DARKO_EXT 0x61`, on the engine queue) and on the bulk stream (TLV `0x20`,
+        /// `sendNow`, on the pacer's queue).
+        public var menuBarTreesInline = 0
+        public var menuBarTreesBulk = 0
+        /// Trees over the 64 KiB TLV body cap (never one `DarkoMenuBarTree.fitting` makes): dropped.
+        public var menuBarTreesUnsendable = 0
+        public var menuBarResultsSent = 0
+        /// Handler answers that came after their connection ended: dropped.
+        public var menuBarLateAnswersDropped = 0
+        /// Presses refused `late` because their lease stamp was not fresh by the Host's gate (missing, aged out, of
+        /// another generation, or before the resync), at receipt or right before the press. Also in
+        /// `menuBarRefusals` when refused at receipt.
+        public var menuBarInvokesStale = 0
+        /// Handler answers whose menu epoch moved while the handler worked (the Mac locked or unlocked): the tree or
+        /// note never went; a status-only stand-in did (`locked`, or `changed`).
+        public var menuBarAnswersSuperseded = 0
+        /// Trees already on their way to the control or bulk stream when the menu epoch moved: dropped there, before
+        /// the write.
+        public var menuBarTreesSuppressed = 0
+        public var curtainSetsReceived = 0
+        public var curtainStatesSent = 0
     }
 
     /// The lease gate as last left on the engine queue (nil without the feature).
@@ -225,6 +274,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var lastFidelityState: FidelityState?
         var lastAudioState: DarkoAudioState?
         var leaseStatus: InputLeaseStatus?
+        /// The lease gate as last left on the engine queue, for checks off it (a menu press's stamp, on main). Kept
+        /// current wherever the gate's freshness changes (`publishLeaseStatus`: issue, invalidation, resync).
+        var leaseGate: HostInputLeaseGate?
+        /// Moves at every screen lock change and connection change (never reset): a menu tree or press answer begun
+        /// in an older epoch never goes, and one already on its way is dropped right before its write.
+        var menuEpoch: UInt64 = 0
         var inputDrops: [HostInputDropReason: Int] = [:]
         var requestScaleChange: (@MainActor @Sendable (Int?) -> Void)?
         var onLog: (@Sendable (String) -> Void)?
@@ -248,6 +303,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             lastFidelityState = nil
             lastAudioState = nil
             leaseStatus = nil
+            leaseGate = nil
+            menuEpoch &+= 1
         }
     }
     private let shared = OSAllocatedUnfairLock(uncheckedState: Shared())
@@ -296,6 +353,28 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var windowAaCapsStorage: DarkoWindowAaCaps?
     private var lastWindowAaCapsSent: DarkoWindowAaCaps?
     private var windowAaHandler: (@MainActor (DarkoWindowAaSet) async -> DarkoWindowAaState)?
+    private var negotiatedHandler: (@MainActor (DarkoFeatures, DarkoPeer) -> Void)?
+    private var menuBarRequestHandler: (@MainActor (DarkoMenuBarRequest) async -> DarkoMenuBarTree)?
+    private var menuBarInvokeHandler: (@MainActor (DarkoMenuBarInvoke) async -> DarkoMenuBarResult)?
+    private var peerViewOnlyCheck: (@MainActor (DarkoPeer) -> Bool)?
+    /// The version and app of the last `ok` tree sent this connection, and the menu epoch it went in: a press for
+    /// another, or for one shown before the Mac last locked or unlocked, is `changed`.
+    private var menuShown: (version: UInt32, appPID: Int32, epoch: UInt64)?
+    /// Presses handed to `onMenuBarInvoke` and not yet answered, by token: what `canCommitMenuInvoke` rechecks.
+    private var pendingMenuInvokes: [UInt16: PendingMenuInvoke] = [:]
+    private var menuInvokeSerial: UInt64 = 0
+
+    private struct PendingMenuInvoke {
+        var id: UInt64
+        var invoke: DarkoMenuBarInvoke
+        var connection: UInt64
+        var epoch: UInt64
+    }
+    private var curtainSetHandler: (@MainActor (DarkoCurtainSet, DarkoPeer) -> DarkoCurtainState?)?
+    /// The curtain's state as the Host app last reported it (kept across sessions: it outlives them).
+    private var curtainStateStorage: DarkoCurtainState?
+    /// A `CURTAIN_STATE` went since the last `EXT_HELLO` (from `onFeaturesNegotiated`, say).
+    private var curtainSentSinceHello = false
 
     private struct CaptureTarget: Equatable {
         var windowID: UInt32 = 0
@@ -406,9 +485,14 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
 
     /// `message` to the Viewer through the engine of `connection` (any thread; the send runs on the engine queue).
     private func sendExtension(_ message: DarkoExtMessage, connection: UInt64) {
+        sendExtension(sub: message.sub, payload: message.encodePayload(), connection: connection)
+    }
+
+    /// One `DARKO_EXT` already encoded (`sub`, then `payload`), as `sendExtension(_:connection:)`.
+    private func sendExtension(sub: UInt8, payload: [UInt8], connection: UInt64) {
         encodeQueue.async { [weak self] in
             guard let self, self.engineConnection == connection, let engine = self.engine else { return }
-            engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload())
+            engine.sendDarkoExtension(sub: sub, body: payload)
         }
     }
 
@@ -593,9 +677,16 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             onMain { $0.overviewCancelled(cancel, connection: connection) }
         case .windowAaSet(let set):
             onMain { $0.windowAaRequested(set, connection: connection) }
+        case .menuBarRequest(let request):
+            onMain { $0.menuBarRequested(request, connection: connection) }
+        case .menuBarInvoke(let invoke):
+            onMain { $0.menuBarInvoked(invoke, connection: connection) }
+        case .curtainSet(let set):
+            onMain { $0.curtainSetRequested(set, connection: connection) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
-             .inputLease, .inputResyncAck, .unknown:
-            break   // Host → Viewer messages, or a newer Viewer's: ignored
+             .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .unknown:
+            // Host → Viewer messages, or a newer Viewer's: ignored
+            shared.withLockUnchecked { $0.counters.ignoredExtensions += 1 }
         }
     }
 
@@ -626,6 +717,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         if active.contains(.inputLease) {
             if leaseGate == nil {
                 leaseGate = HostInputLeaseGate(heartbeatMs: options.inputLeaseHeartbeatMs)
+                publishLeaseStatus()
                 say("darko: input lease on (\(options.inputLeaseHeartbeatMs) ms heartbeat)")
             }
             sendLease(engine)
@@ -936,7 +1028,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         leaseTimer = nil
         if releasing, var gate = leaseGate { inject(gate.releaseAll(), engine: engine) }
         leaseGate = nil
-        shared.withLockUnchecked { $0.leaseStatus = nil }
+        shared.withLockUnchecked { s in
+            s.leaseStatus = nil
+            s.leaseGate = nil
+        }
     }
 
     /// The releases, in order, as the Host would inject the Viewer's own (engine queue, synchronously).
@@ -953,9 +1048,17 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
     }
 
+    /// The gate's status and a copy of it (engine queue), for readers off the engine queue: after every change to
+    /// what it admits (issue, invalidation, resync). An admitted or refused INPUT changes only what is held, so the
+    /// copy a menu press's stamp is checked against stays exact. Tagged with the connection it belongs to.
     private func publishLeaseStatus() {
-        let status = leaseGate.map(Self.status)
-        shared.withLockUnchecked { $0.leaseStatus = status }
+        let gate = leaseGate
+        let status = gate.map(Self.status)
+        let connection = engineConnection
+        shared.withLockUnchecked { s in
+            s.leaseStatus = status
+            s.leaseGate = s.connection == connection ? gate : nil
+        }
     }
 
     private static func status(_ gate: HostInputLeaseGate) -> InputLeaseStatus {
@@ -997,6 +1100,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         audioStateStorage = nil
         lastLockState = nil
         lastWindowAaCapsSent = nil
+        menuShown = nil
+        pendingMenuInvokes.removeAll()
         pipeline.sink = shared.withLockUnchecked { $0.sender }
         startLockMonitorIfNeeded()
         // The sound's first source waits for the capture target to settle (at most one debounce): an AUDIO_SET at
@@ -1039,6 +1144,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         stopLockPoll()
         lastLockState = nil
         lastWindowAaCapsSent = nil
+        menuShown = nil
+        pendingMenuInvokes.removeAll()
         appliedCaptureScale = nil
         nativeScaleRequestedForSession = false
         decision = nil
@@ -1097,6 +1204,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     public func screenLockChanged(_ locked: Bool) {
         guard locked != screenLocked else { return }
         screenLocked = locked
+        // No menu tree or press answer begun before this goes now, and none already on its way is written.
+        shared.withLockUnchecked { $0.menuEpoch &+= 1 }
         if locked { fallbackLockEpoch = fallbackLockEpoch == .max ? 1 : fallbackLockEpoch + 1 }
         unlockServiceStorage?.lockChanged(locked: locked)
         reevaluateAudio()
@@ -1132,7 +1241,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         lockMonitor = monitor
     }
 
-    /// The Viewer's `EXT_HELLO` was answered (main): the states that follow it.
+    /// The Viewer's `EXT_HELLO` was answered (main): the states that follow it, `onFeaturesNegotiated`, then the
+    /// curtain's state unless that handler sent one.
     @MainActor
     private func viewerSaidHello(connection: UInt64) {
         guard sessionActive, shared.withLockUnchecked({ $0.connection }) == connection else { return }
@@ -1141,6 +1251,20 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         publishLockState()
         lastWindowAaCapsSent = nil
         publishWindowAaCaps()
+        curtainSentSinceHello = false
+        if let negotiatedHandler {
+            negotiatedHandler(shared.withLockUnchecked { $0.activeFeatures }, peer)
+            guard isCurrent(connection) else { return }
+        }
+        publishCurtainStateAfterHello(connection: connection)
+    }
+
+    /// After each `EXT_HELLO` answer (main): the features in force this connection and its peer, before the
+    /// session sends the curtain's state. The Host app's curtain may call `sendCurtainState` here with a fresh one.
+    @MainActor
+    public var onFeaturesNegotiated: (@MainActor (DarkoFeatures, DarkoPeer) -> Void)? {
+        get { negotiatedHandler }
+        set { negotiatedHandler = newValue }
     }
 
     @MainActor
@@ -1528,6 +1652,328 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private func sendWindowAaState(_ state: DarkoWindowAaState, connection: UInt64) {
         shared.withLockUnchecked { $0.counters.windowAaStatesSent += 1 }
         sendExtension(.windowAaState(state), connection: connection)
+    }
+
+    // MARK: - Mac menu bar (main)
+
+    /// Live View Only verdict for the active peer (main). Glass Act holds per-key View Only approvals in
+    /// `AgentAccess`, which can also change mid-session (`setViewerViewOnly`), so the Host app wires this to
+    /// `agentAccess.admit(agentInput: false) != nil`. Checked on receipt, before `AXPress` (`canCommitMenuInvoke`),
+    /// and before unsolicited top-level pushes (`pushMenuBarTop`).
+    @MainActor
+    public var isPeerViewOnly: (@MainActor (DarkoPeer) -> Bool)? {
+        get { peerViewOnlyCheck }
+        set { peerViewOnlyCheck = newValue }
+    }
+
+    /// The Host app's menu mirror (`SillMenuMirror`, behind the app's glue): one `MENUBAR_REQUEST` in (the top level,
+    /// which subscribes or unsubscribes, or one menu's items), the `MENUBAR_TREE` that answers it out, its token set
+    /// to the request's (`DarkoMenuBarTree.fitting` keeps it within 60 KiB). Nil: every request is `notOffered`.
+    /// Asked only once the session's own refusals passed (feature, peer, lock). If the Mac locks or unlocks while it
+    /// works, its tree never goes: a status-only answer does (`locked`, or `changed` once unlocked again).
+    @MainActor
+    public var onMenuBarRequest: (@MainActor (DarkoMenuBarRequest) async -> DarkoMenuBarTree)? {
+        get { menuBarRequestHandler }
+        set { menuBarRequestHandler = newValue }
+    }
+
+    /// The Host app's press: one `MENUBAR_INVOKE` in, its `MENUBAR_RESULT` out, with the invoke's token and version.
+    /// Nil: every press is `notOffered`. Asked only once the session's own refusals passed (feature, peer, lock, the
+    /// lease stamp's freshness, and the version and app of the last tree shown). Immediately before it presses
+    /// (`AXPress`, after its own walk to the item), it calls `canCommitMenuInvoke(_:)` and presses only on nil,
+    /// answering that outcome otherwise. If the Mac locks or unlocks while it works, its note never goes: a press it
+    /// made is still answered as made, any other answer becomes `locked` (or `changed`).
+    @MainActor
+    public var onMenuBarInvoke: (@MainActor (DarkoMenuBarInvoke) async -> DarkoMenuBarResult)? {
+        get { menuBarInvokeHandler }
+        set { menuBarInvokeHandler = newValue }
+    }
+
+    /// Whether the press `invoke` may be made now (main): nil when it may, otherwise the outcome to answer in its
+    /// place. `onMenuBarInvoke` calls this immediately before `AXPress`; the session runs the same checks when the
+    /// press arrives, before the handler. In order:
+    /// - `late`: not a press in flight on the live connection (that connection ended or was replaced, or the press
+    ///   was never handed to the handler);
+    /// - `notOffered`, `notAllowed`, `locked`: the menu bar no longer in force, a view-only key or an agent, the Mac
+    ///   locked;
+    /// - `changed`: the Mac locked or unlocked since the press arrived;
+    /// - `late`: with the input lease in force, its stamp (`leaseGeneration`, `leaseToken`, taken where the person
+    ///   chose the item) is not fresh by the Host's gate now: missing, past its age limit from issue on the Host's
+    ///   clock, of an invalidated generation, or before the Viewer's resync. A press chosen before a blackout is never
+    ///   made after it;
+    /// - `changed`: its version or app is not the last tree shown.
+    @MainActor
+    public func canCommitMenuInvoke(_ invoke: DarkoMenuBarInvoke) -> DarkoMenuOutcome? {
+        guard let pending = pendingMenuInvokes[invoke.token], pending.invoke == invoke else { return .late }
+        return menuInvokeRefusal(invoke, connection: pending.connection, epoch: pending.epoch)
+    }
+
+    /// The top level changed (a new target app, a new version): sent unasked, token 0, to a Viewer with the menu bar
+    /// in force that may see it (not a view-only key or an agent; not while the Mac is locked). False when not sent,
+    /// or when `tree` isn't a top level.
+    @MainActor
+    @discardableResult
+    public func pushMenuBarTop(_ tree: DarkoMenuBarTree) -> Bool {
+        guard tree.kind == .top, let connection = liveConnection(with: .menuBar),
+              menuBarRefusal(connection: connection, handled: true) == nil else { return false }
+        var push = tree
+        push.token = 0
+        return sendMenuBarTree(push, connection: connection)
+    }
+
+    /// The session's own refusal of a request or press on `connection` (main), before any handler, in the order the
+    /// blueprint checks them: not in force (or no handler), a view-only key or an agent, the Mac locked; and, for an
+    /// answer that comes back from a handler, the menu epoch moved (`changed`).
+    private enum MenuBarRefusal {
+        case notOffered, notAllowed, locked, changed
+
+        var status: DarkoMenuStatus {
+            switch self {
+            case .notOffered: .notOffered
+            case .notAllowed: .notAllowed
+            case .locked: .locked
+            case .changed: .changed
+            }
+        }
+
+        var outcome: DarkoMenuOutcome {
+            switch self {
+            case .notOffered: .notOffered
+            case .notAllowed: .notAllowed
+            case .locked: .locked
+            case .changed: .changed
+            }
+        }
+    }
+
+    @MainActor
+    private func menuBarRefusal(connection: UInt64, handled: Bool) -> MenuBarRefusal? {
+        guard liveConnection(with: .menuBar) == connection, handled else { return .notOffered }
+        if peer.isViewOnly || peer.isAgent || (peerViewOnlyCheck?(peer) ?? false) { return .notAllowed }
+        if screenLocked { return .locked }
+        return nil
+    }
+
+    /// The menu epoch now (main; it moves at every lock change and connection change).
+    @MainActor
+    private var menuEpoch: UInt64 { shared.withLockUnchecked { $0.menuEpoch } }
+
+    /// What a handler's answer, begun in `epoch` on `connection` (still current), must give way to (main): the
+    /// session's refusals as they stand now, or `changed` when the Mac locked and unlocked meanwhile. Nil: it goes.
+    @MainActor
+    private func menuAnswerSuperseded(connection: UInt64, epoch: UInt64) -> MenuBarRefusal? {
+        if let refusal = menuBarRefusal(connection: connection, handled: true) { return refusal }
+        return menuEpoch == epoch ? nil : .changed
+    }
+
+    /// Every check on a press, at receipt (`epoch` now) and right before it is made (`canCommitMenuInvoke`), in
+    /// that method's order (main). Nil: it may be made.
+    @MainActor
+    private func menuInvokeRefusal(_ invoke: DarkoMenuBarInvoke, connection: UInt64,
+                                   epoch: UInt64) -> DarkoMenuOutcome? {
+        guard isCurrent(connection) else { return .late }
+        if let refusal = menuBarRefusal(connection: connection, handled: menuBarInvokeHandler != nil) {
+            return refusal.outcome
+        }
+        if menuEpoch != epoch { return .changed }
+        guard menuInvokeLeaseIsFresh(invoke) else {
+            shared.withLockUnchecked { $0.counters.menuBarInvokesStale += 1 }
+            return .late
+        }
+        if let shown = menuShown,
+           shown.version != invoke.version || shown.appPID != invoke.appPID || shown.epoch != epoch {
+            return .changed
+        }
+        return nil
+    }
+
+    /// The press's lease stamp against the Host's gate as last left on the engine queue (main). Always true without
+    /// the lease in force; with it, false for a stamp the gate would refuse for an INPUT now, and while there is no
+    /// gate for this connection yet.
+    @MainActor
+    private func menuInvokeLeaseIsFresh(_ invoke: DarkoMenuBarInvoke) -> Bool {
+        let (inForce, gate) = shared.withLockUnchecked { s in (s.activeFeatures.contains(.inputLease), s.leaseGate) }
+        guard inForce else { return true }
+        guard let gate else { return false }
+        return gate.isLeaseFresh(generation: invoke.leaseGeneration, token: invoke.leaseToken, nowUS: clock())
+    }
+
+    @MainActor
+    private func menuBarRequested(_ request: DarkoMenuBarRequest, connection: UInt64) {
+        guard isCurrent(connection) else { return }
+        shared.withLockUnchecked { $0.counters.menuBarRequestsReceived += 1 }
+        let handler = menuBarRequestHandler
+        if let refusal = menuBarRefusal(connection: connection, handled: handler != nil) {
+            shared.withLockUnchecked { $0.counters.menuBarRefusals += 1 }
+            sendMenuBarTree(.answer(to: request, status: refusal.status), connection: connection)
+            return
+        }
+        guard let handler else { return }
+        let epoch = menuEpoch
+        Task { @MainActor [weak self] in
+            var tree = await handler(request)
+            tree.token = request.token
+            guard let self else { return }
+            guard self.isCurrent(connection) else {
+                self.shared.withLockUnchecked { $0.counters.menuBarLateAnswersDropped += 1 }
+                return
+            }
+            if let refusal = self.menuAnswerSuperseded(connection: connection, epoch: epoch) {
+                // The Mac locked (or locked and unlocked) while the menu was read: never that tree.
+                self.shared.withLockUnchecked { $0.counters.menuBarAnswersSuperseded += 1 }
+                self.sendMenuBarTree(.answer(to: request, status: refusal.status), connection: connection)
+                return
+            }
+            self.sendMenuBarTree(tree, connection: connection)
+        }
+    }
+
+    @MainActor
+    private func menuBarInvoked(_ invoke: DarkoMenuBarInvoke, connection: UInt64) {
+        guard isCurrent(connection) else { return }
+        shared.withLockUnchecked { $0.counters.menuBarInvokesReceived += 1 }
+        let epoch = menuEpoch
+        if let outcome = menuInvokeRefusal(invoke, connection: connection, epoch: epoch) {
+            shared.withLockUnchecked { $0.counters.menuBarRefusals += 1 }
+            sendMenuBarResult(DarkoMenuBarResult(answering: invoke, outcome: outcome), connection: connection)
+            return
+        }
+        guard let handler = menuBarInvokeHandler else { return }
+        menuInvokeSerial &+= 1
+        let id = menuInvokeSerial
+        pendingMenuInvokes[invoke.token] = PendingMenuInvoke(id: id, invoke: invoke, connection: connection,
+                                                             epoch: epoch)
+        Task { @MainActor [weak self] in
+            var result = await handler(invoke)
+            guard let self else { return }
+            if self.pendingMenuInvokes[invoke.token]?.id == id { self.pendingMenuInvokes[invoke.token] = nil }
+            result.token = invoke.token
+            result.version = invoke.version
+            guard self.isCurrent(connection) else {
+                self.shared.withLockUnchecked { $0.counters.menuBarLateAnswersDropped += 1 }
+                return
+            }
+            if let refusal = self.menuAnswerSuperseded(connection: connection, epoch: epoch) {
+                // The Mac locked (or locked and unlocked) meanwhile: a press made is still answered as made (the
+                // handler checked `canCommitMenuInvoke` right before it), anything else as the refusal; never a note.
+                self.shared.withLockUnchecked { $0.counters.menuBarAnswersSuperseded += 1 }
+                let outcome = result.outcome.pressedItem ? result.outcome : refusal.outcome
+                result = DarkoMenuBarResult(answering: invoke, outcome: outcome)
+            }
+            self.sendMenuBarResult(result, connection: connection)
+        }
+    }
+
+    /// One tree to the Viewer of `connection` (main), by `DarkoMenuBarTree.route()`: inline on the control stream
+    /// while it fits in 8 KiB, else whole on the bulk stream at once (`sendNow`, on the pacer's own queue: never the
+    /// engine's), never behind the thumbnails. Either way it is dropped right before its write if the menu epoch has
+    /// moved since (the Mac locked, or the connection changed). An `ok` tree's version and app become what a press
+    /// must name. False when not sent.
+    @MainActor
+    @discardableResult
+    private func sendMenuBarTree(_ tree: DarkoMenuBarTree, connection: UInt64) -> Bool {
+        guard let route = tree.route() else {
+            shared.withLockUnchecked { $0.counters.menuBarTreesUnsendable += 1 }
+            say("darko: menu tree \(tree.token) over the 64 KiB body cap (\(tree.encodedLength) B) dropped")
+            return false
+        }
+        let epoch = menuEpoch
+        if tree.status == .ok { menuShown = (tree.version, tree.appPID, epoch) }
+        switch route {
+        case .control(let payload):
+            encodeQueue.async { [weak self] in
+                guard let self, self.engineConnection == connection, let engine = self.engine,
+                      self.menuTreeMayBeWritten(epoch: epoch, counting: \.menuBarTreesInline) else { return }
+                engine.sendDarkoExtension(sub: DarkoWire.Sub.menuBarTree, body: payload)
+            }
+            return true
+        case .bulk(let tlv):
+            let pacer = shared.withLockUnchecked { s in s.connection == connection ? s.pacer : nil }
+            pacer?.sendNow(tlv, unless: { [weak self] in
+                !(self?.menuTreeMayBeWritten(epoch: epoch, counting: \.menuBarTreesBulk) ?? false)
+            })
+            return pacer != nil
+        }
+    }
+
+    /// Right before a tree's write (the engine's or the pacer's queue): true, counted in `counter`, while the menu
+    /// epoch is still `epoch`; false, counted suppressed, once it has moved.
+    private func menuTreeMayBeWritten(epoch: UInt64, counting counter: WritableKeyPath<Counters, Int>) -> Bool {
+        shared.withLockUnchecked { s in
+            guard s.menuEpoch == epoch else {
+                s.counters.menuBarTreesSuppressed += 1
+                return false
+            }
+            s.counters[keyPath: counter] += 1
+            return true
+        }
+    }
+
+    @MainActor
+    private func sendMenuBarResult(_ result: DarkoMenuBarResult, connection: UInt64) {
+        shared.withLockUnchecked { $0.counters.menuBarResultsSent += 1 }
+        sendExtension(.menuBarResult(result), connection: connection)
+    }
+
+    // MARK: - Privacy Curtain (main)
+
+    /// The Host app's curtain (`HostCurtain`, over SillPrivacyCurtain's `CurtainPolicy`): one `CURTAIN_SET` and the
+    /// session's peer in (a view-only key or an agent may not curtain: `CurtainPolicy.State.set(peerAllowed:)`), and
+    /// out either the `CURTAIN_STATE` that answers it at once (sent with the request's `seq`, and kept as the
+    /// curtain's state) or nil when the answer follows through `sendCurtainState` (once the capture exclusion is
+    /// confirmed, say). Return it or send it, not both. Nil, or the feature not in force: every request is answered
+    /// `disabledOnHost`, inactive.
+    @MainActor
+    public var onCurtainSet: (@MainActor (DarkoCurtainSet, DarkoPeer) -> DarkoCurtainState?)? {
+        get { curtainSetHandler }
+        set { curtainSetHandler = newValue }
+    }
+
+    /// The curtain's state, each time it changes, with a session or without (main). Kept as the curtain's state:
+    /// sent now with `.privacyCurtain` in force, and again (seq 0) after each `EXT_HELLO`.
+    @MainActor
+    public func sendCurtainState(_ state: DarkoCurtainState) {
+        curtainStateStorage = state
+        guard let connection = liveConnection(with: .privacyCurtain) else { return }
+        sendCurtainStateMessage(state, connection: connection)
+    }
+
+    /// The curtain's state as the Host app last reported it (`sendCurtainState`, `onCurtainSet`); nil: never.
+    @MainActor
+    public var curtainState: DarkoCurtainState? { curtainStateStorage }
+
+    @MainActor
+    private func curtainSetRequested(_ set: DarkoCurtainSet, connection: UInt64) {
+        guard isCurrent(connection) else { return }
+        shared.withLockUnchecked { $0.counters.curtainSetsReceived += 1 }
+        guard liveConnection(with: .privacyCurtain) == connection, let handler = curtainSetHandler else {
+            sendCurtainStateMessage(DarkoCurtainState(seq: set.seq, active: false, status: .disabledOnHost),
+                                    connection: connection)
+            return
+        }
+        guard var state = handler(set, peer) else { return }
+        state.seq = set.seq
+        curtainStateStorage = state
+        guard isCurrent(connection) else { return }
+        sendCurtainStateMessage(state, connection: connection)
+    }
+
+    /// After `EXT_HELLO` (main), unless `onFeaturesNegotiated` sent one: the curtain's state as last reported, unasked
+    /// (seq 0); never reported, `off` (`disabledOnHost` without a handler).
+    @MainActor
+    private func publishCurtainStateAfterHello(connection: UInt64) {
+        guard !curtainSentSinceHello, liveConnection(with: .privacyCurtain) == connection else { return }
+        var state = curtainStateStorage
+            ?? DarkoCurtainState(active: false, status: curtainSetHandler == nil ? .disabledOnHost : .off)
+        state.seq = 0
+        sendCurtainStateMessage(state, connection: connection)
+    }
+
+    @MainActor
+    private func sendCurtainStateMessage(_ state: DarkoCurtainState, connection: UInt64) {
+        curtainSentSinceHello = true
+        shared.withLockUnchecked { $0.counters.curtainStatesSent += 1 }
+        sendExtension(.curtainState(state), connection: connection)
     }
 
     // MARK: - Helpers

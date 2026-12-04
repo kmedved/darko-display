@@ -28,8 +28,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 https://github.com/Saffsanity/sill
 
 Two darko-display packages are derived from Sill and modified by darko-display, and are licensed under the Apache License, Version 2.0:
-• Packages/SillDerived: the iPhone Duo posture reader, the Aa text-scale control, and the Mac Host's per-window Aa (SillWindowResize: Sill's window sizing, staging and restore).
-• Packages/DarkoAudio: the Mac's sound (capture, codec, wire and playout).
+• Packages/SillDerived: the iPhone Duo posture reader, the Aa text-scale control, the Mac Host's per-window Aa (SillWindowResize: Sill's window sizing, staging and restore), the Mac's menu bar on iPhone and iPad (SillMenuMirror: Sill's menu reader, mirror and policy on the Mac Host; SillMenuUI: Sill's Mac menu model, menus and iPad menu bar in the app), and the Mac Host's Privacy Curtain (SillPrivacyCurtain: Sill's darken policy, curtain windows, pointer hider and watchdog).
+• Packages/DarkoAudio: the Mac's sound (capture, codec, wire and playout) and its Picture in Picture audio session.
 Every file derived from Sill names the Sill file it came from, carries Sill's copyright notice and states the changes made to it. Sill ships no NOTICE file of its own. The full license text and each package's NOTICE are bundled in this app's Licenses folder (SillDerived-LICENSE.txt, SillDerived-NOTICE.txt, DarkoAudio-LICENSE.txt, DarkoAudio-NOTICE.txt).
 
 Copyright 2026 Noah Saffer

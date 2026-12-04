@@ -347,6 +347,17 @@ public struct HostInputLeaseGate: Sendable {
         release { _ in true }
     }
 
+    /// Read-only: whether an action stamped `(generation, token)` would be admitted at `nowUS`. True only when the
+    /// generation is current and resynced (`awaitingResync` off), the token is one this generation issued and still
+    /// remembers, and it is within its age limit by the Host's clock, measured from issue. For a Host action
+    /// committed later than its message's receipt, like a menu press (`MENUBAR_INVOKE`'s stamp), checked at receipt
+    /// and again right before it is made. `generation` is the wire's u32 (`DarkoMenuBarInvoke.leaseGeneration`):
+    /// anything past u16, and 0, is never fresh. Nothing changes: no echo is noted, nothing is released.
+    public func isLeaseFresh(generation: UInt32, token: UInt32, nowUS: UInt64) -> Bool {
+        guard !awaitingResync, let generation = UInt16(exactly: generation) else { return false }
+        return tokenProblem(generation, token, nowUS: nowUS) == nil
+    }
+
     /// Buttons this session has down, ascending.
     public var heldButtons: [Int] { buttons.keys.sorted() }
     /// Key codes this session has down, ascending.
@@ -541,6 +552,14 @@ public final class ViewerInputLeaseState {
         let isRelease = DarkoInputKind.isRelease(kind)
         guard status == .open || isRelease else { return .drop }
         return .stamp(DarkoInputStamp(generation: lease.generation, token: lease.token, isRelease: isRelease))
+    }
+
+    /// The lease an action chosen now would be stamped with (a menu press, `MENUBAR_INVOKE`): the newest lease while
+    /// the gate is open, nil while it is closed. An aged-out lease closes the gate here, as at `prepareInput`.
+    public func freshLease(nowUS: UInt64) -> DarkoInputLease? {
+        checkExpiry(nowUS: nowUS)
+        guard status == .open else { return nil }
+        return lease
     }
 
     /// A periodic check (a display-link tick, say) so "Connection paused" shows before the user touches anything.

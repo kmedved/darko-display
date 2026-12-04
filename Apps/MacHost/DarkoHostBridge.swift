@@ -1,7 +1,9 @@
 // Darko Host: Glass Act's per-session seam (`HostSessionExtension`, vendor/glassact Apps/Host/HostExtensionPoint.swift)
 // forwarded to DarkoEngine's `DarkoHostSession`, which does the work: 3-mode fidelity on the engine queue, the Mac's
 // sound on the darko stream, and the M2 extras (the input freshness lease, Auto-Unlock, All Screens, per-window Aa).
-// Per-window Aa's resizer is the app's (`HostWindowAa`), so DarkoEngine never links SillDerived.
+// Per-window Aa's resizer is the app's (`HostWindowAa`), so DarkoEngine never links SillDerived; so are the M3
+// extras' (`HostDirect`: Direct Wireless; `HostMenuBar`: the Mac's menu bar; `HostCurtain`: the Privacy Curtain),
+// which the session hooks here are forwarded to as well.
 
 import CoreGraphics
 import DarkoCore
@@ -27,6 +29,10 @@ final class DarkoHostBridge: HostSessionExtension {
         weak var transport: QUICTransport?
         /// Per-window Aa's resizer glue (main actor).
         weak var windowAa: HostWindowAa?
+        /// The M3 glue (main actor), once attached.
+        weak var direct: HostDirect?
+        weak var menuBar: HostMenuBar?
+        weak var curtain: HostCurtain?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -57,6 +63,24 @@ final class DarkoHostBridge: HostSessionExtension {
         }
         windowAa.attach(darko: session, controls: controls)
         return session
+    }
+
+    /// The M3 glue the session hooks are forwarded to, and what the session asks of them: the features negotiated
+    /// after each `EXT_HELLO` (the menu mirror starts afresh; the curtain's state goes right after it), and the
+    /// curtain's windows, which All Screens' snapshots leave out. Main thread, once, after `launch`.
+    @MainActor
+    func attach(direct: HostDirect, menuBar: HostMenuBar, curtain: HostCurtain) {
+        state.withLock {
+            $0.direct = direct
+            $0.menuBar = menuBar
+            $0.curtain = curtain
+        }
+        guard let darko else { return }
+        darko.onFeaturesNegotiated = { [weak menuBar, weak curtain] features, peer in
+            menuBar?.featuresNegotiated(features)
+            curtain?.featuresNegotiated(features, peer: peer)
+        }
+        darko.thumbnailer.excludedWindowIDs = { [weak curtain] in curtain?.excludedWindowIDs ?? [] }
     }
 
     /// The screen locked or unlocked (`ScreenLockMonitor`, the app's): the sound pauses, `LOCK_STATE` follows. Main.
@@ -107,23 +131,31 @@ final class DarkoHostBridge: HostSessionExtension {
     func sessionBegan(transport: QUICTransport) {
         // At the transport's `.ready`: `DarkoPeer(transport:)` reads its peer certificate (agents, and a peer with
         // none, get no sound) and the address it dialed from (loopback: a Viewer on this Mac).
-        let windowAa = state.withLock { s -> HostWindowAa? in
+        let (windowAa, direct, menuBar, curtain) = state.withLock { s in
             s.inSession = true
             s.transport = transport
-            return s.windowAa
+            return (s.windowAa, s.direct, s.menuBar, s.curtain)
         }
         darko?.sessionBegan(transport: transport)
         // Accessibility may have been granted since launch: the caps go with this session's `EXT_HELLO`.
         windowAa?.refreshCaps()
+        // Direct Wireless advertises during an AWDL session only: any other path takes its listener down.
+        direct?.sessionBegan(kind: transport.pathInfo.kind)
+        menuBar?.sessionBegan()
+        curtain?.sessionBegan()
     }
 
     @MainActor
     func sessionEnded() {
-        state.withLock {
-            $0.inSession = false
-            $0.transport = nil
+        let (direct, menuBar, curtain) = state.withLock { s in
+            s.inSession = false
+            s.transport = nil
+            return (s.direct, s.menuBar, s.curtain)
         }
         darko?.sessionEnded()
+        direct?.sessionEnded()
+        menuBar?.sessionEnded()
+        curtain?.sessionEnded()
     }
 
     @MainActor
@@ -132,17 +164,20 @@ final class DarkoHostBridge: HostSessionExtension {
     }
 
     /// The sound follows the new target (and a window or display switch starts a new input generation); per-window
-    /// Aa puts back every window but the shared one, and its stage goes when Glass Act's own virtual display comes.
+    /// Aa puts back every window but the shared one, and its stage goes when Glass Act's own virtual display comes; the
+    /// menu mirror follows the app behind it; the curtain re-confirms its capture exclusion.
     @MainActor
     func captureTargetChanged(_ target: HostCaptureTarget) {
-        let (inSession, windowAa) = state.withLock { s -> (Bool, HostWindowAa?) in
+        let (inSession, windowAa, menuBar, curtain) = state.withLock { s in
             s.target = target
-            return (s.inSession, s.windowAa)
+            return (s.inSession, s.windowAa, s.menuBar, s.curtain)
         }
         darko?.captureTargetChanged(windowID: target.windowID, sharedDisplayID: target.sharedDisplayID,
                                     virtualDisplayID: target.virtualDisplayID,
                                     awaitingWindowSelection: Self.awaitingWindowSelection(target, inSession: inSession))
         windowAa?.captureTargetChanged(target)
+        menuBar?.captureTargetChanged(target)
+        curtain?.captureTargetChanged(target)
     }
 
     /// In a session, no window shared and nothing captured: the Host waits for the person to pick a window
