@@ -8,6 +8,12 @@
 // unlocked return (`fetchNow`). The connect screen's section, the cover display's list, and the confirmation alert.
 // M2: each saved Mac's Settings… (`MacSettingsSheet`: Unlock Automatically, the Zero-VPN relay for it); removing a Mac
 // deletes its saved Mac password too.
+// Carbon Tiers 1–3: an address's kind is `RelayPathLabel.inferredKind` (Tailscale's IPv6 fd7a:115c:a1e0::/48 too, so
+// it is never taken for the LAN and skipped on cellular); a row's IPv6 address with a port is bracketed; a Mac paired
+// over Direct Wireless is saved with its key and no address (its Bonjour name is no address); no alert or sheet here
+// shows over the app lock; the cover's list says when a Mac is asking its user or wants a sign-in, and in a session
+// ends it before dialing another Mac.
+import DarkoRelay
 import DarkoSync
 import DuoDerived
 import Foundation
@@ -126,24 +132,17 @@ final class HostDirectoryModel {
         DirectoryDial.ordered(record.addrs, lastWorking: nil).first
     }
 
-    /// The kind of a typed or discovered address: Tailscale's 100.64/10 range, a MagicDNS name, else the LAN.
+    /// The kind of a typed or discovered address (`RelayPathLabel.inferredKind`): Tailscale's 100.64/10 range and its
+    /// IPv6 prefix fd7a:115c:a1e0::/48, a MagicDNS name, else the LAN.
     static func address(host: String, port: UInt16) -> HostAddress {
-        let h = host.lowercased()
-        let kind: HostAddress.Kind
-        if h.hasSuffix(".ts.net") {
-            kind = .magicDNS
-        } else if let second = Self.tailscaleSecondOctet(h), (64...127).contains(second) {
-            kind = .tailscale
-        } else {
-            kind = .lan
-        }
-        return HostAddress(kind: kind, host: host, port: port)
+        HostAddress(kind: RelayPathLabel.inferredKind(forHost: host), host: host, port: port)
     }
 
-    private static func tailscaleSecondOctet(_ h: String) -> Int? {
-        let parts = h.split(separator: ".")
-        guard parts.count == 4, parts[0] == "100" else { return nil }
-        return Int(parts[1])
+    /// A saved Mac's row: its first address (an IPv6 one bracketed before a port other than 4433), and how many more.
+    static func addressLine(_ record: HostRecordV1) -> String {
+        guard let address = preferredAddress(of: record) else { return "No address" }
+        return SessionModel.formatRecent(host: address.host, port: address.port)
+            + (record.addrs.count > 1 ? " +\(record.addrs.count - 1)" : "")
     }
 
     // MARK: Edits
@@ -151,20 +150,27 @@ final class HostDirectoryModel {
     /// A connection verified `fingerprint` at `address`: add the host, or add the address to it. Addresses compare
     /// by `pinKey` (trimmed, lower-cased host and port), as the Mac Viewer's. When other entries list this address
     /// under a different key, nothing is saved and they are returned (a "Key changed" for the person to look at;
-    /// they are left alone), so two entries never claim one address.
+    /// they are left alone), so two entries never claim one address. `address` nil: a Mac reached only over a nearby
+    /// link (a Direct Wireless pairing), saved with its key and no address (its Bonjour name is no address).
     @discardableResult
-    func recordConnection(fingerprint: String, name: String, address: HostAddress, prefs: HostPrefs) -> [HostRecordV1] {
+    func recordConnection(fingerprint: String, name: String, address: HostAddress?, prefs: HostPrefs,
+                          restoringRemoved: Bool = true) -> [HostRecordV1] {
         guard let backend else { return [] }
         let fp = HostRecordV1.canonicalFingerprint(fingerprint)
-        let conflicts = backend.hosts.filter {
-            $0.fp != fp && $0.addrs.contains { $0.pinKey == address.pinKey }
-        }
+        let conflicts = address.map { address in
+            backend.hosts.filter { $0.fp != fp && $0.addrs.contains { $0.pinKey == address.pinKey } }
+        } ?? []
         guard conflicts.isEmpty else { return conflicts }
-        var record = backend.record(fingerprint: fp)
-            ?? HostRecordV1(fp: fp, name: name.isEmpty ? address.host : name, editedAt: Date())
-        if record.removed { record.removed = false }
+        let existing = backend.record(fingerprint: fp)
+        if existing?.removed == true, !restoringRemoved { return [] }
+        var record = existing
+            ?? HostRecordV1(fp: fp, name: name.isEmpty ? (address?.host ?? "Mac") : name, editedAt: Date())
         var changed = false
-        if !record.addrs.contains(address) {
+        if record.removed {
+            record.removed = false
+            changed = true
+        }
+        if let address, !record.addrs.contains(address) {
             record.addrs.removeAll { $0.pinKey == address.pinKey }
             record.addrs.insert(address, at: 0)
             changed = true
@@ -173,10 +179,10 @@ final class HostDirectoryModel {
             record.prefs = prefs
             changed = true
         }
-        if backend.record(fingerprint: fp) == nil { changed = true }
+        if existing == nil { changed = true }
         guard changed else { return [] }
         record.editedAt = HostRecordV1.quantized(Date())
-        try? backend.save(record)
+        try? backend.save(record, restoringRemoved: restoringRemoved)
         reload()
         return []
     }
@@ -237,6 +243,7 @@ struct HostDirectorySection: View {
     @State private var renaming: HostRecordV1?
     @State private var newName = ""
     @State private var settingsFor: HostRecordV1?
+    @Environment(\.appLocked) private var appLocked
 
     var body: some View {
         let directory = model.directory
@@ -269,6 +276,7 @@ struct HostDirectorySection: View {
                     VStack(spacing: 10) {
                         ForEach(directory.hosts, id: \.recordName) { record in
                             HostRow(record: record) { model.connect(to: record) }
+                                .contentShape(.contextMenuPreview, .rect(cornerRadius: 22))
                                 .contextMenu {
                                     Button("Settings…", systemImage: "gearshape") { settingsFor = record }
                                     Button("Rename…", systemImage: "pencil") {
@@ -284,7 +292,9 @@ struct HostDirectorySection: View {
                 }
             }
         }
-        .alert("Rename Host", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+        // Neither shows over the app lock.
+        .alert("Rename Host", isPresented: Binding(get: { renaming != nil && !appLocked },
+                                                   set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) { renaming = nil }
             Button("Rename") {
@@ -292,8 +302,14 @@ struct HostDirectorySection: View {
                 renaming = nil
             }
         }
-        .sheet(isPresented: Binding(get: { settingsFor != nil }, set: { if !$0 { settingsFor = nil } })) {
+        .sheet(isPresented: Binding(get: { settingsFor != nil && !appLocked },
+                                    set: { if !$0 { settingsFor = nil } })) {
             if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
+        }
+        .onChange(of: appLocked) { _, locked in
+            guard locked else { return }
+            renaming = nil
+            settingsFor = nil
         }
         .accessibilityIdentifier("darko.hostDirectory")
     }
@@ -314,10 +330,7 @@ private struct HostRow: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(record.name).font(.headline).lineLimit(1)
-                    Text(HostDirectoryModel.preferredAddress(of: record).map { address in
-                        (address.port == 4433 ? address.host : "\(address.host):\(address.port)")
-                            + (record.addrs.count > 1 ? " +\(record.addrs.count - 1)" : "")
-                    } ?? "No address")
+                    Text(HostDirectoryModel.addressLine(record))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -331,20 +344,24 @@ private struct HostRow: View {
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
+            // Not `.interactive()`: on iOS 27.2 interactive glass's touch-down animation races `.contextMenu` as it
+            // opens and UIKit aborts ("UICollectionView dataSource is not set"). Keep `.glassEffect` inside the plain
+            // button's label so `.contextMenu` attaches directly to the button.
+            .glassEffect(.regular, in: .rect(cornerRadius: 22))
             .contentShape(.rect(cornerRadius: 22))
         }
         .buttonStyle(.plain)
-        // Not `.interactive()`: on iOS 27.2 the interactive glass's touch-down animation races the row's
-        // `.contextMenu` as it opens; SwiftUI updates the menu mid-presentation and UIKit aborts the app
-        // ("UICollectionView dataSource is not set"). The plain button keeps its own highlight.
-        .glassEffect(.regular, in: .rect(cornerRadius: 22))
         .accessibilityLabel("Connect to \(record.name)")
     }
 }
 
-/// The cover display with no session: the saved and nearby hosts in one list, big targets, nothing else.
+/// The cover display with no session: the saved and nearby hosts in one list, big targets, nothing else. While a
+/// Mac is being reached it says how (connecting, the code its user is asked to check, or the sign-in it wants).
+/// In a session (the cover's Hosts sheet), `leaveCurrent` ends it before another Mac is dialed.
 struct CoverHostList: View {
-    let model: SessionModel
+    @Bindable var model: SessionModel
+    /// A session is up (the cover's Hosts sheet): called before a dial, to end it first.
+    var leaveCurrent: (() -> Void)?
 
     var body: some View {
         NavigationStack {
@@ -358,7 +375,10 @@ struct CoverHostList: View {
                 if !model.directory.hosts.isEmpty {
                     Section("My Hosts") {
                         ForEach(model.directory.hosts, id: \.recordName) { record in
-                            Button { model.connect(to: record) } label: {
+                            Button {
+                                leaveCurrent?()
+                                model.connect(to: record)
+                            } label: {
                                 Label(record.name, systemImage: "desktopcomputer")
                                     .frame(minHeight: 44)
                             }
@@ -373,23 +393,16 @@ struct CoverHostList: View {
                         }
                     }
                     ForEach(model.nearby.hosts) { host in
-                        Button { model.choose(host) } label: {
+                        Button {
+                            leaveCurrent?()
+                            model.choose(host)
+                        } label: {
                             Label(host.name, systemImage: host.symbol)
                                 .frame(minHeight: 44)
                         }
                     }
                 }
-                if model.phase.isBusy {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Connecting to “\(model.sessionName)”…")
-                            Spacer()
-                            Button("Cancel") { model.cancel() }
-                                .frame(minHeight: 44)
-                        }
-                    }
-                }
+                if model.phase.isBusy { progress }
             }
             .navigationTitle("Darko")
             .navigationBarTitleDisplayMode(.inline)
@@ -397,15 +410,75 @@ struct CoverHostList: View {
         .keyChangedAlert(model: model)
         .accessibilityIdentifier("darko.coverHosts")
     }
+
+    private var reconnecting: Bool {
+        if case .reconnecting = model.phase { true } else { false }
+    }
+
+    /// What the dial is doing: connecting, the Mac asking its user (with the code both screens show), or its sign-in.
+    @ViewBuilder private var progress: some View {
+        Section {
+            switch model.phase {
+            case let .awaitingApproval(code):
+                Label("Waiting for “\(model.sessionName)” to allow this device", systemImage: "hand.raised")
+                    .accessibilityIdentifier("darko.cover.awaitingApproval")
+                Text("Check that the Mac shows the code \(code), then click Allow there.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text(code)
+                    .font(.title2.monospaced().weight(.semibold))
+                    .accessibilityLabel("Code \(code)")
+            case .signingIn:
+                Label("Sign in to “\(model.sessionName)”", systemImage: "person.badge.key")
+                    .accessibilityIdentifier("darko.cover.signingIn")
+                TextField("Mac account name", text: $model.signInUser)
+                    .textContentType(.username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .frame(minHeight: 44)
+                SecureField("Password", text: $model.signInPassword)
+                    .textContentType(.password)
+                    .submitLabel(.go)
+                    .onSubmit { model.signIn() }
+                    .frame(minHeight: 44)
+                if let error = model.signInError {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                }
+                Button(model.signInBusy ? "Signing In…" : "Sign In") { model.signIn() }
+                    .disabled(!model.canSignIn)
+                    .frame(minHeight: 44)
+            default:
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(reconnecting ? "Reconnecting to “\(model.sessionName)”…"
+                                      : "Connecting to “\(model.sessionName)”…")
+                }
+                if let hint = model.connectHint {
+                    Text(hint).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            Button("Cancel", role: .cancel) { model.cancel() }
+                .frame(minHeight: 44)
+        }
+    }
 }
 
 extension View {
     /// "Key changed": a saved host's key differs from the one this device pinned for its address. Continuing
-    /// replaces this device's pin with the saved one, on this device's confirmation only.
+    /// replaces this device's pin with the saved one, on this device's confirmation only. Never over the app lock.
     func keyChangedAlert(model: SessionModel) -> some View {
-        alert("Key Changed", isPresented: Binding(get: { model.pinConflict != nil },
-                                                  set: { if !$0 { model.cancelKeyChange() } }),
-              presenting: model.pinConflict) { _ in
+        modifier(KeyChangedAlert(model: model))
+    }
+}
+
+private struct KeyChangedAlert: ViewModifier {
+    let model: SessionModel
+    @Environment(\.appLocked) private var appLocked
+
+    func body(content: Content) -> some View {
+        content.alert("Key Changed", isPresented: Binding(get: { model.pinConflict != nil && !appLocked },
+                                                          set: { if !$0, !appLocked { model.cancelKeyChange() } }),
+                      presenting: model.pinConflict) { _ in
             Button("Cancel", role: .cancel) { model.cancelKeyChange() }
             Button("Use Saved Key", role: .destructive) { model.confirmKeyChange() }
         } message: { conflict in

@@ -507,6 +507,150 @@ extension DarkoEngineTests {
         rig.end()
     }
 
+    // MARK: M3.5c Menu bar: the Host's own walk
+
+    /// The Host's own walk to the item ages nothing on a live link: a press the handler holds for 650 ms while the
+    /// heartbeats and their echoes keep coming (its stamp now past the 600 ms admission limit) is still made. A
+    /// blackout of the same length (no echoes) makes it `late`, and the Mac locking during the walk `locked`.
+    @Test func m3_menuBar_slowWalkOnALiveLinkStillPresses() async throws {
+        let rig = M3Rig("slowWalk")
+        let press = M3Press()
+        rig.host.onMenuBarRequest = { _ in M3Menus.top(token: 0, version: 7, appPID: 4242) }
+        rig.host.onMenuBarInvoke = { [weak host = rig.host] invoke in
+            if let hold = press.hold { await hold.wait() }
+            // Right before AXPress.
+            let verdict: DarkoMenuOutcome? = if let host { host.canCommitMenuInvoke(invoke) } else { .late }
+            press.verdicts.append(verdict)
+            if verdict == nil { press.pressed.append(invoke.token) }
+            return DarkoMenuBarResult(answering: invoke, outcome: verdict ?? .pressed)
+        }
+        var results: [DarkoMenuBarResult] = []
+        rig.viewer.onMenuBarResult = { results.append($0) }
+        func choose(_ token: UInt16) throws -> DarkoMenuBarInvoke {
+            try #require(DarkoMenuBarInvoke(token: token, version: 7, appPID: 4242, path: [1, 2], title: "New"))
+        }
+        /// 650 ms of the handler's walk: with `live`, a heartbeat every 130 ms, each echoed back to the Host.
+        func walk(live: Bool) async {
+            for _ in 0 ..< 5 {
+                rig.clock.advance(ms: 130)
+                guard live else { continue }
+                let acks = rig.host.counters.inputLeaseAcksValid
+                rig.heartbeat()
+                let echoed = await waitUntil(rig.pair) { rig.host.counters.inputLeaseAcksValid > acks }
+                #expect(echoed)
+            }
+        }
+        try await rig.startAndAgree()
+        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
+        let shown = await waitUntil(rig.pair) { rig.host.counters.menuBarTreesInline == 1 }
+        #expect(shown)
+        #expect(rig.host.inputLeaseStatus?.admissionLimitMs == 600)
+
+        // A live link: made.
+        press.hold = M3Gate()
+        #expect(rig.viewer.sendMenuBarInvoke(try choose(2)))
+        let walking = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
+        #expect(walking)
+        await walk(live: true)
+        press.hold?.open()
+        let made = await waitUntil(rig.pair) { results.count == 1 }
+        #expect(made && results.last == DarkoMenuBarResult(token: 2, version: 7, outcome: .pressed))
+        #expect(press.pressed == [2] && rig.host.counters.menuBarInvokesStale == 0)
+
+        // A blackout during the walk: late, never pressed.
+        press.hold = M3Gate()
+        #expect(rig.viewer.sendMenuBarInvoke(try choose(3)))
+        let walkingDark = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
+        #expect(walkingDark)
+        await walk(live: false)
+        press.hold?.open()
+        let late = await waitUntil(rig.pair) { results.count == 2 }
+        #expect(late && results.last == DarkoMenuBarResult(token: 3, version: 7, outcome: .late))
+        #expect(press.pressed == [2] && rig.host.counters.menuBarInvokesStale == 1)
+        let paused = await waitUntil(rig.pair) { rig.viewer.inputLeasePaused }
+        #expect(paused, "the Viewer's own lease aged out too")
+
+        // The link is back; the Mac locks during a live walk: locked, never pressed.
+        for _ in 0 ..< 4 where !rig.viewer.inputLeaseOpen {
+            rig.heartbeat()
+            _ = await waitUntil(rig.pair, timeout: 0.3) { rig.viewer.inputLeaseOpen }
+        }
+        let reopened = await waitUntil(rig.pair) {
+            rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false
+        }
+        try #require(reopened)
+        press.hold = M3Gate()
+        #expect(rig.viewer.sendMenuBarInvoke(try choose(4)))
+        let walkingLocked = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
+        #expect(walkingLocked)
+        await walk(live: true)
+        rig.host.screenLockChanged(true)
+        press.hold?.open()
+        let locked = await waitUntil(rig.pair) { results.count == 3 }
+        #expect(locked && results.last == DarkoMenuBarResult(token: 4, version: 7, outcome: .locked))
+        #expect(press.verdicts.last == .locked && press.pressed == [2])
+        rig.end()
+    }
+
+    // MARK: M3.6 All Screens and a window's Aa: who may
+
+    /// All Screens and a window's Aa are for a Viewer that may see and change the Mac: a view-only key or an agent
+    /// (by its certificate or the Host's own verdict, `isPeerViewOnly`) gets `failed` snapshots and a `refused` Aa,
+    /// with nothing captured and the resizer never asked; a session sharing one window gets `failed` snapshots until
+    /// it shares a display again.
+    @Test func m3_overviewAndWindowAa_refusedForViewOnlyAgentAndSingleWindow() async throws {
+        let peers: [(label: String, peer: DarkoPeer, hostSaysViewOnly: Bool)] = [
+            ("viewOnly", DarkoPeer(isViewOnly: true), false),
+            ("agent", DarkoPeer(isAgent: true), false),
+            ("hostViewOnly", DarkoPeer(), true),
+        ]
+        for (label, peer, hostSaysViewOnly) in peers {
+            let capturer = FakeCapturer(displays: [1, 2], imageBytes: 1_000)
+            let rig = M3Rig(label, peer: peer, capturer: capturer)
+            if hostSaysViewOnly { rig.host.isPeerViewOnly = { _ in true } }
+            rig.host.captureTargetChanged(windowID: 42, sharedDisplayID: 1, virtualDisplayID: nil)
+            var resizerAsked = 0
+            rig.host.onWindowAaSet = { set in
+                resizerAsked += 1
+                return DarkoWindowAaState(seq: 0, windowID: set.windowID, status: .applied, appliedAaX100: 100,
+                                          actualWidth: 1000, actualHeight: 700)
+            }
+            var states: [DarkoOverviewState] = []
+            var aaStates: [DarkoWindowAaState] = []
+            rig.viewer.onOverviewState = { states.append($0) }
+            rig.viewer.onWindowAaState = { aaStates.append($0) }
+            try await rig.startAndAgree()
+            #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 1)))
+            #expect(rig.viewer.setWindowAa(DarkoWindowAaSet(seq: 2, windowID: 42, enabled: true, aaX100: 150,
+                                                            paneWidth: 1000, paneHeight: 700)))
+            let answered = await waitUntil(rig.pair) { !states.isEmpty && !aaStates.isEmpty }
+            #expect(answered, "\(label)")
+            #expect(states == [DarkoOverviewState(seq: 1, displayID: 0, status: .failed)], "\(label)")
+            #expect(aaStates.map(\.status) == [.refused] && aaStates.first?.seq == 2 && resizerAsked == 0, "\(label)")
+            #expect(capturer.captureCount == 0 && rig.host.counters.overviewRequestsRefused == 1, "\(label)")
+            rig.end()
+        }
+
+        // A session sharing one window: no snapshots of every screen; sharing a display again, they go.
+        let capturer = FakeCapturer(displays: [1, 2], imageBytes: 1_000)
+        let rig = M3Rig("singleWindow", capturer: capturer)
+        rig.host.captureTargetChanged(windowID: 42, sharedDisplayID: 1, virtualDisplayID: nil)
+        var states: [DarkoOverviewState] = []
+        var thumbs: [OverviewThumbAssembler.Thumbnail] = []
+        rig.viewer.onOverviewState = { states.append($0) }
+        rig.viewer.onOverviewThumb = { thumbs.append($0) }
+        try await rig.startAndAgree()
+        #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 3)))
+        let refused = await waitUntil(rig.pair) { !states.isEmpty }
+        #expect(refused && states == [DarkoOverviewState(seq: 3, displayID: 0, status: .failed)])
+        #expect(capturer.captureCount == 0)
+        rig.host.captureTargetChanged(windowID: 0, sharedDisplayID: 1, virtualDisplayID: nil)
+        #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 4)))
+        let sent = await waitUntil(rig.pair) { thumbs.count == 2 }
+        #expect(sent && thumbs.allSatisfy { $0.seq == 4 } && capturer.captureCount > 0)
+        rig.end()
+    }
+
     // MARK: M3.5b Menu bar: lock and replacement
 
     /// A lock while a handler works: its tree never goes (inline or bulk), only a status-only `locked` answer; the
@@ -882,6 +1026,8 @@ private final class M3Rig {
     func start() {
         let pair = pair
         queue.sync { pair.start() }
+        // The headless Viewer's first picture of the grid (the static desktop the checkpoint then stands for).
+        viewer.pictureReady()
     }
 
     /// Starts, and waits for both sides to agree on the features (the Viewer's `EXT_HELLO` answered) and, with the
@@ -999,5 +1145,230 @@ private enum M3Menus {
         }
         return DarkoMenuBarTree.fitting(token: token, version: version, appPID: appPID, path: [3], app: "TextEdit",
                                         bundleID: "com.apple.TextEdit", items: items)!
+    }
+}
+
+// MARK: - Fable review §1.6 and §2: the bulk pacer's bounds, View Only before the lease gate
+
+extension DarkoEngineTests {
+    /// A Viewer that asks again as soon as each round is answered, and never cancels: what the Host has queued for
+    /// the bulk stream stays bounded (ported from the review's `review_bulkPacer_queueIsBounded`). Every request is
+    /// answered, `sending` (a newer snapshot of a screen replacing one still waiting) or `busy` at the caps.
+    @Test func fable_bulkPacer_queueIsBounded() async throws {
+        let imageBytes = 500_000
+        let capturer = FakeCapturer(displays: [1, 2, 3], imageBytes: imageBytes)
+        let rig = M3Rig("fable-pacer", capturer: capturer)
+        var answered = 0, busy = 0
+        rig.viewer.onOverviewState = {
+            if $0.status == .sending || $0.status == .busy { answered += 1 }
+            if $0.status == .busy { busy += 1 }
+        }
+        try await rig.startAndAgree()
+        let rounds = 40
+        var mostQueued = 0, mostBytes = 0
+        for seq in 1...rounds {
+            #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: UInt16(seq), maxSide: 960, quality: 100)))
+            let done = await waitUntil(rig.pair, timeout: 10) { answered >= seq * 3 }
+            #expect(done, "round \(seq)")
+            mostQueued = max(mostQueued, rig.host.bulkPacer?.queuedThumbnails ?? 0)
+            mostBytes = max(mostBytes, rig.host.bulkPacer?.queuedBytes ?? 0)
+        }
+        let counters = try #require(rig.host.bulkPacer?.counters)
+        // At most one being sent and one waiting per screen.
+        #expect(mostQueued <= 6, "the pacer held \(mostQueued) thumbnails")
+        #expect(mostBytes <= DarkoStreamBulkPacer.defaultMaxQueuedBytes, "the pacer held \(mostBytes) B")
+        #expect(counters.thumbnailsCoalesced > 0, "\(counters)")
+        #expect(counters.thumbnailsRefused == rig.host.counters.overviewRequestsBusy && busy == counters.thumbnailsRefused)
+        rig.end()
+    }
+
+    /// The pacer on its own: a newer thumbnail of a screen replaces, in place, one that has not started; the caps
+    /// refuse (`busy`) and nothing of a refused one is held; one entry always fits an empty queue; nothing after
+    /// `close()`.
+    @Test func fable_bulkPacer_capsAndCoalescing() throws {
+        func chunks(_ seq: UInt16, display: UInt32, bytes: Int) throws -> [OverviewThumbChunk] {
+            try #require(OverviewThumbChunk.chunks(of: FakeCapturer.image(displayID: display, bytes: bytes), seq: seq,
+                                                   displayID: display, width: 64, height: 64, format: .jpeg,
+                                                   capturedAtUS: 1))
+        }
+        let sent = OSAllocatedUnfairLock<Int>(initialState: 0)
+        // A long interval: the first chunk of the head goes at once, the rest wait.
+        let pacer = DarkoStreamBulkPacer(interval: 60, maxQueuedBytes: 100_000, maxQueuedEntries: 3,
+                                         send: { _ in sent.withLock { $0 += 1 } })
+        #expect(pacer.enqueue(try chunks(1, display: 1, bytes: 20_000), coalesceKey: "overview:1") == .queued)
+        let deadline = Date().addingTimeInterval(5)
+        while pacer.counters.chunksSent < 1, Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
+        #expect(pacer.counters.chunksSent == 1, "the head has started")
+        // The head has started, so a newer one of the same screen waits behind it…
+        #expect(pacer.enqueue(try chunks(2, display: 1, bytes: 20_000), coalesceKey: "overview:1") == .queued)
+        // …and the next replaces that one in place.
+        #expect(pacer.enqueue(try chunks(3, display: 1, bytes: 30_000), coalesceKey: "overview:1") == .coalesced)
+        #expect(pacer.queuedThumbnails == 2)
+        let bytesBefore = pacer.queuedBytes
+        #expect(bytesBefore > 30_000 && bytesBefore < 30_000 + 20_000 + 2_000)
+        // Entries cap: a third screen fits, a fourth doesn't.
+        #expect(pacer.enqueue(try chunks(4, display: 2, bytes: 10_000), coalesceKey: "overview:2") == .queued)
+        #expect(pacer.enqueue(try chunks(5, display: 3, bytes: 1_000), coalesceKey: "overview:3") == .busy)
+        // Bytes cap: a replacement that would pass it is refused, and the one it would have replaced stays.
+        #expect(pacer.enqueue(try chunks(6, display: 2, bytes: 90_000), coalesceKey: "overview:2") == .busy)
+        #expect(pacer.queuedThumbnails == 3)
+        var counters = pacer.counters
+        #expect(counters.thumbnailsQueued == 3 && counters.thumbnailsCoalesced == 1 && counters.thumbnailsRefused == 2)
+        // Cancelling makes room again.
+        pacer.cancel(seq: 4)
+        #expect(pacer.enqueue(try chunks(7, display: 3, bytes: 1_000), coalesceKey: "overview:3") == .queued)
+        pacer.cancel(seq: DarkoOverviewCancel.all)
+        #expect(pacer.queuedThumbnails == 0 && pacer.queuedBytes == 0)
+        // One entry always fits an empty queue, whatever its size.
+        let small = DarkoStreamBulkPacer(interval: 60, maxQueuedBytes: 1_000, maxQueuedEntries: 1, send: { _ in })
+        #expect(small.enqueue(try chunks(1, display: 1, bytes: 50_000)) == .queued)
+        #expect(small.enqueue(try chunks(2, display: 2, bytes: 10)) == .busy)
+        small.close()
+        #expect(small.enqueue(try chunks(3, display: 3, bytes: 10)) == .closed)
+        #expect(small.enqueue([]) == .empty)
+        pacer.close()
+        counters = pacer.counters
+        #expect(counters.thumbnailsCancelled == 4)   // seq 4, then 1, 3 and 7
+    }
+
+    /// Whole TLVs at once (`sendNow`): a newer one with the same key drops an older one not yet written; those in
+    /// flight are capped.
+    @Test func fable_bulkPacer_sendNowCoalescesAndIsBounded() throws {
+        let written = OSAllocatedUnfairLock<[Int]>(initialState: [])
+        let pacer = DarkoStreamBulkPacer(maxQueuedBytes: 1_000_000, maxQueuedEntries: 4,
+                                         send: { data in written.withLock { $0.append(data.count) } })
+        let hold = DispatchSemaphore(value: 0)
+        // Hold the pacer's queue so nothing is written while the TLVs queue up.
+        #expect(pacer.sendNow(Data([1]), unless: { hold.wait(); return false }) == .queued)
+        #expect(pacer.sendNow(Data([2, 2]), coalesceKey: "menu:top") == .queued)
+        #expect(pacer.sendNow(Data([3, 3, 3]), coalesceKey: "menu:top") == .coalesced)
+        #expect(pacer.sendNow(Data([4, 4, 4, 4])) == .queued)
+        #expect(pacer.sendNow(Data([5])) == .busy, "four in flight already")
+        hold.signal()
+        let counters = pacer.counters
+        #expect(counters.immediateSent == 3 && counters.immediateCoalesced == 1 && counters.immediateRefused == 1)
+        #expect(counters.immediateBytesSent == 1 + 3 + 4)
+        pacer.close()
+        #expect(pacer.sendNow(Data([6])) == .closed)
+    }
+
+    /// A View Only peer's INPUT is refused before the lease gate tracks it: however many distinct buttons it
+    /// presses, nothing is held (ported from the review's `review_inputLease_heldTrackingIsBoundedForViewOnlyPeer`).
+    @Test func fable_inputLease_viewOnlyPeerIsRefusedBeforeTracking() async throws {
+        let rig = M3Rig("fable-held", peer: DarkoPeer(isViewOnly: true))
+        rig.host.isPeerViewOnly = { _ in true }
+        try await rig.startAndAgree()
+        let n = 2_000
+        let before = rig.host.counters.inputsRefused
+        for i in 0 ..< n {
+            if i % 2 == 0 {
+                rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 5, y: 5, a: 1, b: 1_000 + i)
+            } else {
+                rig.viewer.sendInput(kind: DarkoInputKind.keyDown, x: 100_000 + i, y: 0, a: 0, b: 0)
+            }
+        }
+        let refused = await waitUntil(rig.pair, timeout: 60) { rig.host.counters.inputsRefused >= before + n }
+        #expect(refused)
+        #expect(rig.host.counters.inputsAdmitted == 0)
+        #expect(rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
+        #expect(rig.host.inputLeaseStatus?.heldKeys.isEmpty == true)
+        #expect((rig.host.inputDropReasons[.viewOnly] ?? 0) >= n)
+        rig.end()
+    }
+
+    /// The Host app switches the key to View Only mid-press: the held button is let go of at once, and from then on
+    /// nothing is tracked.
+    @Test func fable_inputLease_switchToViewOnlyMidPressReleases() async throws {
+        @MainActor final class Flag { var value = false }
+        let rig = M3Rig("fable-midpress")
+        let viewOnly = Flag()
+        rig.host.isPeerViewOnly = { _ in viewOnly.value }
+        try await rig.startAndAgree()
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 9, y: 9, a: 1, b: 0))
+        let held = await waitUntil(rig.pair) { rig.host.inputLeaseStatus?.heldButtons == [0] }
+        try #require(held)
+        let releasedBefore = rig.host.counters.syntheticReleasesInjected
+        viewOnly.value = true
+        rig.host.isPeerViewOnly = { _ in viewOnly.value }   // the Host app's hook set again (or asked at the next INPUT)
+        let released = await waitUntil(rig.pair) {
+            rig.host.inputLeaseStatus?.heldButtons.isEmpty == true
+                && rig.host.counters.syntheticReleasesInjected == releasedBefore + 1
+        }
+        #expect(released)
+        rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 9, y: 9, a: 1, b: 1)
+        let refused = await waitUntil(rig.pair) { (rig.host.inputDropReasons[.viewOnly] ?? 0) >= 1 }
+        #expect(refused && rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
+        rig.end()
+    }
+}
+
+// MARK: - Fable review: Strict Lossless on a stock Host without a lossless keyframe
+
+extension DarkoEngineTests {
+    /// Fable's `review_S_stockHostStrictStaysHiddenWithoutAKeyframe`: a Strict Lossless dial without video to a stock
+    /// Host that paints the screen exactly but never applies a lossless keyframe must not stay hidden (and keep
+    /// input closed) for good. Past `strictKeyframeGraceSeconds` (3 s by default, shortened here) the picture shows.
+    @Test func fable_strict_stockHostWithoutAKeyframeShowsAfterTheGrace() async {
+        let queue = DispatchQueue(label: "test.engine.review.s")
+        let viewer = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
+                                        playback: RecordingPlayback())
+        #expect(viewer.strictKeyframeGraceSeconds == 3.0)
+        viewer.strictKeyframeGraceSeconds = 0.3
+        let decoders = viewer.videoDecoders(base: DarkoPair.mockDecoders, knownStockHost: true)
+        #expect(decoders.caps == 0, "Strict against a known stock Host: no video offered")
+        let pair = queue.sync { DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: decoders) }
+        viewer.attach(engine: pair.viewer, queue: queue)
+        var rng = SplitMix64(seed: 0x5EED)
+        queue.sync {
+            pair.start()
+            pair.frame.fillRandom(&rng)
+            pair.encodeFrame()
+        }
+        let settled = queue.sync { pair.settle() }
+        await drainMain()
+        #expect(viewer.isBestEffortStrictLossless)
+        let shown = await waitUntil(pair, timeout: 5) { !viewer.shouldHidePictureUntilExactKeyframe }
+        let exact = queue.sync { pair.canvasMatchesFrame() }
+        #expect(settled && exact, "the Viewer's canvas is the Mac's screen, pixel for pixel")
+        #expect(shown, "an exact picture must not stay hidden")
+        #expect(viewer.keyframeAppliedSinceHello || viewer.keyframeWaitTimedOut)
+        #expect(!viewer.shouldBlockInput)
+        viewer.detach()
+        #expect(!viewer.keyframeWaitTimedOut, "reset with the connection")
+    }
+
+    /// The grace starts at each HELLO and is void once the session moves on: a detach before it ends leaves the
+    /// next connection's picture hidden for its own keyframe.
+    @Test func fable_strict_keyframeGraceIsPerConnection() async {
+        let queue = DispatchQueue(label: "test.engine.review.s2")
+        let viewer = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
+                                        playback: RecordingPlayback())
+        viewer.strictKeyframeGraceSeconds = 1.0
+        let decoders = viewer.videoDecoders(base: DarkoPair.mockDecoders, knownStockHost: true)
+        let first = queue.sync { DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: decoders) }
+        viewer.attach(engine: first.viewer, queue: queue)
+        queue.sync { first.start() }
+        await drainMain()
+        #expect(viewer.shouldHidePictureUntilExactKeyframe && viewer.shouldBlockInput, "nothing encoded yet")
+        viewer.detach()
+        let again = viewer.videoDecoders(base: DarkoPair.mockDecoders, knownStockHost: true) // each dial asks
+        let second = queue.sync { DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: again) }
+        viewer.attach(engine: second.viewer, queue: queue)
+        try? await Task.sleep(for: .milliseconds(600))
+        queue.sync { second.start() }
+        await drainMain()
+        #expect(viewer.shouldHidePictureUntilExactKeyframe)
+        // The first connection's grace has ended by now: it must not reveal the second's picture.
+        try? await Task.sleep(for: .milliseconds(600))
+        await drainMain()
+        #expect(viewer.shouldHidePictureUntilExactKeyframe && !viewer.keyframeWaitTimedOut)
+        var shown = false
+        for _ in 0..<250 where !shown {
+            try? await Task.sleep(for: .milliseconds(20))
+            await drainMain()
+            shown = !viewer.shouldHidePictureUntilExactKeyframe
+        }
+        #expect(shown && viewer.keyframeWaitTimedOut, "its own grace still shows it, best effort")
+        viewer.detach()
     }
 }

@@ -89,9 +89,10 @@ struct HostDirectoryRulesTests {
         #expect(HostDirectoryRules.decide(local: nil, remote: old) == .insertRemote)
         #expect(HostDirectoryRules.merged(local: new, remote: old).name == "New")
         #expect(HostDirectoryRules.merged(local: old, remote: new).name == "New")
-        // A tie goes to the remote copy, so every device ends with the same record.
+        // A tie between two values goes to the same one on every device, whichever side holds it.
         let tie = studio(editedAt: t0, name: "Remote")
         #expect(HostDirectoryRules.merged(local: old, remote: tie).name == "Remote")
+        #expect(HostDirectoryRules.merged(local: tie, remote: old).name == "Remote")
     }
 
     @Test func mergeDirectories() {
@@ -109,9 +110,15 @@ struct HostDirectoryRulesTests {
         #expect(t.removed && t.addrs.isEmpty && t.prefs == .empty)
         #expect(t.recordName == r.recordName && t.fp == r.fp && t.name == "Studio")
         #expect(t.editedAt == t0 + 60)
-        // An older offline edit can't bring it back; a newer one can.
+        // A live copy from a device that never saw the removal can't bring it back, however new (M3 review F).
         #expect(HostDirectoryRules.decide(local: t, remote: studio(editedAt: t0 + 30)) == .keepLocal)
-        #expect(HostDirectoryRules.decide(local: t, remote: studio(editedAt: t0 + 90)) == .takeRemote)
+        #expect(HostDirectoryRules.decide(local: t, remote: studio(editedAt: t0 + 90)) == .keepLocal)
+        #expect(HostDirectoryRules.merged(local: studio(editedAt: t0 + 90), remote: t).removed)
+        // Adding it back on a device that held the tombstone does.
+        let back = HostDirectoryRules.edited(t, to: studio(editedAt: t0 + 90))
+        #expect(back?.removed == false && back?.effectiveStamps.restored == t0 + 90)
+        #expect(HostDirectoryRules.decide(local: t, remote: back!) == .takeRemote)
+        #expect(HostDirectoryRules.edited(t, to: studio(editedAt: t0 + 90), restoringRemoved: false) == nil)
     }
 
     @Test func tombstoneGarbageCollectionAfter30Days() {
@@ -152,9 +159,13 @@ struct HostDirectoryRulesTests {
     @Test func snapshotRules() {
         var s = HostDirectorySnapshot()
         let first = s.upsert(studio(editedAt: t0 + 10, name: "New"))
-        let stale = s.upsert(studio(editedAt: t0, name: "Stale")) // an older local edit loses too
-        #expect(first && !stale)
-        #expect(s.record(fingerprint: fpA)?.name == "New")
+        let same = s.upsert(studio(editedAt: t0 + 12, name: "New")) // says nothing new: untouched
+        #expect(first && !same)
+        #expect(s.record(fingerprint: fpA)?.editedAt == t0 + 10)
+        // A local edit takes effect even when this device's clock is behind the copy it edits.
+        let behind = s.upsert(studio(editedAt: t0, name: "Behind"))
+        #expect(behind && s.record(fingerprint: fpA)?.name == "Behind")
+        #expect(s.record(fingerprint: fpA)?.editedAt == t0 + 10.001)
         let older = s.receive(studio(editedAt: t0 + 5, name: "Older remote"))
         let newer = s.receive(studio(editedAt: t0 + 20, name: "Newer remote"))
         let other = s.receive(HostRecordV1(fp: fpB, name: "B", editedAt: t0))
@@ -188,7 +199,7 @@ struct LocalHostDirectoryTests {
         try dir.save(studio())
         try dir.save(HostRecordV1(fp: fpB, name: "Basement", addrs: [HostAddress(kind: .lan, host: "b.local")],
                                   editedAt: t0))
-        try dir.save(studio(editedAt: t0 - 1, name: "Stale")) // ignored, nothing written
+        try dir.save(studio(editedAt: t0 + 5)) // says nothing new: nothing written
         #expect(changes == 2)
 
         let reopened = try LocalHostDirectory(store: store)

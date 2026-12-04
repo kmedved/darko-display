@@ -425,6 +425,78 @@ import Testing
         #expect(elapsed >= .milliseconds(80) && elapsed < .seconds(2))
     }
 
+    // MARK: - A held relay goes stale (the Host drops an unused path 10 s after attaching it)
+
+    /// A relay pre-warm that numbers its sessions ("ice-1", "ice-2", …), each connecting after `after`; from session
+    /// `failFrom` on, it fails.
+    static func numberedPrewarm(_ made: Locked<Int>, after: Duration = .milliseconds(5),
+                                failFrom: Int = .max) -> @Sendable () async -> String? {
+        {
+            let n = made.mutate { $0 += 1; return $0 }
+            try? await Task.sleep(for: after)
+            return n < failFrom ? "ice-\(n)" : nil
+        }
+    }
+
+    @Test func aStaleHeldRelayIsDiscardedAndAFreshOneWins() async {
+        let log = Log(), made = Locked(0)
+        var racers = Self.racers(log, direct: [Self.lan.host: (false, .seconds(30))], relay: nil)
+        racers.prewarmRelay = Self.numberedPrewarm(made)
+        // ice-1 connects at 5 ms and waits for the 300 ms step: stale. With no age allowed at all, the fresh one
+        // still wins: a relay is refreshed once per selection, never in a loop.
+        let outcome = await ConnectionPathSelector.select(plan: [Self.address(Self.lan, budget: .milliseconds(300))],
+                                                          racers: racers, maxPrewarmAge: .zero)
+        guard case .relay(let relay) = outcome else {
+            Issue.record("expected ICE, got \(outcome)")
+            return
+        }
+        #expect(relay == "ice-2")
+        #expect(log.discardedRelays.get() == ["ice-1"], "the stale one ended with bye")
+        #expect(made.get() == 2)
+    }
+
+    @Test func aRelayWithinItsAgeWinsAsIs() async {
+        let log = Log(), made = Locked(0)
+        var racers = Self.racers(log, direct: [Self.lan.host: (false, .seconds(30))], relay: nil)
+        racers.prewarmRelay = Self.numberedPrewarm(made)
+        let outcome = await ConnectionPathSelector.select(plan: [Self.address(Self.lan, budget: .milliseconds(300))],
+                                                          racers: racers, maxPrewarmAge: .seconds(2))
+        guard case .relay(let relay) = outcome else {
+            Issue.record("expected ICE, got \(outcome)")
+            return
+        }
+        #expect(relay == "ice-1" && made.get() == 1 && log.discardedRelays.get().isEmpty)
+        #expect(ConnectionPathSelector.maxPrewarmAge == .seconds(6), "4 s of the Host's 10 s left for the handshake")
+    }
+
+    @Test func aFailedRefreshFailsTheSelection() async {
+        let log = Log(), made = Locked(0)
+        var racers = Self.racers(log, direct: [Self.lan.host: (false, .milliseconds(150))], relay: nil)
+        racers.prewarmRelay = Self.numberedPrewarm(made, failFrom: 2)
+        let outcome = await ConnectionPathSelector.select(plan: [Self.address(Self.lan, budget: .milliseconds(200))],
+                                                          racers: racers, maxPrewarmAge: .milliseconds(50))
+        guard case .failed = outcome else {
+            Issue.record("expected failure, got \(outcome)")
+            return
+        }
+        #expect(log.discardedRelays.get() == ["ice-1"], "never handed out stale")
+        #expect(made.get() == 2)
+    }
+
+    @Test func aDirectWinStillDiscardsAStaleRelayOnce() async {
+        let log = Log(), made = Locked(0)
+        var racers = Self.racers(log, direct: [Self.lan.host: (true, .milliseconds(200))], relay: nil)
+        racers.prewarmRelay = Self.numberedPrewarm(made)
+        let outcome = await ConnectionPathSelector.select(plan: [Self.address(Self.lan, budget: .milliseconds(500))],
+                                                          racers: racers, maxPrewarmAge: .zero)
+        guard case .direct(let address, _) = outcome else {
+            Issue.record("expected LAN, got \(outcome)")
+            return
+        }
+        #expect(address == Self.lan)
+        #expect(log.discardedRelays.get() == ["ice-1"] && made.get() == 1, "no refresh when a direct address wins")
+    }
+
     /// The M2 call shape still compiles and runs: no links, no addresses, no relay → nothing to dial.
     @Test @MainActor func makeControllerKeepsTheM2CallShape() async {
         let record = HostRecordV1(fp: String(repeating: "cd", count: 32), name: "Studio Mac", editedAt: Date())

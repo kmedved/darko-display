@@ -59,6 +59,8 @@ final class FakeMac: @MainActor WindowAaSystem {
     var emergency: (id: CGWindowID, frame: CGRect)?
     /// A busy app: the size write times out (kAXErrorCannotComplete) and nothing changes.
     var sizeTimesOut = false
+    /// A beach ball: the app answers no Accessibility call at all (reads give nothing, writes time out).
+    var busy = false
 
     init() {}
 
@@ -86,7 +88,7 @@ final class FakeMac: @MainActor WindowAaSystem {
 
     // MARK: WindowRestore.Access
 
-    func frame(_ w: CGWindowID) -> CGRect? { frameOf(w) }
+    func frame(_ w: CGWindowID) -> CGRect? { busy ? nil : frameOf(w) }
     func isFullScreen(_ w: CGWindowID) -> Bool { wins[w]?.fullScreen ?? false }
     func isListed(_ w: CGWindowID) -> Bool { frameOf(w) != nil }
 
@@ -100,6 +102,7 @@ final class FakeMac: @MainActor WindowAaSystem {
 
     func setPosition(_ w: CGWindowID, _ p: CGPoint) -> WindowRestore.Write {
         guard write("position \(w) \(Int(p.x)),\(Int(p.y))") else { return .refused(-25200) }
+        if busy { return .timedOut }
         guard let win = wins[w], !win.closed else { return .refused(-25202) }
         if win.fullScreen { return .refused(-25200) }
         wins[w]?.frame.origin = p
@@ -108,6 +111,7 @@ final class FakeMac: @MainActor WindowAaSystem {
 
     func setSize(_ w: CGWindowID, _ s: CGSize) -> WindowRestore.Write {
         guard write("size \(w) \(Int(s.width))×\(Int(s.height))") else { return .refused(-25200) }
+        if busy { return .timedOut }
         guard let win = wins[w], !win.closed else { return .refused(-25202) }
         if win.fullScreen || win.fixed { return .refused(-25200) }
         if sizeTimesOut { return .timedOut }
@@ -120,6 +124,7 @@ final class FakeMac: @MainActor WindowAaSystem {
     func put(_ w: CGWindowID, at f: CGRect) -> Bool {
         guard let win = wins[w], !win.closed else { return true }
         guard write("put \(w) \(WindowRestore.text(f))") else { return false }
+        if busy { return false }
         if win.fullScreen { return false }
         var frame = CGRect(origin: f.origin, size: win.fixed ? win.frame.size : takes(w, f.size))
         if !onSomeDisplay(frame), let main = displays[mainID] { frame.origin = WindowRestore.keep(frame, in: main.visible) }
@@ -135,7 +140,7 @@ final class FakeMac: @MainActor WindowAaSystem {
     func isScreenLocked() -> Bool { locked }
 
     func handle(for windowID: CGWindowID) -> CGWindowID? {
-        guard frameOf(windowID) != nil, !ambiguous.contains(windowID) else { return nil }
+        guard !busy, frameOf(windowID) != nil, !ambiguous.contains(windowID) else { return nil }
         return windowID
     }
 
@@ -145,7 +150,7 @@ final class FakeMac: @MainActor WindowAaSystem {
     }
 
     func onScreenWindows() -> [ListedWindow] { wins.keys.sorted().compactMap(listedWindow) }
-    func isSizeSettable(_ w: CGWindowID) -> Bool { !(wins[w]?.fixed ?? true) }
+    func isSizeSettable(_ w: CGWindowID) -> Bool { !busy && !(wins[w]?.fixed ?? true) }
 
     func identity(of w: CGWindowID) -> WindowIdentity {
         let win = wins[w]
@@ -162,6 +167,7 @@ final class FakeMac: @MainActor WindowAaSystem {
 
     func move(_ w: CGWindowID, to f: CGRect) -> WindowRestore.Write {
         guard write("move \(w) \(WindowRestore.text(f))") else { return .refused(-25200) }
+        if busy { return .timedOut }
         guard let win = wins[w], !win.closed else { return .refused(-25202) }
         if win.fullScreen { return .refused(-25200) }
         wins[w]?.frame.origin = f.origin

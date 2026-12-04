@@ -67,6 +67,19 @@ final class MacAutoUnlock {
         askIfWaiting()
     }
 
+    /// The session's packet path changed mid-session (an ICE pair re-selected, a relay took over): the relayed rule
+    /// follows it at once. Relayed: nothing is sent (a request still asking for Touch ID is refused when it passes,
+    /// and a waiting lock says why). Direct again: a lock still waiting is asked for now, and the relayed notice goes.
+    func pathChanged(_ path: AutoUnlockRules.Path) {
+        guard controller.path != path else { return }
+        controller.path = path
+        if path == .direct, controller.notice == AutoUnlockRules.notice(.relayPath, method: .current) {
+            controller.dismissNotice()
+        }
+        controller.tryAutoUnlock() // relayed: a waiting lock says why nothing is sent
+        askIfWaiting() // direct: Touch ID for a lock still waiting
+    }
+
     /// Upstream's `HOST_NOTICE` screen lock: a Host that doesn't follow it with `LOCK_STATE` can't auto-unlock.
     func screenLockNoticeArrived(locked: Bool) {
         controller.screenLockNoticeArrived(locked: locked)

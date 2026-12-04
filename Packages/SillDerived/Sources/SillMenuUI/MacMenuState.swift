@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) iOSClient/MacMenuState.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: public and Sendable; the source is the async MacMenuSource, so tokens, the waiting fetches and their keys, the choices awaiting answers, `expire` and `connectionReplaced` move out (MacMenuModel joins equal fetches and settles them; the glue owns tokens and the timeout), and `fetch` returns the request to make (`Fetch.ask`) or what the menu gets at once; a row carries its path ([Int]) and the app's PID instead of a string id; `receive` takes a MacMenuTop, and `content(for:version:)` turns a fetch's answer into a menu's content (rules 5, 7 and 10); `barMenuPath` is rule 11 by path. Pure: Foundation only, every platform.
+// Derived from Sill (github.com/Saffsanity/sill) iOSClient/MacMenuState.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: public and Sendable; the source is the async MacMenuSource, so tokens, the waiting fetches and their keys, the choices awaiting answers, `expire` and `connectionReplaced` move out (MacMenuModel joins equal fetches and settles them; the glue owns tokens and the timeout), and `fetch` returns the request to make (`Fetch.ask`) or what the menu gets at once; a row carries its path ([Int]) and the app's PID instead of a string id; `receive` takes a MacMenuTop and drops one older than the current version (RFC 1982 serial arithmetic: `accepts`), and `content(for:version:)` turns a fetch's answer into a menu's content (rules 5, 7 and 10); `barMenuPath` is rule 11 by path. Pure: Foundation only, every platform.
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
@@ -10,8 +10,12 @@ import Foundation
 /// The rules:
 /// 1. Nothing before the first top level: until one has arrived, for all this Viewer knows, the Host
 ///    is an older one. A menu opened then (only ever after a tear-down) is "Not connected.".
-/// 2. A top level replaces the one before. A new version settles every waiting fetch of another
-///    version with "The menus changed. Open the menu again." (MacMenuModel).
+/// 2. A top level replaces the one before, unless it is older: versions only move forward within a
+///    connection (serial-number arithmetic, RFC 1982, so a wrap past 2³² − 1 is still forward), and one
+///    behind the current one (a large top level on the bulk stream overtaken by a newer small one on the
+///    control stream) is dropped (`accepts`); the same version refreshes it (stale, its note). A new
+///    version settles every waiting fetch of another version with "The menus changed. Open the menu
+///    again." (MacMenuModel).
 /// 3. One fetch per menu: opening a menu whose fetch is waiting joins it (UIKit may ask a provider
 ///    more than once), and one request goes out (MacMenuModel). It carries the title the menu was
 ///    shown under: the Host reads the menu only while the item at its path still has that title.
@@ -144,8 +148,23 @@ public struct MacMenuState: Equatable, Sendable {
 
     // MARK: From the Host
 
-    /// A top level (rules 1 and 2). True when what the bar and the Menus button draw changed.
+    /// Whether `version` is newer than `current`, or the same, in serial-number arithmetic (RFC 1982):
+    /// forward by less than 2³¹, so 0 follows 2³² − 1. Exactly 2³¹ apart is behind.
+    public static func isCurrentOrNewer(_ version: UInt32, than current: UInt32) -> Bool {
+        Int32(bitPattern: version &- current) >= 0
+    }
+
+    /// Whether a top level would be taken (rule 2): the first one, the same version (a refresh), or a newer
+    /// one; never one older than the current version.
+    public func accepts(_ m: MacMenuTop) -> Bool {
+        guard let current = version else { return true }
+        return Self.isCurrentOrNewer(m.version, than: current)
+    }
+
+    /// A top level (rules 1 and 2). True when what the bar and the Menus button draw changed; one older
+    /// than the current version (`accepts`) is dropped and changes nothing.
     public mutating func receive(_ m: MacMenuTop) -> Bool {
+        guard accepts(m) else { return false }
         let before = top
         version = m.version
         appPID = m.appPID

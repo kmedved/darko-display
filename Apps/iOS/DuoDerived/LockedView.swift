@@ -36,9 +36,11 @@ struct LockedView: View {
                         Task { await lock.unlock() }
                     } label: {
                         HStack(spacing: 8) {
-                            if lock.busy { ProgressView().tint(.white) }
-                            // White on the accent fill, forced so the system never picks a dark label.
-                            Text(method.unlockButton).foregroundStyle(.white)
+                            if lock.busy { ProgressView() }
+                            // White on the accent fill, forced so the system never picks a dark label. Busy, the
+                            // button is disabled and its fill grey: the system's own label colour reads there (Carbon
+                            // Tier 3), white would not.
+                            Text(method.unlockButton).foregroundStyle(lock.busy ? Color.primary : Color.white)
                         }
                         .frame(minWidth: 220, minHeight: KeyLook.minTouch)
                     }

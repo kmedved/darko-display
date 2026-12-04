@@ -9,9 +9,13 @@
 // - It stops when the window's scene comes back in front (and again 0.5 s after a start that found it in front), when
 //   the device locks, after a 10-minute pause, at App Lock's lease (`backgroundedAt + relock − 1 s`), when App Lock
 //   locks and when the session ends. Every App Lock or device-lock ending erases the PiP window at once
-//   (`PiPFrameFeeder.flushAndRemoveImage()`), and the restore to the app locks first when App Lock is due.
+//   (`PiPFrameFeeder.flushAndRemoveImage()`), and the restore to the app locks first when App Lock is due: AVKit
+//   hears back only once the renderer has taken the picture away (`flushAndRemoveImage() async`).
 // - The audio session is held (`PictureInPictureHold`) only while offered in the foreground, for the start's settle
 //   after leaving it, and while Picture in Picture shows.
+// - Carbon Tier 1: the session covering the picture (the Mac's screen locked by HOST_NOTICE, LOCK_STATE or the
+//   curtain's lock; a notice; the window picker) stops an active Picture in Picture and erases its window at once, as
+//   the device locking does, and the feeder refuses every frame until it is uncovered.
 import AVFoundation
 import AVKit
 import DarkoAudioPlayout
@@ -133,6 +137,10 @@ final class DarkoPictureInPicture: NSObject {
     private var appLocked = false
     /// The device locked (protected data went away): fed again once the scene is back in front.
     private var deviceLocked = false
+    /// The session covers the picture (`Conditions.covered`): nothing is fed until it is uncovered.
+    private(set) var covered = false
+    /// Frames are refused: App Lock is locked or the session covers the picture.
+    private var feederLocked: Bool { appLocked || covered }
     #if DEBUG
     private var debugStartScheduled = false
     #endif
@@ -176,7 +184,7 @@ final class DarkoPictureInPicture: NSObject {
     func attach(canvas: PiPCanvas) {
         self.canvas = canvas
         feeder = canvas.pipFeeder()
-        feeder?.setLocked(appLocked)
+        feeder?.setLocked(feederLocked)
         sceneChanged(canvas.pipScene)
         refresh()
     }
@@ -194,7 +202,7 @@ final class DarkoPictureInPicture: NSObject {
     /// Tests: a feeder with an injected renderer, no canvas.
     func attach(feeder: PiPFrameFeeder) {
         self.feeder = feeder
-        feeder.setLocked(appLocked)
+        feeder.setLocked(feederLocked)
     }
 
     /// The canvas moved to another window scene (or out of one).
@@ -221,6 +229,7 @@ final class DarkoPictureInPicture: NSObject {
     /// Look again at whether this window is offered (the session, the setting or App Lock changed).
     func refresh() {
         let c = conditions()
+        coverChanged(c.covered)
         let lock = appLock()
         let appLockOK = !appLocked && !lock.locked
             && PiPPolicy.allowedByAppLock(required: lock.required, relockSeconds: lock.relockSeconds)
@@ -229,6 +238,21 @@ final class DarkoPictureInPicture: NSObject {
                                         covered: c.covered, appLockOK: appLockOK)
         qualifies = session.qualifies && (canvas != nil || feeder != nil)
         hub.recompute()
+    }
+
+    /// The session covered the picture (the Mac's screen locked, a notice, the window picker) or uncovered it.
+    /// Covering stops an active Picture in Picture and erases its window at once (a device-lock ending: the picture
+    /// behind it must never show), and the feeder refuses frames until it is uncovered.
+    private func coverChanged(_ now: Bool) {
+        guard now != covered else { return }
+        covered = now
+        feeder?.setLocked(feederLocked)
+        guard now else { return }
+        erase()
+        if state.active {
+            Self.log.info("pip: covered by the session")
+            perform(lifecycle.ending(.deviceLocked))
+        }
     }
 
     /// The window's scene became foreground-active (`didActivate`) or left (`willDeactivate`).
@@ -269,7 +293,7 @@ final class DarkoPictureInPicture: NSObject {
     /// before anything else.
     func setAppLocked(_ locked: Bool) {
         appLocked = locked
-        feeder?.setLocked(locked)
+        feeder?.setLocked(feederLocked)
         if locked {
             feeder?.flushAndRemoveImage()
             end(.appLockLocked)
@@ -329,15 +353,23 @@ final class DarkoPictureInPicture: NSObject {
         changed(from: old)
     }
 
-    /// AVKit's restore (the PiP window's return button): with App Lock due, lock and erase before AVKit animates
-    /// the picture back into the app. Answers what to tell AVKit.
-    func restoreUserInterface() -> Bool {
+    /// AVKit's restore (the PiP window's return button), answered through `completion`. With App Lock due (or locked)
+    /// the app locks and the feeder refuses every frame before this returns; AVKit is answered only once the renderer
+    /// has taken the picture away, so it never animates a desktop frame back into the locked app. Otherwise at once.
+    func restoreUserInterface(completion: @escaping @MainActor (Bool) -> Void) {
         let lock = appLock()
-        if lock.due || lock.locked {
-            lockApp()
-            setAppLocked(true)
+        guard lock.due || lock.locked else {
+            completion(true)
+            return
         }
-        return true
+        lockApp()
+        feeder?.setLocked(true)
+        setAppLocked(true)
+        let feeder = feeder
+        Task { @MainActor in
+            await feeder?.flushAndRemoveImage()
+            completion(true)
+        }
     }
 
     /// The pause or lease timer.
@@ -488,7 +520,7 @@ final class DarkoPictureInPicture: NSObject {
 
 /// AVKit's completion handlers, called back on main.
 private struct PiPCompletion: @unchecked Sendable {
-    let call: () -> Void
+    let call: (Bool) -> Void
 }
 
 extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
@@ -514,9 +546,9 @@ extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
         _ c: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        // Locked and erased (when App Lock is due) before AVKit hears back.
-        let answer = MainActor.assumeIsolated { restoreUserInterface() }
-        completionHandler(answer)
+        // Locked at once and erased (when App Lock is due) before AVKit hears back.
+        let done = PiPCompletion(call: completionHandler)
+        MainActor.assumeIsolated { restoreUserInterface { done.call($0) } }
     }
 }
 

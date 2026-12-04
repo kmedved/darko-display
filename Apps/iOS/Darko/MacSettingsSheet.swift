@@ -43,7 +43,7 @@ struct MacSettingsSheet: View {
                 }
                 AutoUnlockSection(fingerprint: record.fp, hostName: record.name, vault: model.vault,
                                   defaults: model.settingsDefaults, appLockOn: model.appLockOn(),
-                                  changed: { model.autoUnlockSettingChanged() })
+                                  appLocked: model.locked, changed: { model.autoUnlockSettingChanged() })
                 Section {
                     Toggle("Curtain this Mac’s screen while I’m connected", isOn: Binding(get: { curtainOnConnect },
                                                                                        set: { on in

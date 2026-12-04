@@ -209,6 +209,7 @@ struct WindowAaResizerInPlaceTests {
         _ = await resizer.apply(aa(150))
         mac.locked = true
         #expect(resizer.restoreAll().map(\.status) == [.pending])
+        resizer.store.releaseLock()                              // the Host has quit: its process lets the lock go
         let next = WindowLedgerStore(url: resizer.store.url, now: { Date(timeIntervalSince1970: 1_800_000_000) })
         mac.locked = false
         let relaunched = WindowAaResizer(system: mac, store: next)
@@ -348,6 +349,40 @@ struct WindowAaResizerStageTests {
         mac.locked = false
         let unlocked = resizer.screenLockChanged(locked: false)
         #expect(unlocked.map(\.status) == [.off] && mac.frameOf(7) == home && resizer.store.isEmpty)
+    }
+
+    @Test("the cursor on the stage display: warped home as the window goes back, onWarp just before")
+    func cursorWarpedHome() async throws {
+        let (mac, provider, resizer) = await staging()
+        resizer.onWarp = { mac.calls.append("onWarp") }
+        _ = await resizer.apply(aa(150))
+        let display = try #require(provider.made.first)
+        let stage = mac.displayBounds(display.displayID)
+        mac.cursor = CGPoint(x: stage.midX, y: stage.midY)               // the device drove it there
+        _ = await resizer.apply(off)
+        let warp = try #require(mac.calls.firstIndex(of: "warp 700,400"), "back where it was before the stage")
+        #expect(mac.calls.firstIndex(of: "onWarp") == warp - 1)
+        #expect(mac.cursor == CGPoint(x: 700, y: 400) && provider.removed.count == 1)
+    }
+
+    @Test("the cursor on the stage display while locked or off the console: never warped, no onWarp")
+    func cursorNotWarpedLocked() async throws {
+        for windowServerLocked in [false, true] {
+            let (mac, provider, resizer) = await staging()
+            var warps = 0
+            resizer.onWarp = { warps += 1 }
+            _ = await resizer.apply(aa(150))
+            let display = try #require(provider.made.first)
+            let stage = mac.displayBounds(display.displayID)
+            let onStage = CGPoint(x: stage.midX, y: stage.midY)
+            mac.cursor = onStage
+            mac.locked = windowServerLocked                                  // false: off the console, as the monitor says
+            resizer.screenLockChanged(locked: true)
+            _ = await resizer.captureTargetChanged(windowID: 0)
+            await resizer.stage?.waitForAfterLook()
+            #expect(resizer.stage?.stagedWindowID == nil && provider.removed.count == 1, "the window left the stage")
+            #expect(!mac.calls.contains { $0.hasPrefix("warp") } && warps == 0 && mac.cursor == onStage)
+        }
     }
 
     @Test("staged, pending after a lock, then Aa in place: off the stage in the file too")

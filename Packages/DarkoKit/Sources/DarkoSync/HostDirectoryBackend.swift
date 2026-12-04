@@ -9,14 +9,23 @@ public protocol HostDirectoryBackend: AnyObject {
     /// Hosts to show (no tombstones), in display order.
     var hosts: [HostRecordV1] { get }
     func record(fingerprint: String) -> HostRecordV1?
-    /// Saves a local edit (newest `editedAt` wins; an older edit than the one held is ignored).
+    /// Saves a local edit: the fields it changes (per-field merge; nothing written when it changes nothing). Over a
+    /// removed Host, adds it back.
     func save(_ record: HostRecordV1) throws
+    /// `save(_:)`, with `restoringRemoved` false for a save that must never undo a removal (a connect's bookkeeping):
+    /// over a tombstone it does nothing.
+    func save(_ record: HostRecordV1, restoringRemoved: Bool) throws
     /// Removes a Host from every device (a tombstone).
     func remove(fingerprint: String, at time: Date) throws
     /// Called on the main actor after the directory changed (a local save or a synced change).
     var onChange: (() -> Void)? { get set }
     /// Start syncing (no-op for a local directory).
     func start() async
+}
+
+extension HostDirectoryBackend {
+    /// For a backend that doesn't tell the two apart: a plain save.
+    public func save(_ record: HostRecordV1, restoringRemoved: Bool) throws { try save(record) }
 }
 
 /// The on-disk form: the directory's records plus, for the CloudKit backend, the sync engine's state and record
@@ -111,7 +120,11 @@ public final class LocalHostDirectory: HostDirectoryBackend {
     }
 
     public func save(_ record: HostRecordV1) throws {
-        guard snapshot.upsert(record) else { return }
+        try save(record, restoringRemoved: true)
+    }
+
+    public func save(_ record: HostRecordV1, restoringRemoved: Bool) throws {
+        guard snapshot.upsert(record, restoringRemoved: restoringRemoved) else { return }
         try persist()
     }
 

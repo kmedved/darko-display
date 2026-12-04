@@ -27,7 +27,7 @@ describe("challenge", () => {
     expect(atob(ca.nonce)).toHaveLength(32);
     expect(h.challenge(b).nonce).not.toBe(ca.nonce);
     expect(h.atts.get(a)).toMatchObject({ id: a, room: h.room, nonce: ca.nonce, exp: ca.exp, at: h.now });
-    expect(h.alarms).toEqual([h.now + 10_000, h.now + 10_000]);
+    expect(h.alarms).toEqual([h.now + LIMITS.authDeadlineMs, h.now + LIMITS.authDeadlineMs]);
   });
 });
 
@@ -305,16 +305,23 @@ describe("viewer join", () => {
     expect([...h.store.keys()]).toEqual(["allow"]); // no rate-limit row for strangers
   });
 
-  it("with the host offline: host-offline, close, zero mints", async () => {
+  it("with the host offline: an allowlisted viewer hears host-offline, nothing is minted", async () => {
+    const host = await h.host(hostKey, allowAB());
+    await h.disconnect(host); // the stored allowlist outlives the host's socket
     const v = await h.viewer(alice);
     expect(h.msgs(v).map((m) => m.t)).toEqual(["challenge", "host-offline"]);
     expect(h.closed.get(v)).toEqual({ code: CloseCode.hostOffline, reason: "host-offline" });
+    expect(h.cf.calls).toHaveLength(0);
+  });
 
-    const host = await h.host(hostKey, allowAB());
-    await h.disconnect(host);
-    const v2 = await h.viewer(alice);
-    expect(h.last(v2)).toEqual({ t: "host-offline" });
-    expect(h.closed.get(v2)?.code).toBe(CloseCode.hostOffline);
+  it("the allowlist is checked before presence: a stranger never learns whether the host is online", async () => {
+    const offline = await h.viewer(mallory); // no host, no allowlist yet
+    await h.host(hostKey, allowAB());
+    const online = await h.viewer(mallory);
+    for (const v of [offline, online]) {
+      expect(h.last(v)).toEqual({ t: "error", code: "not-allowed" });
+      expect(h.closed.get(v)).toEqual({ code: CloseCode.forbidden, reason: "not-allowed" });
+    }
     expect(h.cf.calls).toHaveLength(0);
   });
 
@@ -668,13 +675,15 @@ describe("TURN revocation follows intent, not sockets", () => {
 });
 
 describe("unauthenticated sockets", () => {
-  it("at most 8 pending per room; the 9th is refused with 1013", () => {
+  it("at most 8 pending per room; a 9th is admitted and the oldest closed with 1013", () => {
     const ids = Array.from({ length: LIMITS.maxPending }, () => h.connect());
     expect(ids.every((id) => !h.closed.has(id))).toBe(true);
-    expect(h.core.hasCapacity()).toBe(false);
-    expect(h.core.accept("ninth")).toBe(false);
-    expect(h.closed.get("ninth")).toEqual({ code: CloseCode.tryAgain, reason: "too-many-pending" });
-    expect(h.msgs("ninth")).toHaveLength(0);
+    h.core.accept("ninth");
+    expect(h.closed.get(ids[0]!)).toEqual({ code: CloseCode.tryAgain, reason: "too-many-pending" });
+    expect(h.last(ids[0]!)).toEqual({ t: "error", code: "too-many-pending" });
+    expect(ids.slice(1).every((id) => h.isOpen(id))).toBe(true);
+    expect(h.of("ninth", "challenge")).toHaveLength(1);
+    expect(h.core.pendingCount()).toBe(LIMITS.maxPending);
   });
 
   it("authenticated sockets don't count as pending", async () => {
@@ -685,42 +694,42 @@ describe("unauthenticated sockets", () => {
     expect(h.core.hostId()).toBeDefined();
   });
 
-  it("are closed 4408 by the 10 s sweep, which frees the slots", async () => {
+  it("are closed 4408 by the 3 s sweep", async () => {
+    expect(LIMITS.authDeadlineMs).toBe(3_000);
     const host = await h.host(hostKey); // authenticated in time: survives the sweep
     const t0 = h.now;
     const ids = Array.from({ length: LIMITS.maxPending }, () => h.connect());
-    h.now = t0 + 9_999;
+    h.now = t0 + 2_999;
     h.core.sweepExpired();
     expect(ids.some((id) => h.closed.has(id))).toBe(false);
-    expect(h.alarms.at(-1)).toBe(t0 + 10_000);
+    expect(h.alarms.at(-1)).toBe(t0 + 3_000);
 
-    h.now = t0 + 10_000;
+    h.now = t0 + 3_000;
     h.core.sweepExpired();
     for (const id of ids) {
       expect(h.closed.get(id)).toEqual({ code: CloseCode.authTimeout, reason: "auth-timeout" });
       expect(h.last(id)).toEqual({ t: "error", code: "auth-timeout" });
     }
     expect(h.isOpen(host)).toBe(true);
-    expect(h.core.hasCapacity()).toBe(true);
-    expect(h.core.accept("fresh")).toBe(true);
+    expect(h.core.pendingCount()).toBe(0);
   });
 
-  it("accept sweeps expired sockets before applying the cap", () => {
-    for (let i = 0; i < LIMITS.maxPending; i++) h.connect();
-    h.now += 10_000;
-    expect(h.core.hasCapacity()).toBe(true);
-    expect(h.core.accept("late")).toBe(true);
+  it("accept sweeps expired sockets before evicting anyone", () => {
+    const ids = Array.from({ length: LIMITS.maxPending }, () => h.connect());
+    h.now += LIMITS.authDeadlineMs;
+    h.core.accept("late");
+    expect(ids.every((id) => h.closed.get(id)?.code === CloseCode.authTimeout)).toBe(true);
     expect(h.core.pendingCount()).toBe(1);
   });
 
   it("re-arms the alarm for the next pending deadline", () => {
     const t0 = h.now;
     h.connect();
-    h.now = t0 + 4_000;
+    h.now = t0 + 1_000;
     h.connect();
-    h.now = t0 + 10_000;
+    h.now = t0 + 3_000;
     h.core.sweepExpired();
-    expect(h.alarms.at(-1)).toBe(t0 + 14_000);
+    expect(h.alarms.at(-1)).toBe(t0 + 4_000);
   });
 });
 
@@ -767,9 +776,10 @@ describe("hibernation", () => {
   it("a hibernated pending socket still times out at its original deadline", async () => {
     const id = h.connect();
     const t0 = h.now;
-    h.now += 5_000;
+    h.now += 1_000;
     await h.hibernate();
-    h.now = t0 + 10_000;
+    expect(h.isOpen(id)).toBe(true);
+    h.now = t0 + LIMITS.authDeadlineMs;
     h.core.sweepExpired();
     expect(h.closed.get(id)?.code).toBe(CloseCode.authTimeout);
   });

@@ -6,8 +6,9 @@
 // those tests run in whatever pose the simulator is in (folded: the cover).
 // M3: the Mac's menus with no Mac (`--darko-fake-menus`: three menus, a nested submenu, a disabled item, a 500-item
 // menu with more on the Mac, a press recorded as the Menus button's value), the iPad menu bar's build with them
-// (`-DarkoMenuDump 1` shows its line, `darko.menuDump`; skipped on iPhone), and Picture in Picture's switch in Settings
-// (`-DarkoPiPSupported 1` for a simulator that says it can't).
+// (`-DarkoMenuDump 1` shows its line, `darko.menuDump`; skipped on iPhone), Picture in Picture's switch in Settings
+// (`-DarkoPiPSupported 1` for a simulator that says it can't), and a Recent chip's context menu opening without the
+// iOS 27.2 abort that interactive glass under a menu causes (`--darko-fake-recents`).
 import XCTest
 
 final class DarkoDisplayUITests: XCTestCase {
@@ -214,6 +215,42 @@ final class DarkoDisplayUITests: XCTestCase {
         waitForExpectations(timeout: 5)
         // Leave it off for the next run (the default).
         if toggle.value as? String == "1" { flip(toggle) }
+    }
+
+    /// A Recent chip's context menu opens and closes with the app still up. On iOS 27.2, interactive glass (what
+    /// `.buttonStyle(.glass)` draws) under a `.contextMenu` aborts the app as the menu opens ("UICollectionView
+    /// dataSource is not set"); the chip is a plain button on non-interactive glass. Closed without removing anything,
+    /// so the fake's address is never saved.
+    @MainActor
+    func testRecentChipContextMenu() throws {
+        let address = "192.0.2.77"
+        let app = launch(["-DarkoLayout", "400x600", "--darko-fake-recents", address])
+        // DirectLinks adds "Search Nearby" 3 s after the window opens when no Mac answers on LAN; wait for the
+        // layout to settle so it doesn't push the Recent chip off screen mid-press.
+        _ = app.buttons["Search Nearby"].waitForExistence(timeout: 5)
+        let chip = app.buttons["darko.recent.\(address)"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 10), "no Recent chip")
+        // Short drags of the connect screen until the whole chip is inside the 400×600 harness (XCUITest's
+        // `isHittable` checks against the full window, so a chip clipped by the harness bottom still reports true).
+        let harness = app.otherElements["darko.harness"]
+        var drags = 0
+        while (!chip.isHittable || (harness.exists && chip.frame.maxY > harness.frame.maxY - 24)), drags < 6 {
+            let start = app.scrollViews.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -150)))
+            drags += 1
+        }
+        XCTAssertTrue(chip.isHittable, "the Recent chip stayed off screen")
+
+        chip.press(forDuration: 1)
+        let remove = menuRow(app, "Remove from Recents")
+        XCTAssertTrue(remove.waitForExistence(timeout: 3), "no context menu")
+        XCTAssertEqual(app.state, .runningForeground, "the app went as the menu opened")
+
+        // Outside the menu: it closes and the chip stays.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 3), "the menu didn't close")
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(chip.exists, "the chip went without being removed")
     }
 
     /// A row of a menu by its title. iOS reads a row's subtitle (the Mac's shortcut) after its title:

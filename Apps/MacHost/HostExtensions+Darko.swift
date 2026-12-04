@@ -33,11 +33,20 @@ final class DarkoHostExtension: HostExtension {
 
     func hostDidLaunch(_ controller: HostController) {
         let log: @MainActor (String) -> Void = { [weak controller] line in controller?.onStatus(line) }
+        // The connected peer's plain input is admitted (no View Only key, a session loaded): Glass Act's live verdict,
+        // which an approval change can turn mid-session (`setViewerViewOnly`). Fails closed without the controller.
+        let peerHasControl: @MainActor () -> Bool = { [weak controller] in
+            guard let controller else { return false }
+            return controller.agentAccess.admit(agentInput: false) == nil
+        }
         // First, before anything can move a window: what a crash left moved goes back (the ledger), then Quit and
         // the signals put every window back. The stage display is Glass Act's `VirtualDisplay`, never mirrored. Both
-        // lift the Privacy Curtain before anything else (synchronous: the screen is lit whatever the restore does).
+        // lift the Privacy Curtain before anything else (synchronous: the screen is lit whatever the restore does),
+        // with "Lock This Mac When the Curtain Lifts" locking this Mac first (`HostCurtain.liftNow`), so SIGTERM, SIGINT,
+        // SIGHUP and Quit never bare an unlocked Mac. A View Only key sizes no window.
         let windowAa = HostWindowAa(log: log)
         windowAa.recoverAndArmShutdown(beforeRestore: { [curtain] in curtain.liftNow() })
+        windowAa.mayResize = peerHasControl
         self.windowAa = windowAa
 
         // The first AAC-ELD encoder of a process loads the codec: 13–53 ms, but 1.9–3.3 s on a loaded Mac. In the
@@ -48,14 +57,17 @@ final class DarkoHostExtension: HostExtension {
         }
 
         // Sound stops while the screen is locked and follows the wanted source again at the unlock; `LOCK_STATE`
-        // follows it; per-window Aa retries a way back that a lock held up; the menu mirror answers `locked`; the
-        // curtain's rule reads the lock (an unlock by someone at this Mac lifts it).
+        // follows it; per-window Aa retries a way back that a lock held up; the menu mirror answers `locked`. The
+        // curtain's rule reads the monitor's own three states (`ScreenLockState`: locked and off console told apart,
+        // from the session dictionary; an unlock by someone at this Mac lifts it), at every change of any of them.
         let monitor = ScreenLockMonitor()
-        monitor.onChange = { [bridge, weak windowAa, menuBar, curtain] locked in
+        monitor.onChange = { [bridge, weak windowAa, menuBar] locked in
             bridge.screenLockChanged(locked)
             windowAa?.screenLockChanged(locked)
             menuBar.screenLockChanged(locked)
-            curtain.screenLockChanged(locked)
+        }
+        monitor.onStateChange = { [weak curtain] lockState in
+            curtain?.screenLockChanged(lockState)
         }
         monitor.start()
         if monitor.isLocked {
@@ -67,15 +79,35 @@ final class DarkoHostExtension: HostExtension {
         // The M3 extras. The mirror and the curtain read the lock now (and from the monitor after); Direct Wireless
         // advertises when its setting is on (the key is loaded by now: `HostController.loadIdentity`).
         // Live View Only check for Mac Menu Bar (mirrors Auto-Unlock & Curtain): fails closed if controller is gone.
-        darko.isPeerViewOnly = { [weak controller] _ in
-            guard let controller else { return true }
-            return controller.agentAccess.admit(agentInput: false) != nil
-        }
-        menuBar.start(controls: controller, darko: darko, locked: monitor.isLocked, log: log)
-        curtain.start(controller: controller, darko: darko, locked: monitor.isLocked,
+        darko.isPeerViewOnly = { _ in !peerHasControl() }
+        menuBar.start(controls: controller, darko: darko, locked: monitor.isLocked, peerMayUseMenus: peerHasControl,
+                      log: log)
+        curtain.start(controller: controller, darko: darko, lockState: monitor.state,
                       stageDisplayID: { [weak windowAa] in windowAa?.stageBridge.current?.displayID }, log: log)
         direct.start(controller: controller)
         bridge.attach(direct: direct, menuBar: menuBar, curtain: curtain)
+
+        // Glass Act's hooks for the curtain. The Viewer's input at the lock screen (its password typed by hand
+        // included, which loginwindow's Secure Event Input hides from the curtain's tap): the unlock that follows is
+        // the Viewer's, so it never reads as someone here taking the Mac back (Glass Act never tells a pointer move;
+        // the curtain's own tap counts only keys). A reconcile of Glass Act's own that
+        // can't leave the curtain out any more: the curtain hears it as a refusal instead of streaming black.
+        controller.onRemoteInputWhileLocked = { [weak curtain] in curtain?.remoteInputAtLockScreen() }
+        controller.onCaptureExclusionLost = { [weak curtain] in curtain?.captureExclusionLost() }
+        // Per-window Aa's stage warping the cursor home: the curtain takes the moves that follow as the Host's own.
+        windowAa.resizer.onWarp = { [weak curtain] in curtain?.hostWarpedCursor() }
+
+        // View Only mid-session (an approval switched at this Mac, `setViewerViewOnly`): Glass Act's observer runs
+        // after every approvals change (a last-seen note too); while a session is up and its plain input is no
+        // longer admitted, the curtain refuses (`notAllowed`; its session's end still lifts by its rule), the menu
+        // mirror lets go of its subscription, and per-window Aa puts back what it sized. Each does nothing when it
+        // has nothing of the peer's (a key View Only from the start), so the observer firing again changes nothing.
+        controller.addApprovalsObserver { [bridge, weak windowAa, menuBar, curtain] in
+            guard bridge.inSession, !peerHasControl() else { return }
+            curtain.peerDemotedToViewOnly()
+            menuBar.peerDemotedToViewOnly()
+            windowAa?.peerDemotedToViewOnly()
+        }
 
         // A wake: input from before the sleep is never injected after it (a new lease generation).
         workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
@@ -109,7 +141,8 @@ final class DarkoHostExtension: HostExtension {
         ) { [bridge] _ in
             DispatchQueue.main.async { bridge.bandwidthSettingChanged() }
         })
-        // Quit: the curtain lifts first, synchronously, whichever observer runs first (per-window Aa's lifts it too).
+        // Quit: the curtain lifts first, synchronously, whichever observer runs first (per-window Aa's lifts it too),
+        // this Mac locked before it with Lock on Lift (only the first call locks).
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in

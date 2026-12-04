@@ -87,23 +87,41 @@ public struct SignalingReconnectPolicy: Equatable, Sendable {
     public var maxDelay: Double
     /// Up to this fraction of each delay is taken off at random, so a fleet of Hosts doesn't reconnect in step.
     public var jitter: Double
+    /// The waits (s) after consecutive closes that retrying can't fix (`fatalCloseCodes`), the last one repeating,
+    /// each at most `maxDelay`. The Worker's `ready` doesn't reset them (a Host whose `allow` is too big hears `ready`
+    /// on every socket before the 1009); a socket that ends any other way does.
+    public var fatalDelays: [Double]
 
-    public init(enabled: Bool, initialDelay: Double = 1, maxDelay: Double = 60, jitter: Double = 0.25) {
+    public init(enabled: Bool, initialDelay: Double = 1, maxDelay: Double = 60, jitter: Double = 0.25,
+                fatalDelays: [Double] = [5, 10, 30, 60]) {
         self.enabled = enabled
         self.initialDelay = initialDelay
         self.maxDelay = maxDelay
         self.jitter = jitter
+        self.fatalDelays = fatalDelays
     }
+
+    /// The Worker's closes that say this client is wrong, not the network: 1009 (a frame over its limit), 4400 (a
+    /// malformed or out-of-order message), 4403 (a key not enrolled or not allowlisted, or another key's room).
+    /// The same socket would get the same answer a second later, so these back off on `fatalDelays`.
+    public static let fatalCloseCodes: Set<Int> = [1009, 4400, 4403]
 
     /// A Viewer: a new socket would be a new session (a new `sid`, new TURN credentials), so it never reconnects.
     public static let never = SignalingReconnectPolicy(enabled: false)
-    /// The Host: always reachable for new viewers, 1 s → 60 s with jitter.
+    /// The Host: always reachable for new viewers, 1 s → 60 s with jitter; 5 s → 10 s → 30 s → 60 s after a close
+    /// the Worker means as final (`fatalCloseCodes`).
     public static let backoff = SignalingReconnectPolicy(enabled: true)
 
     /// The wait before retry `attempt` (0 = the first after a drop). `random` in 0..<1.
     public func delay(attempt: Int, random: Double) -> Double {
         let base = min(maxDelay, initialDelay * pow(2, Double(min(max(attempt, 0), 30))))
         return base * (1 - jitter * min(max(random, 0), 1))
+    }
+
+    /// The wait after fatal close `attempt` (0 = the first of a run; `fatalCloseCodes`). `random` in 0..<1.
+    public func fatalDelay(attempt: Int, random: Double) -> Double {
+        let scheduled = fatalDelays.isEmpty ? maxDelay : fatalDelays[min(max(attempt, 0), fatalDelays.count - 1)]
+        return min(maxDelay, scheduled) * (1 - jitter * min(max(random, 0), 1))
     }
 }
 
@@ -148,11 +166,15 @@ public actor SignalingClient {
     private var started = false
     private var stopped = false
     private var attempt = 0
+    /// Consecutive fatal closes (`SignalingReconnectPolicy.fatalCloseCodes`).
+    private var fatalAttempt = 0
+    /// The wait between sockets; tests record it instead.
+    private var reconnectSleep: @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
 
     /// - Parameters:
     ///   - baseURL: the Worker, `wss://…` (`RelayDefaults.signalingBaseURL`).
     ///   - room: `RelayRoom.id(…)`; signed into the hello.
-    ///   - deviceName: `hello.dev` (≤ 64 characters).
+    ///   - deviceName: `hello.dev` (cut to 64 UTF-8 bytes: `SignalingMessage.Hello.deviceField`).
     public init(baseURL: URL, room: String, role: RelayRole, signer: any RelaySigning, deviceName: String = "",
                 reconnect: SignalingReconnectPolicy = .never, pingInterval: Duration = .seconds(25),
                 connector: @escaping SignalingConnector = URLSessionSignalingTransport.connector,
@@ -188,12 +210,22 @@ public actor SignalingClient {
         outboxSink.yield(.text(text))
     }
 
-    /// Sends everything posted so far, then closes for good (a final `bye` reaches the Worker).
+    /// Sends everything posted so far, then closes for good (a final `bye` reaches the Worker). Safe from a
+    /// `deinit` and before `start()`: a client that never started has no socket to flush, so it just stops (its
+    /// `events` finish and a later `start()` does nothing). Use this, not `stop()`, to end a session whose `bye`
+    /// may still be queued: `stop()` closes the socket and drops the outbox.
     public nonisolated func finish() {
         outboxSink.yield(.finish)
+        Task { await self.stopIfNeverStarted() }
     }
 
-    /// Closes now, for good.
+    /// `finish()`'s other half: once started, the outbox drain reaches the `.finish` and stops after flushing.
+    private func stopIfNeverStarted() {
+        guard !started else { return }
+        stop()
+    }
+
+    /// Closes now, for good. Anything still queued — a `bye` included — is dropped: see `finish()`.
     public func stop() {
         guard !stopped else { return }
         stopped = true
@@ -211,17 +243,30 @@ public actor SignalingClient {
         opening?.close()
     }
 
+    /// Tests: replaces the wait between sockets (set before `start()`).
+    func setReconnectSleep(_ sleep: @escaping @Sendable (Duration) async -> Void) {
+        reconnectSleep = sleep
+    }
+
     // MARK: - Connection loop
 
     private func run() async {
         while !stopped, !Task.isCancelled {
-            let reason = await connectOnce()
+            let end = await connectOnce()
             let again = policy.enabled && !stopped && !Task.isCancelled
-            eventSink.yield(.closed(reason: reason, willReconnect: again))
+            eventSink.yield(.closed(reason: end.reason, willReconnect: again))
             guard again else { break }
-            let wait = policy.delay(attempt: attempt, random: Double.random(in: 0..<1))
-            attempt += 1
-            try? await Task.sleep(for: .seconds(wait))
+            let wait: Double
+            if let code = end.code, SignalingReconnectPolicy.fatalCloseCodes.contains(code) {
+                // The Worker refused this client: once a second, forever, would only hammer it.
+                wait = policy.fatalDelay(attempt: fatalAttempt, random: Double.random(in: 0..<1))
+                fatalAttempt += 1
+            } else {
+                fatalAttempt = 0
+                wait = policy.delay(attempt: attempt, random: Double.random(in: 0..<1))
+                attempt += 1
+            }
+            await reconnectSleep(.seconds(wait))
         }
         stopped = true
         socket = nil
@@ -229,8 +274,14 @@ public actor SignalingClient {
         eventSink.finish()
     }
 
-    /// One socket's life; returns why it ended.
-    private func connectOnce() async -> String {
+    /// How one socket ended: a reason for the log, and the WebSocket close code when there was one.
+    private struct SocketEnd {
+        var reason: String
+        var code: Int?
+    }
+
+    /// One socket's life; returns how it ended.
+    private func connectOnce() async -> SocketEnd {
         var current: (any SignalingTransport)?
         defer {
             current?.close()
@@ -241,15 +292,15 @@ public actor SignalingClient {
             let conn = try await connector(url)
             current = conn
             opening = conn
-            guard !stopped else { return "stopped" }
+            guard !stopped else { return SocketEnd(reason: "stopped") }
             let first = try await conn.receive()
             guard case .challenge(let nonce, _) = try? SignalingMessage.decode(first) else {
-                return "no challenge"
+                return SocketEnd(reason: "no challenge")
             }
             let hello = try SignalingMessage.Hello.signed(role: role, room: room, nonce: nonce, timestampMS: nowMS(),
                                                           signer: signer, deviceName: deviceName)
             try await conn.send(SignalingMessage.hello(hello).encoded())
-            guard !stopped else { return "stopped" }
+            guard !stopped else { return SocketEnd(reason: "stopped") }
             opening = nil
             socket = conn
             eventSink.yield(.open)
@@ -273,9 +324,9 @@ public actor SignalingClient {
             var reason = "closed"
             if let code { reason += " \(code)" }
             if let why, !why.isEmpty { reason += " (\(why))" }
-            return reason
+            return SocketEnd(reason: reason, code: code)
         } catch {
-            return "failed: \(error)"
+            return SocketEnd(reason: "failed: \(error)")
         }
     }
 

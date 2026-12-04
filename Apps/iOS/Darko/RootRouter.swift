@@ -10,6 +10,9 @@
 // first picture; the window's app lock feeds the session's Mac Auto-Unlock (its context, and each time it opens).
 // M3: the window's app lock feeds Picture in Picture (whether it is on, its relock time, its state and when the app
 // went to the background; locking it at a due restore), and a change to its settings looks again at the offer.
+// Carbon Tier 1: the lock is the app's one (`SharedAppLock`). Behind it nothing under it takes a key, a shortcut or a
+// tap (`disabled`), and nothing presents over it: every sheet, popover and alert reads `appLocked` and goes the moment
+// it locks (the Connection popover's and All Screens' state is cleared too), and none opens while it is up.
 import DarkoCore
 import DuoDerived
 import LocalAuthentication
@@ -35,6 +38,10 @@ struct RootRouter: View {
 
     var body: some View {
         content
+            // Behind the lock nothing takes a tap, a key or a shortcut (⌘, Return), and nothing presents a sheet,
+            // a popover or an alert over it (each reads `appLocked`).
+            .disabled(lock.locked)
+            .environment(\.appLocked, lock.locked)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 // The whole display: the posture and the fold in the display's own space. The safe area is measured
@@ -86,7 +93,12 @@ struct RootRouter: View {
             }
             .onChange(of: lock.locked, initial: true) { _, locked in
                 presentation.pictureLocked = locked
-                if locked { presentation.releaseHeldInput() }
+                if locked {
+                    presentation.releaseHeldInput()
+                    // What was presented over the session goes with the lock, and doesn't come back by itself.
+                    presentation.showingInfo = false
+                    if model.multiScreen.showsOverview { model.multiScreen.closeOverview() }
+                }
                 model.setLocked(locked)
                 // Mac Auto-Unlock reads the saved password with the app lock's own context (no second prompt).
                 if !locked { model.appLockPassed() }
@@ -102,8 +114,7 @@ struct RootRouter: View {
                     return DarkoPictureInPicture.AppLockInfo(
                         required: lock.required, relockSeconds: lock.relockAfter.seconds, locked: lock.locked,
                         backgroundedAt: lock.backgroundedAt,
-                        due: AppLock.shouldLock(required: lock.required, backgroundedAt: lock.backgroundedAt,
-                                                now: Date(), relockAfter: lock.relockAfter))
+                        due: lock.relockDue)
                 }
                 model.pip.lockApp = { [weak lock] in lock?.lockNow() }
                 model.pip.refresh()
@@ -184,4 +195,10 @@ struct RootRouter: View {
         false
         #endif
     }
+}
+
+extension EnvironmentValues {
+    /// The app lock is up (`RootRouter`): nothing under it presents a sheet, a popover or an alert, and anything
+    /// presented goes at once.
+    @Entry var appLocked = false
 }

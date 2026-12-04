@@ -4,6 +4,9 @@
 // `LAContext` crosses isolation); a relock-after setting (Immediately / 1 / 5 / 15 min, default 1) instead of Duo's
 // fixed 5 min; lock reasons; the privacy cover over the app-switcher snapshot (which Duo lacks); a manual lock only
 // while the requirement is on; `onDisabled` whenever the requirement goes off (M2: saved Mac passwords go with it).
+// Fable review §2: the time away is measured on a monotonic clock that counts while the device sleeps, besides the
+// wall clock, so setting the device's clock back no longer skips the relock (and a clock that went back fails closed).
+import DarkoCore
 import Foundation
 import LocalAuthentication
 import Observation
@@ -142,6 +145,8 @@ public final class AppLock {
     /// that is not a return, so it never starts another request.
     @ObservationIgnored public private(set) var autoAskDue: Bool
     @ObservationIgnored public private(set) var backgroundedAt: Date?
+    /// When the app went to the background on the monotonic clock (`uptime`): what the relock is measured with.
+    @ObservationIgnored public private(set) var backgroundedUptime: TimeInterval?
     @ObservationIgnored public private(set) var scenePhase: ScenePhase = .active
     /// The context the last successful unlock evaluated (saved secrets can be read with it, with no second prompt).
     /// Dropped (invalidated) the moment the app locks again.
@@ -157,14 +162,24 @@ public final class AppLock {
     private let defaults: UserDefaults
     private let authenticator: any DeviceAuthenticator
     private let now: () -> Date
+    private let uptime: () -> TimeInterval
 
-    /// `bypass`: this run only, the lock is off and nothing is stored (UI tests). `passedForPicture`: this run only,
-    /// the lock is on and already passed, with no context (screenshots).
+    /// Monotonic seconds that keep counting while the device sleeps (`CLOCK_MONOTONIC_RAW`): never set back.
+    public nonisolated static func continuousUptime() -> TimeInterval {
+        TimeInterval(ContinuousMonotonicClock.nowUS) / 1_000_000
+    }
+
+    /// `now`: the wall clock (`backgroundedAt`). `uptime`: monotonic seconds that count while the device sleeps
+    /// (default `continuousUptime`), which the time away is measured on as well: a wall clock set back can't skip
+    /// the relock. `bypass`: this run only, the lock is off and nothing is stored (UI tests). `passedForPicture`:
+    /// this run only, the lock is on and already passed, with no context (screenshots).
     public init(defaults: UserDefaults = .standard, authenticator: any DeviceAuthenticator,
-                now: @escaping () -> Date = { Date() }, bypass: Bool = false, passedForPicture: Bool = false) {
+                now: @escaping () -> Date = { Date() }, uptime: (() -> TimeInterval)? = nil, bypass: Bool = false,
+                passedForPicture: Bool = false) {
         self.defaults = defaults
         self.authenticator = authenticator
         self.now = now
+        self.uptime = uptime ?? { AppLock.continuousUptime() }
         authenticator.refreshDevice() // before any request, and before the device's abilities are read
         // No passcode: never locked (nothing could unlock it, and a locked app can't turn the setting off).
         let on = passedForPicture || (!bypass && authenticator.canAuthenticate() && Self.isOn(in: defaults))
@@ -193,11 +208,33 @@ public final class AppLock {
         (defaults.object(forKey: settingKey) as? Bool) ?? true
     }
 
-    /// The rule: lock again only if the setting is on and the app was away at least `relockAfter`.
+    /// The rule: lock again only if the setting is on and the app was away at least `relockAfter`. A wall clock that
+    /// went back while away (`now` before `backgroundedAt`) proves nothing about the time away: due (fail closed).
     public nonisolated static func shouldLock(required: Bool, backgroundedAt: Date?, now: Date,
                                               relockAfter: RelockInterval) -> Bool {
         guard required, let backgroundedAt else { return false }
-        return now.timeIntervalSince(backgroundedAt) >= relockAfter.seconds
+        let away = now.timeIntervalSince(backgroundedAt)
+        return away < 0 || away >= relockAfter.seconds
+    }
+
+    /// The rule with the monotonic clock too: due when the wall clock says so (`shouldLock(required:backgroundedAt:
+    /// now:relockAfter:)`, a clock set back included) or the monotonic time away is at least `relockAfter`, which no
+    /// change to the device's clock can shorten.
+    public nonisolated static func shouldLock(required: Bool, backgroundedAt: Date?, now: Date,
+                                              backgroundedUptime: TimeInterval?, uptime: TimeInterval,
+                                              relockAfter: RelockInterval) -> Bool {
+        guard required else { return false }
+        if shouldLock(required: required, backgroundedAt: backgroundedAt, now: now, relockAfter: relockAfter) {
+            return true
+        }
+        guard let backgroundedUptime else { return false }
+        return uptime < backgroundedUptime || uptime - backgroundedUptime >= relockAfter.seconds
+    }
+
+    /// Whether the relock is due now (both clocks), for the time the app has been in the background.
+    public var relockDue: Bool {
+        Self.shouldLock(required: required, backgroundedAt: backgroundedAt, now: now(),
+                        backgroundedUptime: backgroundedUptime, uptime: uptime(), relockAfter: relockAfter)
     }
 
     // MARK: Scene phases
@@ -217,7 +254,10 @@ public final class AppLock {
     }
 
     public func didEnterBackground() {
-        if backgroundedAt == nil { backgroundedAt = now() }
+        if backgroundedAt == nil {
+            backgroundedAt = now()
+            backgroundedUptime = uptime()
+        }
         accessMayHaveChanged()
     }
 
@@ -229,11 +269,10 @@ public final class AppLock {
             authenticator.refreshDevice() // Settings may have changed while away
             if !authenticator.canAuthenticate() { openWithoutPasscode() } // the passcode was turned off
         }
-        if Self.shouldLock(required: required, backgroundedAt: backgroundedAt, now: now(), relockAfter: relockAfter) {
-            lock(.timeout)
-        }
+        if relockDue { lock(.timeout) }
         if locked { autoAskDue = true }
         backgroundedAt = nil
+        backgroundedUptime = nil
         accessMayHaveChanged()
     }
 

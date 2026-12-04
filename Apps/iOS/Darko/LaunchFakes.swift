@@ -12,6 +12,8 @@
 //                                  and a disabled Close, Edit, a 500-item menu with more on the Mac); each press is
 //                                  `darko.menus`'s accessibility value
 //   --darko-fake-curtain           M3: a Host that offers the Privacy Curtain, lowered; raising it answers at once
+//   --darko-fake-recents A[,B…]    the connect screen's Recent addresses, in place of the saved ones (the connect
+//                                  screen stays up: no session screen); removing one saves what is left
 //
 // Read elsewhere (DEBUG too): `-DarkoPiPSupported 1` (Picture in Picture on a device or simulator that says it can't),
 // `-DarkoPiPStartAt <seconds>` (starts Picture in Picture that long after it is first offered) and `-DarkoMenuDump 1`
@@ -34,6 +36,7 @@ enum LaunchFakes {
     static let windowMinFlag = "--darko-fake-window-min"
     static let menusFlag = "--darko-fake-menus"
     static let curtainFlag = "--darko-fake-curtain"
+    static let recentsFlag = "--darko-fake-recents"
 
     /// The fakes' Mac: its key (any 64 hex digits) and the defaults suite its Auto-Unlock switches live in.
     static let fakeFingerprint = String(repeating: "ab", count: 32)
@@ -79,9 +82,18 @@ enum LaunchFakes {
             model.applyFake(curtain: DarkoCurtainState(active: false, status: .off,
                                                        flags: [.locksOnLocalInput, .locksOnLift]))
         }
+        if let addresses = recents(args) { model.applyFake(recents: addresses) }
     }
 
     // MARK: Parsing
+
+    /// "192.0.2.7,studio.local:4500": the addresses in order, blanks dropped.
+    static func recents(_ args: [String]) -> [String]? {
+        guard let text = value(recentsFlag, in: args) else { return nil }
+        let addresses = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return addresses.isEmpty ? nil : addresses
+    }
 
     static func displays(_ args: [String]) -> Int? {
         guard let text = value(displaysFlag, in: args), let n = Int(text), n >= 1 else { return nil }

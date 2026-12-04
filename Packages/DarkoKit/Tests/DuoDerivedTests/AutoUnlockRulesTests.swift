@@ -58,7 +58,7 @@ struct AutoUnlockRulesTests {
     @Test func constants() {
         #expect(AutoUnlockFailures.stopAfter == 1)
         #expect(AutoUnlockRules.hostAnswerWait == 3 && AutoUnlockRules.typedWait == 12)
-        #expect(AutoUnlockRules.unlockWait == 8 && AutoUnlockRules.unlockWait > 6) // longer than the Host's check
+        #expect(AutoUnlockRules.unlockWait == 14 && AutoUnlockRules.unlockWait > 12) // longer than the Host's check
         #expect(!AutoUnlockRules.allowOnRelay)
     }
 

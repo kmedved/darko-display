@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) iOSClient/StreamClient.swift at 16a7d44 (its "The Mac's menus" extension: fetchTopMenu, fetchMenu, pressMenuItem, receiveMenus, menuRefused, finishMenus). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: a main-actor class of its own over MacMenuState and the async MacMenuSource instead of StreamClient's wire messages; a menu's opening is an async call returning its content, equal fetches join one request (rule 3) through continuations, a new top level of another version settles the waiting ones of older versions at once (rule 2) and `reset` settles all with "Not connected." (rule 9); the timeout is the source's; the haptic and VoiceOver's announcement are the glue's, through onRefusal; DEBUG's mock answers and console lines are left out. Pure: Foundation only, every platform.
+// Derived from Sill (github.com/Saffsanity/sill) iOSClient/StreamClient.swift at 16a7d44 (its "The Mac's menus" extension: fetchTopMenu, fetchMenu, pressMenuItem, receiveMenus, menuRefused, finishMenus). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: a main-actor class of its own over MacMenuState and the async MacMenuSource instead of StreamClient's wire messages; a menu's opening is an async call returning its content, equal fetches join one request (rule 3) through continuations, a new top level of another version settles the waiting ones of older versions at once (rule 2), one older than the current version settling nothing and `reset` settles all with "Not connected." (rule 9); the timeout is the source's; the haptic and VoiceOver's announcement are the glue's, through onRefusal; DEBUG's mock answers and console lines are left out. Pure: Foundation only, every platform.
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
@@ -35,8 +35,10 @@ public final class MacMenuModel {
     // MARK: From the Host
 
     /// A top level from the Host (the subscription's answer or a push). Rule 2: what was asked of
-    /// another tree settles here.
+    /// another tree settles here; a top level older than the current one (overtaken on another stream) is
+    /// dropped, and nothing waiting is settled for it.
     public func receiveTop(_ top: MacMenuTop) {
+        guard state.accepts(top) else { return }
         let changed = state.receive(top)
         for key in Array(waiting.keys) where key.version != top.version {
             settle(key, .message(MacMenuState.changedNote))

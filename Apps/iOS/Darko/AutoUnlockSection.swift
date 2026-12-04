@@ -3,7 +3,9 @@
 // `MacSettingsSheet`, keyed by that Mac's key fingerprint; saving goes through DuoDerived's `AutoUnlockSetting`
 // (only with the app lock on, after a fresh device-owner check, into this device's Keychain only), turning off
 // deletes the password at once; a Mac stopped after a confirmed wrong password keeps its switch dimmed until the
-// password is saved again; the password field is cleared whatever happens.
+// password is saved again; the password field is cleared whatever happens. Fable review: behind the app lock nothing
+// here changes (the switch, Save Password Again and Save are off, and turning off is refused: a Mac's saved password
+// is never deleted from behind the lock), and the field is cleared as it locks.
 import DarkoCore
 import DuoDerived
 import Foundation
@@ -17,8 +19,12 @@ struct AutoUnlockSection: View {
     let defaults: UserDefaults
     /// The app lock is on (`AppLock.required`): passwords are only read with its context.
     let appLockOn: Bool
+    /// The app lock is up now (the session's `locked`, for a sheet that outlives its window's cover).
+    var appLocked = false
     /// The setting or the saved password changed (the session tries again).
     var changed: () -> Void = {}
+
+    @Environment(\.appLocked) private var environmentLocked
 
     @State private var on = false
     @State private var stopped = false
@@ -27,16 +33,20 @@ struct AutoUnlockSection: View {
     @State private var busy = false
     @State private var message: String?
 
+    /// Behind the app lock: nothing here changes.
+    private var locked: Bool { appLocked || environmentLocked }
+
     var body: some View {
         Section {
             Toggle("Unlock Automatically", isOn: Binding(get: { on }, set: { wanted in
+                guard !locked else { return }
                 if wanted { askingPassword = true } else { turnOff() }
             }))
-            .disabled(busy || !appLockOn || stopped)
+            .disabled(busy || !appLockOn || stopped || locked)
             .accessibilityIdentifier("darko.autoUnlockToggle")
             if stopped {
                 Button("Save Password Again…", systemImage: "key") { askingPassword = true }
-                    .disabled(busy || !appLockOn)
+                    .disabled(busy || !appLockOn || locked)
                     .accessibilityIdentifier("darko.autoUnlockSaveAgain")
             }
             if askingPassword {
@@ -52,7 +62,7 @@ struct AutoUnlockSection: View {
                     }
                     Spacer()
                     Button("Save", action: save)
-                        .disabled(password.isEmpty || busy)
+                        .disabled(password.isEmpty || busy || locked)
                 }
                 .buttonStyle(.borderless)
             }
@@ -65,6 +75,12 @@ struct AutoUnlockSection: View {
             Text(footer)
         }
         .onAppear(perform: refresh)
+        .onChange(of: locked) { _, now in
+            guard now else { return }
+            // Locked: nothing typed here stays on screen behind it.
+            password = ""
+            askingPassword = false
+        }
         .accessibilityIdentifier("darko.autoUnlockSection")
     }
 
@@ -82,7 +98,7 @@ struct AutoUnlockSection: View {
     }
 
     private func save() {
-        guard !password.isEmpty, !busy else { return }
+        guard !password.isEmpty, !busy, !locked else { return }
         let typed = password
         password = ""
         busy = true
@@ -100,6 +116,8 @@ struct AutoUnlockSection: View {
     }
 
     private func turnOff() {
+        // Never from behind the lock: a Mac's saved password isn't deleted by whoever holds the locked device.
+        guard Self.mayTurnOff(appLocked: locked) else { return }
         AutoUnlockSetting.turnOff(fingerprint: fingerprint, vault: vault, defaults: defaults)
         askingPassword = false
         password = ""
@@ -107,6 +125,9 @@ struct AutoUnlockSection: View {
         refresh()
         changed()
     }
+
+    /// Turning "Unlock Automatically" off (deleting the Mac's saved password) needs the app lock open.
+    nonisolated static func mayTurnOff(appLocked: Bool) -> Bool { !appLocked }
 
     static func text(for result: AutoUnlockSetting.TurnOnResult) -> String? {
         switch result {

@@ -2,13 +2,15 @@
 // 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
 // darko-display changes (extras blueprint §2.4): moved into DuoDerived for the Host's `HostUnlockService`; the lock
 // screen reading gains `onConsole`, and a session that is not on the console (fast user switching: another user has
-// the screen) answers `.notLocked`, so nothing is ever typed into another user's lock screen. Timing unchanged.
+// the screen) answers `.notLocked`, so nothing is ever typed into another user's lock screen. Fable review §2: no more
+// typing without the field signal (Duo's `fallbackSettle`): a password typed blind may land in whatever has the
+// keyboard, so a lock screen that never shows its field is `.notReady` at the deadline.
 //
 // WHEN the Host types the Mac password. Typing the moment the request arrives is too early when the Mac has just
 // locked: the lock screen's password field doesn't exist yet. The gate waits until the lock screen can take the
 // password: still locked and on the console, the display awake (asleep: the Host wakes it), and the password field
 // holding the keyboard (secure keyboard entry on, or the lock screen's window on screen) for a short settle time. If
-// the field signal never shows, a display that has stayed awake and locked for `fallbackSettle` counts as ready.
+// the field signal never shows, nothing is typed: the gate answers `.notReady` at its deadline.
 // Pure and step-driven, so it is tested without a lock screen. It never sees the password.
 
 /// What the Host can see of the lock screen right now (no new permission needed for any of it).
@@ -36,7 +38,8 @@ public struct UnlockTypingGate: Sendable {
         case wait
         /// The display is asleep: wake it (and look again).
         case wakeDisplay
-        /// Ready: type the password and Return now. Given once.
+        /// Ready: type the password and Return now. Given once, and only on the field signal (`fieldSeen` is always
+        /// true; kept for source compatibility).
         case type(fieldSeen: Bool)
         /// The screen is no longer locked, or no longer this user's: type nothing.
         case notLocked
@@ -50,7 +53,8 @@ public struct UnlockTypingGate: Sendable {
     public static let interval: Double = 0.1
     /// The ready state must hold this long before typing.
     public static let settle: Double = 0.4
-    /// Awake and locked this long with no field signal also counts as ready.
+    /// Duo's fallback: awake and locked this long with no field signal counted as ready. No longer used (nothing is
+    /// typed without the field signal); kept for source compatibility.
     public static let fallbackSettle: Double = 2.5
     /// Give up (type nothing) after this long.
     public static let deadline: Double = 10
@@ -84,7 +88,7 @@ public struct UnlockTypingGate: Sendable {
             fieldSince = nil
         }
         if let f = fieldSince, now - f >= Self.settle { finished = true; return .type(fieldSeen: true) }
-        if let a = awakeSince, now - a >= Self.fallbackSettle { finished = true; return .type(fieldSeen: false) }
+        // No positive field signal yet: never type blind, however long the display has been awake and locked.
         if now - start >= Self.deadline { finished = true; return .notReady }
         return .wait
     }

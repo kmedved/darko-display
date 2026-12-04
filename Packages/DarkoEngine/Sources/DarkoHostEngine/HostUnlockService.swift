@@ -141,8 +141,11 @@ public final class CGEventPasswordTyper: UnlockPasswordTyping {
 /// `lockState(for:)` is what the Host sends as `LOCK_STATE`; `handle(_:peer:report:)` answers one
 /// `UNLOCK_REQUEST`: refused without typing (`staleEpoch`, `notLocked`, `invalidPassword`, `unavailable`,
 /// `rateLimited`, `busy`, `notReady`), or typed once the typing gate says the lock screen is ready (`typed`), then
-/// `unlocked` as soon as the Mac unlocks (checked at 1, 3 and 6 s, and on `lockChanged(false)`) or `wrongPassword`
-/// at 6 s. The password is wiped as soon as it is typed or refused.
+/// `unlocked` as soon as the Mac unlocks (checked at 1, 3, 6, 9 and 12 s, and on `lockChanged(false)`) or
+/// `wrongPassword` at 12 s. A Mac that unlocks within `lateUnlockGrace` of the typing all the same (a slow lock screen)
+/// takes the miss back (`UnlockRateLimiter.retractWrong`): a slow but correct password never costs a cooldown. Everything is checked again right before typing (the gate may wait up to 5 s), and the caller's own
+/// `stillAllowed` at every step of the wait: a session that ended or no longer may unlock types nothing. The password
+/// is wiped as soon as it is typed or refused.
 @MainActor
 public final class HostUnlockService {
     /// Everything the service reads or does on the Mac, injectable for tests.
@@ -165,6 +168,8 @@ public final class HostUnlockService {
         public var sleep: @MainActor (Double) async -> Void
         /// Where the rate limiter keeps its one persisted counter.
         public var defaults: UserDefaults
+        /// When the typed password is checked (seconds after typing); the last is when it is judged wrong.
+        public var checkMarks: [Double]
 
         public init(probe: @escaping @MainActor () -> UnlockLockScreen,
                     settingEnabled: @escaping @MainActor () -> Bool,
@@ -174,7 +179,8 @@ public final class HostUnlockService {
                     wakeDisplay: @escaping @MainActor () -> Void,
                     clock: @escaping @MainActor () -> TimeInterval,
                     sleep: @escaping @MainActor (Double) async -> Void,
-                    defaults: UserDefaults = .standard) {
+                    defaults: UserDefaults = .standard,
+                    checkMarks: [Double] = HostUnlockService.checkMarks) {
             self.probe = probe
             self.settingEnabled = settingEnabled
             self.accessibilityTrusted = accessibilityTrusted
@@ -184,6 +190,7 @@ public final class HostUnlockService {
             self.clock = clock
             self.sleep = sleep
             self.defaults = defaults
+            self.checkMarks = checkMarks.isEmpty ? HostUnlockService.checkMarks : checkMarks.sorted()
         }
 
         /// The real Mac: `LockScreenProbe`, `AXIsProcessTrusted`, `CGEventPasswordTyper`, an IOKit user-activity
@@ -199,8 +206,13 @@ public final class HostUnlockService {
         }
     }
 
-    /// When the Host checks whether the typed password unlocked the Mac (seconds after typing).
-    public static let checkMarks: [Double] = [1, 3, 6]
+    /// When the Host checks whether the typed password unlocked the Mac (seconds after typing). 12 s, not Duo's 6:
+    /// a Mac waking its displays, or with FileVault's or an MDM's own checks, can take longer than 6 s to drop the
+    /// lock screen after a correct password, and a slow unlock judged wrong cost a 15-minute cooldown and a strike.
+    public nonisolated static let checkMarks: [Double] = [1, 3, 6, 9, 12]
+    /// A Mac that unlocks this long after the typing (past the last check mark) still takes back that attempt's
+    /// `wrongPassword` (`lockChanged(locked: false)`).
+    public nonisolated static let lateUnlockGrace: Double = 30
     /// The unlock notification is looked for this often between the checks.
     public static let notificationPoll: Double = 0.25
 
@@ -210,6 +222,8 @@ public final class HostUnlockService {
         public var unlocked = 0
         public var wrong = 0
         public var refused = 0
+        /// `wrong` verdicts taken back: the Mac unlocked within `lateUnlockGrace` of the typing.
+        public var wrongRetracted = 0
     }
 
     private let env: Environment
@@ -221,6 +235,8 @@ public final class HostUnlockService {
     private var lastLocked = false
     /// The Mac reported itself unlocked since the last typing.
     private var unlockNotified = false
+    /// The last attempt judged wrong: its key, its lock epoch and when it was typed (`env.clock`).
+    private var lastWrong: (key: String, epoch: UInt16, typedAt: TimeInterval)?
 
     public init(environment: Environment) {
         env = environment
@@ -237,14 +253,28 @@ public final class HostUnlockService {
         if !locked {
             unlockNotified = true
             limiter.observedUnlock()
+            retractLateUnlock()
         }
         note(locked: locked)
+    }
+
+    /// The Mac unlocked in the epoch of the last attempt judged wrong, within `lateUnlockGrace` of its typing: the
+    /// password was right, only slow. Takes the miss back.
+    private func retractLateUnlock() {
+        guard let wrong = lastWrong else { return }
+        lastWrong = nil
+        let now = env.clock()
+        guard wrong.epoch == epoch, now >= wrong.typedAt, now - wrong.typedAt <= Self.lateUnlockGrace else { return }
+        limiter.retractWrong(key: wrong.key)
+        counters.wrongRetracted += 1
     }
 
     /// Reads the lock screen, bumping the epoch on a new lock. Returns the reading.
     @discardableResult
     public func refresh() -> UnlockLockScreen {
         let screen = env.probe()
+        // An unlock seen here first (the lock monitor off, or not yet told).
+        if lastLocked, !screen.locked, screen.onConsole { retractLateUnlock() }
         note(locked: screen.locked && screen.onConsole)
         return screen
     }
@@ -284,8 +314,13 @@ public final class HostUnlockService {
     }
 
     /// One `UNLOCK_REQUEST` from `peer`. `report` gets each `UNLOCK_RESULT`, in order (an interim `typed`, then the
-    /// outcome). The request's password is wiped before this returns.
-    public func handle(_ box: UnlockRequestBox, peer: DarkoPeer, report: @MainActor (DarkoUnlockResult) -> Void) async {
+    /// outcome). `stillAllowed`: the caller's own verdict (its session is still the live one, on a direct path, for a
+    /// peer that may unlock), asked at each step of the typing gate's wait and right before typing; false, or the
+    /// task cancelled, and nothing is typed (`unavailable`). Once typed, the attempt is settled whatever happens to
+    /// the task (a cancelled wait never counts as a wrong password). The request's password is wiped before this
+    /// returns.
+    public func handle(_ box: UnlockRequestBox, peer: DarkoPeer, stillAllowed: @MainActor () -> Bool = { true },
+                       report: @MainActor (DarkoUnlockResult) -> Void) async {
         defer { box.wipe() }
         counters.requests += 1
         let id = box.request.requestID, requestEpoch = box.request.epoch
@@ -309,6 +344,8 @@ public final class HostUnlockService {
         defer { inFlight = false }
         var gate = UnlockTypingGate(now: env.clock())
         waiting: while true {
+            // The session ended or was replaced, or may no longer unlock, while the lock screen got ready.
+            guard !Task.isCancelled, stillAllowed() else { return answer(.unavailable) }
             switch gate.step(now: env.clock(), env.probe()) {
             case .wait:
                 await env.sleep(UnlockTypingGate.interval)
@@ -323,34 +360,56 @@ public final class HostUnlockService {
                 return answer(.notReady)
             }
         }
-        // Still allowed at the moment of typing (the epoch moved on, or another request typed, while waiting).
+        // Still allowed at the moment of typing, all of it again: the caller's session and path, the epoch (the
+        // Mac unlocked and locked again, or another request typed), the lock screen, the setting, the peer and the
+        // rate limiter, any of which may have changed while the gate waited.
+        guard !Task.isCancelled, stillAllowed() else { return answer(.unavailable) }
+        let screenNow = refresh()
         guard epoch == requestEpoch else { return answer(.staleEpoch) }
-        let verdict = limiter.check(key: peer.fingerprint, epoch: epoch)
-        guard verdict.isAllowed else { return answer(.rateLimited, retryAfter: verdict.retryAfterSec) }
+        guard screenNow.locked, screenNow.onConsole else { return answer(.notLocked) }
+        switch unavailability(for: peer, screen: screenNow) {
+        case (.none, _): break
+        case let (.rateLimited, retry): return answer(.rateLimited, retryAfter: retry)
+        case (.offConsole, _): return answer(.notLocked)
+        default: return answer(.unavailable)
+        }
         limiter.recordTyped(key: peer.fingerprint, epoch: epoch)
         unlockNotified = false
+        lastWrong = nil
+        let typedAt = env.clock(), typedEpoch = epoch
         counters.typed += 1
         env.typer.type(password: box.request.password)
         box.wipe()
         answer(.typed)
 
+        // Settled in a task of its own: a cancelled caller (its session ended) waits it out, so a wait cut short
+        // never counts as a wrong password.
+        let settle = Task { @MainActor in await self.unlockedAfterTyping() }
+        if await settle.value {
+            limiter.recordResult(.unlocked, key: peer.fingerprint)
+            counters.unlocked += 1
+            return answer(.unlocked)
+        }
+        limiter.recordResult(.wrongPassword, key: peer.fingerprint)
+        counters.wrong += 1
+        lastWrong = (peer.fingerprint, typedEpoch, typedAt)
+        answer(.wrongPassword, retryAfter: UInt16(UnlockRateLimiter.cooldownAfterWrong))
+    }
+
+    /// After typing: whether the Mac unlocked by the last check mark (`env.checkMarks`: 1, 3, 6, 9 and 12 s; at once
+    /// on `lockChanged(false)`).
+    private func unlockedAfterTyping() async -> Bool {
         var elapsed = 0.0
-        for mark in Self.checkMarks {
+        for mark in env.checkMarks {
             while elapsed < mark {
                 let step = min(Self.notificationPoll, mark - elapsed)
                 await env.sleep(step)
                 elapsed += step
                 if unlockNotified { break }
             }
-            if unlockNotified || !refresh().locked {
-                limiter.recordResult(.unlocked, key: peer.fingerprint)
-                counters.unlocked += 1
-                return answer(.unlocked)
-            }
+            if unlockNotified || !refresh().locked { return true }
         }
-        limiter.recordResult(.wrongPassword, key: peer.fingerprint)
-        counters.wrong += 1
-        answer(.wrongPassword, retryAfter: UInt16(UnlockRateLimiter.cooldownAfterWrong))
+        return false
     }
 
     /// Wakes the display as a person's keypress would.

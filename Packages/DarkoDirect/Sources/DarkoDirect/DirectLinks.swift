@@ -148,9 +148,11 @@ public enum DirectLinkMatching {
         return nil
     }
 
-    /// A Direct Wireless listing must be listed on interfaces that are all peer-to-peer (and at least one).
+    /// A Direct Wireless listing must include at least one peer-to-peer interface (`awdl*`/`llw*`). On shared Wi-Fi
+    /// (including client-isolated hotel Wi-Fi), `NWBrowser` routinely reports `[en0, awdl0]` in one result; the dial
+    /// still pins strictly to the peer-to-peer interface and the Host admits only `%awdl*`/`%llw*` packets.
     public static func isPeerToPeerListing(_ listing: LinkListing) -> Bool {
-        !listing.interfaces.isEmpty && listing.interfaces.allSatisfy(\.isPeerToPeer)
+        listing.interfaces.contains(where: \.isPeerToPeer)
     }
 
     /// The interface to pin a Direct Wireless dial to (keeps it off en0).
@@ -158,8 +160,9 @@ public enum DirectLinkMatching {
         interfaces.firstIndex(where: \.isPeerToPeer)
     }
 
-    /// The Direct row a listing makes, if any: all-peer-to-peer interfaces, `v=1`, and a tag that verifies against
-    /// a saved Host (its name) or an open pairing window (`p=1`, its `n`). Anything else is hidden.
+    /// The Direct row a listing makes, if any: at least one peer-to-peer interface (`awdl*`/`llw*`), `v=1`, and a
+    /// tag that verifies against a saved Host (its name) or an open pairing window (`p=1`, its `n`). Anything else is
+    /// hidden.
     public static func directRow(for listing: LinkListing, saved: [HostRecordV1]) -> DirectRow? {
         guard isPeerToPeerListing(listing), listing.txt["v"] == "1" else { return nil }
         let records = saved.filter { !$0.removed }
@@ -238,11 +241,11 @@ public final class DirectLinks {
     @ObservationIgnored private var peerToPeerEntries: [Entry] = []
     @ObservationIgnored private var firstSeen: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var refusedUntil: [String: ContinuousClock.Instant] = [:]
-    @ObservationIgnored private var networkBrowser: NWBrowser?
-    @ObservationIgnored private var peerToPeerBrowser: NWBrowser?
+    @ObservationIgnored private(set) var networkBrowser: NWBrowser?
+    @ObservationIgnored private(set) var peerToPeerBrowser: NWBrowser?
     @ObservationIgnored private var searchingSince: ContinuousClock.Instant?
     @ObservationIgnored private var awdlSteps = 0
-    @ObservationIgnored private var policyWake: Task<Void, Never>?
+    @ObservationIgnored private(set) var policyWake: Task<Void, Never>?
     @ObservationIgnored private let defaults: UserDefaults
 
     /// One live result: its plain listing plus what a dial needs.
@@ -255,6 +258,16 @@ public final class DirectLinks {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         rememberedP2P = defaults.stringArray(forKey: Self.rememberedDefaultsKey) ?? []
+    }
+
+    /// Released without `stop()`: a started `NWBrowser` keeps browsing (and holding its sockets) until it is
+    /// cancelled, and its handlers only hold this object weakly, so nothing else would ever cancel it. Nonisolated
+    /// (no isolated `deinit` before macOS 15.4), which is fine: the three handles are `Sendable`, nothing else
+    /// references this object any more, and `cancel()` may be called from any thread.
+    deinit {
+        networkBrowser?.cancel()
+        peerToPeerBrowser?.cancel()
+        policyWake?.cancel()
     }
 
     // MARK: Lifecycle

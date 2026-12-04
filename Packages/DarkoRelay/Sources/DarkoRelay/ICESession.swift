@@ -7,6 +7,9 @@
 // handoff) keeps running, and QUIC's own close or idle timeout decides when media ends. `bye` — the one way to
 // revoke the session's TURN credentials — is sent only when the data path is deliberately torn down: the transport
 // is cancelled (the QUIC session ended or `close()`), or an unused pre-warmed session is discarded (a lost race).
+// It goes out at most once, ahead of the socket's close: the session's own socket only ever `finish()`es (which
+// flushes the outbox first), never `stop()`s, and `close()` posts it on the caller's thread so a caller that then
+// finishes the socket (`RelayHost.stop()`) has it queued in time.
 // A WebSocket drop never sends it, and never reconnects a Viewer's socket (a new socket is a new session): after
 // ICE connects, re-signaling is only ever triggered by ICE itself going DISCONNECTED or FAILED
 // (`onICEStateChange`; FAILED also fails the path, so QUIC fails and the app redials).
@@ -83,6 +86,11 @@ public final class ICESession: @unchecked Sendable {
     public var isSignalingAttached: Bool { state.withLock { $0.attached } }
     /// The agent, once created.
     public var transport: ICEPacketTransport? { state.withLock { $0.transport } }
+    /// When ICE reached CONNECTED (and the transport was handed off); nil before. A connected session the Viewer
+    /// holds unused goes stale on the Host's side: its QUICServer drops a relay path that carries no QUIC session
+    /// within 10 s of attaching it, and nothing tells the Viewer. Compare against
+    /// `ConnectionPathSelector.maxPrewarmAge` before starting a session on a held one.
+    public var connectedAt: ContinuousClock.Instant? { state.withLock { $0.connectedAt } }
     /// Tests: `bye` went out.
     var sentBye: Bool { state.withLock { $0.byeSent } }
 
@@ -104,6 +112,7 @@ public final class ICESession: @unchecked Sendable {
         var phase = Phase.idle
         var attached = false
         var transport: ICEPacketTransport?
+        var connectedAt: ContinuousClock.Instant?
         var byeSent = false
         var onPhaseChange: (@Sendable (Phase) -> Void)?
         var onICEStateChange: (@Sendable (ICEPacketTransport.State) -> Void)?
@@ -167,7 +176,11 @@ public final class ICESession: @unchecked Sendable {
 
     deinit {
         pump?.cancel()
-        if let client = ownedClient { Task { await client.stop() } }
+        // Normally the session ended (and queued its `bye`) before it could be released; this is the safety net.
+        sendByeIfOwed()
+        // `finish()`, not `stop()`: a `bye` queued by `endSession()` is still in the outbox and must reach the
+        // Worker before the socket closes, or the session's TURN credentials live out their TTL (4 h).
+        ownedClient?.finish()
     }
 
     // MARK: - Public
@@ -197,7 +210,10 @@ public final class ICESession: @unchecked Sendable {
 
     /// Deliberately ends the session: `bye` (when the relay can still hear it) revokes its TURN credentials, and
     /// the transport — handed off or not — is cancelled. An unused pre-warmed session is discarded this way.
+    /// The `bye` is posted before this returns, so a caller closing the signaling socket next with
+    /// `SignalingClient.finish()` (`RelayHost.stop()`) still sends it; the rest happens on the session's queue.
     public func close() {
+        sendByeIfOwed()
         queue.async { self.closeNow() }
     }
 
@@ -317,6 +333,7 @@ public final class ICESession: @unchecked Sendable {
         switch phase {
         case .negotiating:
             if s.isConnected, let t = transport {
+                state.withLock { $0.connectedAt = .now }
                 setPhase(.connected)
                 resolve(.success(t))
             } else if s == .failed || s == .closed {
@@ -359,15 +376,21 @@ public final class ICESession: @unchecked Sendable {
     private func endSession() {
         guard phase != .ended else { return }
         setPhase(.ended)
-        let (t, sid, attached) = state.withLock { s -> (ICEPacketTransport?, String?, Bool) in
-            (s.transport, s.sid, s.attached && !s.byeSent)
+        sendByeIfOwed()
+        transport?.cancel()
+        ownedClient?.finish() // after the bye: the outbox is ordered, and finish() flushes it before closing
+    }
+
+    /// Posts the session's one `bye` if it is owed (a `sid`, the relay still attached) and not yet sent. Any
+    /// thread: the claim is atomic, so `close()` on the caller's thread and `endSession()` on the queue never both
+    /// send it.
+    private func sendByeIfOwed() {
+        let sid: String? = state.withLock { s in
+            guard let sid = s.sid, s.attached, !s.byeSent else { return nil }
+            s.byeSent = true
+            return sid
         }
-        if let sid, attached {
-            state.withLock { $0.byeSent = true }
-            post(.bye(sid: sid))
-        }
-        t?.cancel()
-        ownedClient?.finish() // after the bye: the outbox is ordered
+        if let sid { post(.bye(sid: sid)) }
     }
 
     private func resolve(_ result: Result<ICEPacketTransport, Failure>) {

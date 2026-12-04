@@ -9,6 +9,11 @@
 // onto an extended virtual display of its own, WindowStage). Sill's rules (WindowRestore) decide every
 // way back. System frameworks only: the app's glue (Apps/MacHost, MIT) maps the structs here onto
 // DarkoKit's wire messages and supplies the stage's display from Glass Act's VirtualDisplay.
+//
+// Never a window moved without its way back on disk first (a `begin` or `willAsk` that fails refuses the
+// request), never a window forgotten while it is full screen (kept pending, and in the ledger file, until it
+// leaves full screen), and never a way home lost to a busy app (the stage's own failed puts come back here
+// as pending).
 
 #if os(macOS)
 public import CoreGraphics
@@ -207,6 +212,11 @@ public final class WindowAaResizer<S: WindowAaSystem> {
     private var requests: [CGWindowID: WindowAaRequest] = [:]
     /// The last state sent for each window.
     public private(set) var states: [CGWindowID: WindowAaResult] = [:]
+    /// Called just before the stage warps the Mac's cursor home (a staged window going back while the cursor
+    /// is on the stage display): that motion is the Host's own, not someone at the Mac taking the pointer
+    /// (the glue tells whatever watches for local input). Never called while locked or off the console: the
+    /// cursor is not warped then (`isLocked`).
+    public var onWarp: (() -> Void)?
     private let log: @MainActor (String) -> Void
 
     public init(system: S, store: WindowLedgerStore, stageProvider: (any StageDisplayProviding)? = nil, preferStage: Bool = false,
@@ -218,6 +228,9 @@ public final class WindowAaResizer<S: WindowAaSystem> {
         stage = stageProvider.map { WindowStage(system: system, provider: $0, store: store, log: log) }
         stage?.isWindowBusy = { [weak self] id in self?.ledger.record(id) != nil }
         stage?.mayMakeDisplay = { [weak self] in self.map { !$0.isLocked } ?? false }
+        // Locked or off the console the cursor is the lock screen's or another user's: never warped then.
+        stage?.mayWarp = { [weak self] in self.map { !$0.isLocked } ?? false }
+        stage?.onWarp = { [weak self] in self?.onWarp?() }
     }
 
     public var isLocked: Bool { screenLocked || system.isScreenLocked() }
@@ -299,16 +312,24 @@ public final class WindowAaResizer<S: WindowAaSystem> {
         var a = system
         // A way back that did not go through: the window is fitted again from where it is, the frame
         // it goes back to kept.
-        if ledger.entries[id] == nil, let p = pending.removeValue(forKey: id) {
+        if ledger.entries[id] == nil, let p = pending[id] {
             var record = p.record
-            if p.staged, let now = a.frame(p.handle) {
-                record = WindowRestore.Record(original: p.record.original, set: now, asked: now.size, moved: false)
-            }
-            ledger.adopt(id, entry: .init(record: record, handle: p.handle))
-            // Off the stage now: the file's entry follows (recovery takes Sill's in-place rule for it).
             if p.staged {
-                store.begin(store.makeEntry(windowID: id, handle: p.handle, record: record, pendingAsked: nil, staged: false, on: system))
+                // Where the stage's way home left it, read now: a busy app that does not answer keeps its
+                // stage record (the in-place rule would take the stage's coordinates for the Host's frame).
+                guard let now = a.frame(p.handle) else {
+                    log(WindowRestore.notAnsweringLine(name: a.name(p.handle)))
+                    return finish(r, isLocked ? .locked : .timedOut, actual: system.listedWindow(id)?.bounds.size)
+                }
+                record = WindowRestore.Record(original: p.record.original, set: now, asked: now.size, moved: false)
+                // Off the stage now: the file's entry follows (recovery takes Sill's in-place rule for it).
+                guard store.begin(store.makeEntry(windowID: id, handle: p.handle, record: record, pendingAsked: nil,
+                                                  staged: false, on: system)) else {
+                    return refusedUnrecorded(r, name: a.name(p.handle), actual: now.size)
+                }
             }
+            pending.removeValue(forKey: id)
+            ledger.adopt(id, entry: .init(record: record, handle: p.handle))
         }
         let handle: S.W
         if let e = ledger.entries[id] {
@@ -324,13 +345,16 @@ public final class WindowAaResizer<S: WindowAaSystem> {
         let g = WindowAaGeometry.inPlaceSize(pane: r.pane, aaX100: r.aaX100, visible: a.visibleArea(around: before)?.size)
         let hadRecord = ledger.record(id) != nil
 
-        // Write-ahead: on disk before the first Accessibility write.
+        // Write-ahead: on disk before the first Accessibility write. Not on disk: not moved (a crash now
+        // would strand it with no way back).
+        let written: Bool
         if hadRecord {
-            store.willAsk(id, size: g.size)
+            written = store.willAsk(id, size: g.size)
         } else {
             let r0 = WindowRestore.Record(original: before, set: before, asked: before.size, moved: false)
-            store.begin(store.makeEntry(windowID: id, handle: handle, record: r0, pendingAsked: g.size, staged: false, on: system))
+            written = store.begin(store.makeEntry(windowID: id, handle: handle, record: r0, pendingAsked: g.size, staged: false, on: system))
         }
+        guard written else { return refusedUnrecorded(r, name: a.name(handle), actual: before.size) }
         switch WindowRestore.fit(handle, to: g.size, fallback: before, on: &a) {
         case .fullScreen:
             store.abandon(id, hadRecord: hadRecord)
@@ -350,6 +374,13 @@ public final class WindowAaResizer<S: WindowAaSystem> {
             return finish(r, status, flags: flags, actual: after.size,
                           applied: WindowAaGeometry.appliedAaX100(pane: r.pane, actual: after.size))
         }
+    }
+
+    /// A request refused because the window's way back could not be written to the ledger file.
+    private func refusedUnrecorded(_ r: WindowAaRequest, name: String, actual: CGSize) -> WindowAaResult {
+        log("Per-window Aa: \(name) is left as it is: its way back couldn't be written to the window ledger"
+            + " (\(store.lastWriteError ?? "unknown error")).")
+        return finish(r, .refused, actual: actual)
     }
 
     // MARK: Stage
@@ -392,14 +423,17 @@ public final class WindowAaResizer<S: WindowAaSystem> {
         }
         do {
             let placed = try await stage.prepare(windowID: id, handle: handle, wanted: wanted, envelope: envelope, home: home)
+            adoptUnsettled(from: stage)
             var flags: WindowAaFlags = [.staged]
             flags.formUnion(WindowAaGeometry.clamps(asked: wanted, took: placed.frame.size))
             return .result(finish(r, .applied, flags: flags, actual: placed.frame.size,
                                   applied: WindowAaGeometry.appliedAaX100(pane: r.pane, actual: placed.frame.size),
                                   stageDisplayID: placed.displayID))
         } catch {
+            // Sent home by the stage, the put not gone through (a busy app): pending, its original frame kept.
+            adoptUnsettled(from: stage)
             // Untouched by the stage (it failed before moving it): the in-place fit stands.
-            if let taken, let now = a.frame(taken.handle),
+            if pending[id] == nil, let taken, let now = a.frame(taken.handle),
                WindowRestore.same(now.size, taken.record.set.size) || WindowRestore.same(now.size, taken.record.asked) {
                 ledger.adopt(id, entry: taken)
                 if store.entry(id)?.staged != false {
@@ -415,6 +449,16 @@ public final class WindowAaResizer<S: WindowAaSystem> {
                 if stage.stagedWindowID == nil, stage.display != nil { stage.destroyDisplay() }
                 return .fallback(error.description)
             }
+        }
+    }
+
+    /// The windows the stage sent home inside `prepare` whose put did not go through (a busy app timed it
+    /// out): pending, so the next look (an unlock, a capture change, the next step, Quit) puts them back
+    /// to their original frame, never to wherever they were left.
+    private func adoptUnsettled(from stage: WindowStage<S>) {
+        for released in stage.takeUnsettled() where released.windowID != stage.stagedWindowID {
+            log("Per-window Aa: \(released.windowID)'s way home didn't go through; it is tried again.")
+            pending[released.windowID] = Pending(handle: released.handle, record: released.record, staged: true)
         }
     }
 
@@ -451,14 +495,20 @@ public final class WindowAaResizer<S: WindowAaSystem> {
 
     // MARK: Ways back
 
-    /// What a way back came to: finished (back, gone, home, or the person's now) drops the window from
-    /// both ledgers; anything else keeps it pending.
+    /// What a way back came to: finished (back, gone, home, or resized by the person) drops the window
+    /// from both ledgers; anything else keeps it pending. Full screen is not finished: macOS gives the
+    /// window its windowed frame (the Host's size) back when it leaves full screen, so it stays pending,
+    /// and in the ledger file, to go back then (the next unlock, capture change, Space change, Quit, or
+    /// launch).
     @discardableResult
     private func settle(_ stopped: WindowRestore.Stopped, handle: S.W, record: WindowRestore.Record, staged: Bool) -> Bool {
         if let line = stopped.line { log(line) }
         let finished: Bool
         switch stopped.decision {
         case nil: finished = false
+        case .leave(.fullScreen)?:
+            finished = false
+            log("Per-window Aa: window \(stopped.id) goes back once it leaves full screen.")
         case .gone?, .home?, .leave?: finished = true
         case .restore?, .settle?: finished = stopped.done
         }

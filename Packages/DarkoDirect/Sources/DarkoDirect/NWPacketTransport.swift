@@ -18,6 +18,7 @@ public import Dispatch
 import Foundation
 public import GlassActTransport
 public import Network
+import os
 
 public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     /// 1232, Glass Act's direct default: awdl0, llw0 and the NCM link all have MTU 1500 (1452 bytes of IPv6 UDP
@@ -112,16 +113,37 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
 
     // MARK: - Construction
 
-    /// Viewer: a connection to `candidate`, pinned to its interface (unstarted; `QUICTransport.connect(path:)` starts
-    /// it on its queue). Peer-to-peer is allowed only for a `.peerToPeer` candidate.
+    private static let log = Logger(subsystem: "com.kmedved.darko-display", category: "direct")
+
+    /// Viewer: a connection to `candidate` (unstarted; `QUICTransport.connect(path:)` starts it on its queue).
+    /// USB dials pin strictly to the wired interface (`requiredInterface`); Direct Wireless (`.peerToPeer`) keeps
+    /// `requiredInterface = nil` with `includePeerToPeer = true` and scopes the Bonjour `.service` endpoint itself
+    /// to `candidate.interface` (`awdl0`/`llw0`), so Network.framework brings up AWDL cleanly without falling back
+    /// onto ordinary Wi-Fi (`en0`).
     public static func dial(_ candidate: LinkCandidate, maxPacket: Int = defaultMaxPacket) -> NWPacketTransport {
         let parameters = NWParameters.udp
-        parameters.requiredInterface = candidate.interface
-        parameters.includePeerToPeer = candidate.kind == .peerToPeer
+        let endpoint = Self.dialEndpoint(for: candidate)
+        if candidate.kind == .peerToPeer {
+            parameters.includePeerToPeer = true
+            parameters.prohibitedInterfaceTypes = [.wiredEthernet, .cellular, .loopback, .other]
+        } else {
+            parameters.requiredInterface = candidate.interface
+            parameters.includePeerToPeer = false
+        }
         parameters.serviceClass = .interactiveVideo
-        let connection = NWConnection(to: candidate.endpoint, using: parameters)
+        let connection = NWConnection(to: endpoint, using: parameters)
         return NWPacketTransport(connection: connection, kind: candidate.kind, maxPacket: maxPacket,
                                  peerDescription: "\(candidate.name)%\(candidate.interface.name)")
+    }
+
+    /// Scopes a `.peerToPeer` Bonjour `.service` endpoint to `candidate.interface` (`awdl0`/`llw0`); leaves other
+    /// kinds and non-service endpoints untouched.
+    static func dialEndpoint(for candidate: LinkCandidate) -> NWEndpoint {
+        guard candidate.kind == .peerToPeer,
+              case let .service(name: name, type: type, domain: domain, interface: _) = candidate.endpoint else {
+            return candidate.endpoint
+        }
+        return .service(name: name, type: type, domain: domain, interface: candidate.interface)
     }
 
     /// Host: a connection an `NWListener` accepted (unstarted; `QUICServer.attach(path:admission:)` starts it).
@@ -292,10 +314,13 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
         switch state {
         case .ready:
             becameReady()
+            Self.log.notice("nw path ready peer=\(self.peerDescription, privacy: .public) kind=\(String(describing: self.pathInfo.kind), privacy: .public)")
             handleLink(.ready)
-        case .waiting:
+        case .waiting(let error):
+            Self.log.notice("nw path waiting peer=\(self.peerDescription, privacy: .public) error=\(String(describing: error), privacy: .public)")
             handleLink(.waiting)
         case .failed(let error):
+            Self.log.error("nw path failed peer=\(self.peerDescription, privacy: .public) error=\(String(describing: error), privacy: .public)")
             handleLink(.failed("\(error)"))
         case .setup, .preparing, .cancelled:
             break

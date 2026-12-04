@@ -13,6 +13,11 @@
 // over to it without signaling again. ICE wins once every step has failed (direct paths are preferred: no TURN quota,
 // no extra hop); with no step, it wins as soon as it connects. Late results of losers are discarded the same way. The
 // Host admits one session, so there is never a second one to "upgrade" to later.
+//
+// A pre-warmed relay doesn't keep: the Host's QUICServer drops a relay path that carries no QUIC session within 10 s
+// of attaching it (Glass Act's `classifyTimeoutS`), and the steps can take longer than that (13 s for two LAN
+// addresses, Direct Wireless, Tailscale and MagicDNS). So a relay held past `maxPrewarmAge` when it would win is
+// discarded (`bye`) and one fresh pre-warm takes its place, giving the session the Host's whole window.
 public import DarkoDirect
 public import DarkoSync
 public import Foundation
@@ -29,6 +34,9 @@ public enum ConnectionPathSelector {
     public static let usbListWait: Duration = .milliseconds(500)
     /// How long the Direct Wireless step browses peer-to-peer for the Host.
     public static let nearbyBudget: Duration = .seconds(4)
+    /// How long a pre-warmed relay may wait, connected and unused, and still win. Past this it is replaced: the Host
+    /// gives a relay path 10 s from attaching it to carry a QUIC session, so this leaves the handshake 4 s.
+    public static let maxPrewarmAge: Duration = .seconds(6)
 
     /// One direct address to try, with the time it gets.
     public struct DirectStep: Equatable, Sendable {
@@ -141,16 +149,19 @@ public enum ConnectionPathSelector {
     /// literal plan picks the `[Step]` overload; both give the same result for it.
     @_disfavoredOverload
     public static func select<Direct: Sendable, Relay: Sendable>(
-        plan: [DirectStep], racers: Racers<Direct, Relay>
+        plan: [DirectStep], racers: Racers<Direct, Relay>,
+        maxPrewarmAge: Duration = ConnectionPathSelector.maxPrewarmAge
     ) async -> Outcome<Direct, Relay> {
-        await select(plan: plan.map(Step.address), racers: racers)
+        await select(plan: plan.map(Step.address), racers: racers, maxPrewarmAge: maxPrewarmAge)
     }
 
     /// Races `plan`, walked in order, against the relay pre-warm and commits to one winner; every loser is
-    /// cancelled, and any result a loser still produces is discarded (an unused ICE session sends `bye`). Returns
-    /// once every racer has finished.
+    /// cancelled, and any result a loser still produces is discarded (an unused ICE session sends `bye`). A relay
+    /// that connected more than `maxPrewarmAge` before it would win is discarded too, and the relay pre-warms once
+    /// more: the fresh one wins as soon as it connects. Returns once every racer has finished.
     public static func select<Direct: Sendable, Relay: Sendable>(
-        plan: [Step], racers: Racers<Direct, Relay>
+        plan: [Step], racers: Racers<Direct, Relay>,
+        maxPrewarmAge: Duration = ConnectionPathSelector.maxPrewarmAge
     ) async -> Outcome<Direct, Relay> {
         await withTaskGroup(of: Event<Direct, Relay>.self) { group in
             group.addTask {
@@ -175,6 +186,8 @@ public enum ConnectionPathSelector {
             }
             var winner: Outcome<Direct, Relay>?
             var heldRelay: Relay?
+            var heldSince = ContinuousClock.now // when `heldRelay` connected
+            var refreshed = false
             var stepsDone = false
             var relayDone = racers.prewarmRelay == nil
             for await event in group {
@@ -200,14 +213,28 @@ public enum ConnectionPathSelector {
                     stepsDone = true
                 case .relay(let relay):
                     relayDone = true
-                    if winner == nil, !Task.isCancelled { heldRelay = relay } else { await racers.discardRelay(relay) }
+                    if winner == nil, !Task.isCancelled {
+                        heldRelay = relay
+                        heldSince = .now
+                    } else {
+                        await racers.discardRelay(relay)
+                    }
                 case .relayFailed:
                     relayDone = true
                 }
                 if winner == nil, stepsDone, let relay = heldRelay {
                     heldRelay = nil
-                    winner = .relay(relay)
-                    group.cancelAll()
+                    if !refreshed, let prewarm = racers.prewarmRelay, ContinuousClock.now - heldSince > maxPrewarmAge,
+                       !Task.isCancelled {
+                        // Stale: the Host has dropped its side, or is about to. A fresh one gets the whole window.
+                        refreshed = true
+                        relayDone = false
+                        await racers.discardRelay(relay)
+                        group.addTask { await prewarm().map { .relay($0) } ?? .relayFailed }
+                    } else {
+                        winner = .relay(relay)
+                        group.cancelAll()
+                    }
                 } else if winner == nil, stepsDone, relayDone {
                     winner = .failed
                 }

@@ -37,8 +37,9 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
 
     private var file: HostDirectoryFile
     private var engine: CKSyncEngine?
-    /// The edit time of each record handed to the engine, to tell whether it changed again before iCloud took it.
-    private var sending: [String: Date] = [:]
+    /// Each record as handed to the engine, to tell whether it changed again before iCloud took it (a merge can
+    /// change a record without moving its `editedAt`).
+    private var sending: [String: HostRecordV1] = [:]
     private let zoneID = CKRecordZone.ID(zoneName: CloudHostDirectory.zoneName)
     private let now: () -> Date
 
@@ -60,7 +61,11 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
     }
 
     public func save(_ record: HostRecordV1) throws {
-        guard snapshot.upsert(record) else { return }
+        try save(record, restoringRemoved: true)
+    }
+
+    public func save(_ record: HostRecordV1, restoringRemoved: Bool) throws {
+        guard snapshot.upsert(record, restoringRemoved: restoringRemoved) else { return }
         markUnsent([record.recordName])
         try persist()
     }
@@ -183,9 +188,14 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
                 let name = r.recordID.recordName
                 file.tags[name] = Self.tag(r)
                 guard let remote = Self.decode(r), remote.recordName == name else { continue }
+                let before = snapshot.records[name]
                 switch snapshot.receive(remote) {
                 case .keepLocal:
                     markUnsent([name])
+                    // A merge of both copies: the list may show something new.
+                    if let before, let after = snapshot.records[name], !after.isIdentical(to: before) {
+                        changed = true
+                    }
                 case .takeRemote, .insertRemote:
                     sent(name)
                     changed = true
@@ -214,7 +224,7 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
                 let name = r.recordID.recordName
                 file.tags[name] = Self.tag(r)
                 let handed = sending.removeValue(forKey: name)
-                if handed != nil, handed == snapshot.records[name]?.editedAt {
+                if let handed, let held = snapshot.records[name], held.isIdentical(to: handed) {
                     sent(name)
                 } else if file.unsent.contains(name) {
                     enqueue([name]) // changed again while iCloud was taking it
@@ -228,8 +238,8 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
                 sending[name] = nil
                 switch f.error.code {
                 case .serverRecordChanged:
-                    // Another device saved it first: newest wins, and ours goes again only if it is the newer one,
-                    // on top of iCloud's copy.
+                    // Another device saved it first: the two merge field by field, and the merge goes again on top
+                    // of iCloud's copy unless it is iCloud's copy.
                     if let server = f.error.serverRecord {
                         file.tags[name] = Self.tag(server)
                         if let remote = Self.decode(server), remote.recordName == name {
@@ -309,7 +319,7 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
         let record = file.tags[name].flatMap(Self.untag) ?? CKRecord(recordType: Self.recordType, recordID: id)
         record[Self.schemaField] = Self.schemaVersion
         record.encryptedValues[Self.payloadField] = payload
-        sending[name] = r.editedAt
+        sending[name] = r
         return record
     }
 

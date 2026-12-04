@@ -4,7 +4,9 @@
 // 8 × 4 upright grid and `NormalPhoneBand`; keys drive the `@MainActor @Observable` `MacKeyboardEngine` directly
 // (no `KeyboardState` wrapper, no view timers); a locked latch shows a bar under its glyph; `KeyLook` / `KeyFace`
 // keep Duo's flat system-keyboard look; the Paste control, Ctrl Alt Del, Windows faces, glass/clear horizontal-view
-// looks and the Keys sheet's descriptions are not ported. Accessibility identifier `darko.band`.
+// looks and the Keys sheet's descriptions are not ported. Accessibility identifier `darko.band`. Carbon Tier 3: a key's
+// touch is `@GestureState`, so a touch the system cancels (a notification, Control Center, the app going inactive)
+// lets the key go on the Mac: `onEnded` never comes for a cancelled gesture.
 import DarkoCore
 import SwiftUI
 import UIKit
@@ -252,20 +254,19 @@ private struct LatchKey: View {
     let keyboard: MacKeyboardEngine
     let key: MacKey
     let modifier: MacModifier
-    @State private var pressed = false
+    /// A finger is on the key (reset by SwiftUI when the touch ends or is cancelled).
+    @GestureState private var touching = false
 
     var body: some View {
         let latch = keyboard.latch(of: modifier)
         // ⌘ also shows held while the Apps key keeps the app switcher open.
         let lit = latch != .off || (modifier == keyboard.switcherModifier && keyboard.switcherOpen)
-        KeyFace(content: BandKeyCell.face(key), lit: lit, locked: latch == .locked, pressed: pressed)
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !pressed else { return }
-                    pressed = true
-                    keyboard.tapModifier(modifier)
-                }
-                .onEnded { _ in pressed = false })
+        KeyFace(content: BandKeyCell.face(key), lit: lit, locked: latch == .locked, pressed: touching)
+            .gesture(DragGesture(minimumDistance: 0).updating($touching) { _, state, _ in state = true })
+            .onChange(of: touching) { _, now in
+                // Latches on touch down; nothing to let go.
+                if now { keyboard.tapModifier(modifier) }
+            }
             .sensoryFeedback(.selection, trigger: latch)
             .accessibilityElement()
             .accessibilityLabel(BandKeyCell.accessibilityName(key, more: false))
@@ -290,32 +291,36 @@ private struct LatchKey: View {
 private struct HoldKey: View {
     let keyboard: MacKeyboardEngine
     let key: MacKey
+    /// A finger is on the key (reset by SwiftUI when the touch ends or is cancelled).
+    @GestureState private var touching = false
+    /// The key is down on the Mac.
     @State private var pressed = false
 
     var body: some View {
         KeyFace(content: BandKeyCell.face(key), pressed: pressed)
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !pressed else { return }
-                    pressed = true
-                    keyboard.beginKey(key)
-                }
-                .onEnded { _ in
-                    pressed = false
-                    keyboard.endKey(key)
-                })
-            .sensoryFeedback(.impact(weight: .light), trigger: pressed) { _, new in new }
-            .onDisappear {
-                if pressed {
-                    pressed = false
-                    keyboard.endKey(key)
-                }
+            .gesture(DragGesture(minimumDistance: 0).updating($touching) { _, state, _ in state = true })
+            .onChange(of: touching) { _, now in
+                if now { press() } else { release() }
             }
+            .sensoryFeedback(.impact(weight: .light), trigger: pressed) { _, new in new }
+            .onDisappear { release() }
             .accessibilityElement()
             .accessibilityLabel(BandKeyCell.accessibilityName(key, more: keyboard.showsMorePage))
             .accessibilityAddTraits(.isKeyboardKey)
             .accessibilityAction { keyboard.tap(key) }
             .accessibilityIdentifier(BandKeyCell.identifier(key))
+    }
+
+    private func press() {
+        guard !pressed else { return }
+        pressed = true
+        keyboard.beginKey(key)
+    }
+
+    private func release() {
+        guard pressed else { return }
+        pressed = false
+        keyboard.endKey(key)
     }
 }
 

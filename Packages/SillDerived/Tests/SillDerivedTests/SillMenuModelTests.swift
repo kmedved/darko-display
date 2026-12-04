@@ -93,6 +93,45 @@ struct SillMenuModelTests {
         #expect(source.fetches.count == 1)
     }
 
+    @Test("An older top level after a newer one (the bulk stream overtaken by the control stream) is dropped")
+    func olderTopIgnored() async {
+        let source = FakeMacMenuSource()
+        let model = MacMenuModel(source: source)
+        var changes = 0
+        model.onTopChanged = { _ in changes += 1 }
+        let newer = MacMenuTop(version: 5, appPID: 42, app: "Notes", menus: [MacMenuItem(index: 4, title: "View", submenu: true)])
+        model.receiveTop(newer)
+        let a = Task { await model.open(path: [4], title: "View", version: 5) }
+        await until { model.waitingCount == 1 && source.waiting == 1 }
+        model.receiveTop(top)                                            // version 3, late
+        #expect(model.state.version == 5 && model.state.menus.map(\.title) == ["View"])
+        #expect(changes == 1 && model.waitingCount == 1, "nothing redrawn, nothing waiting settled")
+        source.answer(.success(MacMenuPage(version: 5, appPID: 42, path: [4], items: [MacMenuItem(index: 0, title: "Zoom")])))
+        #expect(rows(await a.value).map(\.title) == ["Zoom"])
+        // The same version refreshes it (the app stopped answering); a newer one replaces it.
+        model.receiveTop(MacMenuTop(version: 5, appPID: 42, app: "Notes", menus: newer.menus, stale: true))
+        #expect(model.state.stale && changes == 2)
+        model.receiveTop(MacMenuTop(version: 6, appPID: 42, app: "Notes", menus: top.menus))
+        #expect(model.state.version == 6 && changes == 3)
+    }
+
+    @Test("Versions in serial-number arithmetic (RFC 1982): forward across the wrap, never back")
+    func serialVersions() {
+        #expect(MacMenuState.isCurrentOrNewer(4, than: 3) && MacMenuState.isCurrentOrNewer(3, than: 3))
+        #expect(!MacMenuState.isCurrentOrNewer(2, than: 3))
+        #expect(MacMenuState.isCurrentOrNewer(0, than: .max) && MacMenuState.isCurrentOrNewer(5, than: .max - 5))
+        #expect(!MacMenuState.isCurrentOrNewer(.max, than: 0))
+        #expect(!MacMenuState.isCurrentOrNewer(1 << 31, than: 0), "exactly 2³¹ apart: behind")
+        var state = MacMenuState()
+        let first = state.receive(MacMenuTop(version: .max, app: "A"))
+        let wrapped = state.receive(MacMenuTop(version: 1, app: "B"))
+        #expect(first && wrapped && state.version == 1, "past the wrap: newer")
+        let back = state.receive(MacMenuTop(version: .max, app: "A"))
+        #expect(!back && state.app == "B" && state.version == 1, "back before the wrap: dropped")
+        state.reset()
+        #expect(state.accepts(MacMenuTop(version: 0)), "after a reset any version is the first")
+    }
+
     @Test("A reset settles what waits with \"Not connected.\"")
     func resetSettles() async {
         let source = FakeMacMenuSource()

@@ -330,6 +330,8 @@ final class HostDirectoryModel {
     func connect(_ record: HostRecordV1) {
         let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp))
         guard let first = addresses.first else { return }
+        // This Connect chooses its own path (with its own relay pre-warm): a redial's pre-warm still in flight ends.
+        pathDial.cancelPrewarm()
         let deviceName = ViewerSession.computerName
         let relay = pathDial.configuration(for: record, deviceName: deviceName)
         let nearby = !links.isConnected && (links.isRememberedP2P(fp: record.fp) || links.askedNearby)

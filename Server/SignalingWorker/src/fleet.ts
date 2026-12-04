@@ -3,7 +3,7 @@
 // viewers, so without this anyone who finds the URL could host, allowlist themselves, and
 // spend the operator's TURN bandwidth. Fails closed: no valid `ALLOWED_HOST_FPS`, no Hosts.
 
-import { HEX64 } from "./auth";
+import { HEX64, roomFor } from "./auth";
 import type { Env } from "./env";
 
 export type HostPolicy =
@@ -60,5 +60,20 @@ export function hostAllowed(policy: HostPolicy, fp: string): boolean {
       return true;
     case "none":
       return false;
+  }
+}
+
+/**
+ * The rooms a policy enrolls: `roomFor(fp)` of each enrolled key, none for `none`, and null for
+ * `any` (every room). The edge router refuses every other room before a Durable Object exists.
+ */
+export async function enrolledRooms(policy: HostPolicy): Promise<ReadonlySet<string> | null> {
+  switch (policy.kind) {
+    case "enrolled":
+      return new Set(await Promise.all([...policy.fps].map(roomFor)));
+    case "any":
+      return null;
+    case "none":
+      return new Set();
   }
 }

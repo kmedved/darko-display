@@ -5,7 +5,8 @@
 // view timers); latches gain `.locked` (a second tap within `lockInterval`, as the system keyboard's caps lock);
 // `SpecialKeysLayout` is the band's one row (⌘ ⌥ ⌃ ⇧ esc ⇥ ← ↑ ↓ → …) and its "…" page (F1–F12, volume, navigation)
 // instead of Duo's 6 × 4 grid; the US letter layers, 16:10 tables, Remote Desktop / Windows targets and Ctrl Alt Del
-// are not ported. Three-finger touch shortcuts arrive through `DuoDerived.TouchShortcutSink`.
+// are not ported. Three-finger touch shortcuts arrive through `DuoDerived.TouchShortcutSink`. Carbon Tier 3: the
+// software keyboard's typing comes through here too (`softwareKey`), so the band's latches apply to it.
 import DarkoCore
 import DuoDerived
 import Foundation
@@ -339,6 +340,30 @@ final class MacKeyboardEngine: TouchShortcutSink {
         send(InputKind.keyDown, code: key.code, flags: flags)
     }
 
+    /// A key from the software keyboard's typing (`CanvasView.onSoftwareKey`), with the band's latches as a band key:
+    /// ⌘ latched, then "c" typed, sends ⌘C. `flags`: the typing's own (⇧ for a capital, fn for an arrow).
+    func softwareKey(code: UInt16, down: Bool, flags: UInt32) {
+        let id = "software.\(code)"
+        if down {
+            if let h = held[id] {
+                // Down again while down: the typing's own repeat.
+                send(InputKind.keyDown, code: h.code, flags: h.flags)
+                return
+            }
+            let modifierFlags = held.isEmpty ? pressLatchedModifiers() : activeModifiers.eventFlags | baseFlags
+            let sent = modifierFlags | flags
+            held[id] = (code, sent)
+            send(InputKind.keyDown, code: code, flags: sent)
+        } else {
+            guard let h = held.removeValue(forKey: id) else {
+                send(InputKind.keyUp, code: code, flags: flags | baseFlags)
+                return
+            }
+            send(InputKind.keyUp, code: h.code, flags: h.flags)
+            if held.isEmpty { releaseLatchedModifiers() }
+        }
+    }
+
     /// One repeat of a held key: another key down, as macOS's own repeat.
     func keyRepeat(_ key: MacKey) {
         guard key.repeats, let h = held[key.id] else { return }
@@ -435,11 +460,27 @@ final class MacKeyboardEngine: TouchShortcutSink {
         }
     }
 
-    /// Makes the trackpad's (and touch's) clicks carry this keyboard's latches. The engines hold this keyboard
-    /// weakly, so neither keeps the other alive.
+    /// Holds the latched modifiers down for the duration of a button press or drag, returning a closure that releases
+    /// them once the button lifts (`TrackpadEngine.modifierHold`).
+    func holdModifiers() -> () -> Void {
+        let alreadyDown = !modifiersDown.isEmpty
+        if !alreadyDown { _ = pressLatchedModifiers() }
+        let didPress = !alreadyDown && !modifiersDown.isEmpty
+        return { [weak self] in
+            guard let self, !alreadyDown else { return }
+            if didPress { self.releaseLatchedModifiers() }
+            self.closeAppSwitcher()
+        }
+    }
+
+    /// Makes the trackpad's (and touch's) clicks and drags carry this keyboard's latches. The engines hold this
+    /// keyboard weakly, so neither keeps the other alive.
     func attach(to pad: TrackpadEngine) {
         pad.modifierWrap = { [weak self] body in
             if let self { self.withModifiers(body) } else { body() }
+        }
+        pad.modifierHold = { [weak self] in
+            self?.holdModifiers() ?? {}
         }
     }
 

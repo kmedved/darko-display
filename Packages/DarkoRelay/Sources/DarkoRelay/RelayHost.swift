@@ -22,6 +22,9 @@ public final class RelayHost {
         /// Relay sessions negotiating or carrying media at once (the Worker allows 2 per room).
         public var maxConcurrentSessions: Int
         public var sessionOptions: ICESession.Options
+        /// How the room socket comes back after a drop: `.backoff`, which after a refusal that retrying can't fix
+        /// (1009 an `allow` too big, 4400, 4403 a key not in `ALLOWED_HOST_FPS`) waits 5 s, 10 s, 30 s, then 60 s
+        /// rather than knocking every second.
         public var reconnect: SignalingReconnectPolicy
         public var pingInterval: Duration
         public var connector: SignalingConnector
@@ -102,6 +105,8 @@ public final class RelayHost {
 
     /// Shutdown: every relay session ends with `bye` (revoking its TURN credentials), then the socket closes.
     public func stop() {
+        // `close()` posts each session's `bye` before it returns (the rest of its teardown is async), so every
+        // `bye` is in the client's outbox ahead of the `finish()`, which flushes the outbox before closing.
         for session in sessions.values { session.close() }
         sessions.removeAll()
         client?.finish()

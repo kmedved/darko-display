@@ -11,13 +11,18 @@
 //   HAL device's buffer frame size ÷ its rate; AVAudioEngineConfigurationChange and a default-output-
 //   device change rebuild the engine; and a `ProcessInfo` activity (`.latencyCritical`,
 //   `.userInitiatedAllowingIdleSystemSleep`) is held while the engine plays, so App Nap never stalls a
-//   Mac Viewer's sound when its window is occluded.
+//   Mac Viewer's sound when its window is occluded. A start the Mac refused is tried again (`OutputActivation`):
+//   after a wait that doubles from 1 s to 30 s, and at once when the default output device changes, a
+//   session starts or the person unmutes. Sill's block was cleared only by iOS's events, so on a Mac one
+//   refusal kept the sound off until a mute and unmute.
 // - Inputs are DarkoAudioWire's messages (stamps from `captureUS`, Host mach µs) and Glass Act's
 //   presented pictures (`picturePresented`), with the playout's `pictureLead` (default `.presented`).
 // - Picture in Picture as Sill's: `setPictureInPicture(active:paused:)` (two Bools for Sill's
 //   PictureInPicturePolicy.State) makes the sound heard while this Viewer's picture plays there
 //   (`PictureInPictureAudio.heard`); `holdSessionForPictureInPicture` and `preparePictureInPictureCategory`
 //   hold and prepare `SharedSession` as Sill's do, with os.Logger lines; `isHeard` reads the rule's answer.
+// - App Lock: `setAppLocked(true)` silences at once, with no fade (Lock Now in front, a lock or lease from
+//   Picture in Picture, the device's lock), a fade already under way included, until it opens.
 //   iOS keeps the app and scene foreground rules, `.playback` with `.mixWithOthers`, interruptions, route
 //   changes (headphones out mutes) and media-services resets.
 // - iOS 27 APIs where iOS 27 deprecates Sill's: interruptions from `didBecomeInactiveNotification` /
@@ -97,15 +102,25 @@ public final class AudioOutput: @unchecked Sendable {
     /// This Viewer's picture in Picture in Picture (AVKit's didStart … didStop), and paused there.
     private var pipActive = false
     private var pipPaused = false
-    /// The app and the scene in the foreground, or Picture in Picture playing (PictureInPictureAudio.heard).
+    /// App Lock locked: nothing heard, in front or in Picture in Picture (`setAppLocked`).
+    private var appLocked = false
+    /// Engines turned down by a fading stop, stopped `fadeWait` later (or at once by an App Lock lock).
+    private var fading: [SoundEngine] = []
+    /// The app and the scene in the foreground, or Picture in Picture playing, and App Lock open
+    /// (PictureInPictureAudio.heard).
     private var heard: Bool {
         PictureInPictureAudio.heard(appForeground: appForeground, sceneForeground: sceneForeground,
-                                    pipActive: pipActive, pipPaused: pipPaused)
+                                    pipActive: pipActive, pipPaused: pipPaused, appLocked: appLocked)
     }
     /// The session's connection is live (between `sessionStarted` and `sessionEnded`).
     private var sessionLive = false
-    /// A start that failed (iOS: the session refused during a call): no start until it may work again.
-    private var activationBlocked = false
+    /// A start that failed (iOS: the session refused during a call; macOS: no device, a HAL error) or an
+    /// interruption: no start until it may work again (macOS: tried again after a wait).
+    private var activation = OutputActivation()
+    /// For the tests (`@testable`): the sink instead of `SoundEngine.sinkFromDefaults`, and how many starts
+    /// to refuse first, as a system would.
+    private var sinkForTesting: SoundEngine.Sink?
+    private var refusalsForTesting = 0
     private var lastPacketAt: Double?
     /// When this queue last finished starting or stopping an engine: a packet that came before then
     /// waited for the Viewer, not the link, and the floor and the cover take when it came (rule 6).
@@ -157,7 +172,7 @@ public final class AudioOutput: @unchecked Sendable {
             self?.queue.async { self?.appForeground = true; self?.foregroundChanged() }
         })
         observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.queue.async { self?.activationBlocked = false; self?.updateSilence() }
+            self?.queue.async { self?.activation.clear(); self?.updateSilence() }
         })
         // iOS 27's interruption notifications: the session deactivated (by the system: a call, another
         // app's sound), then the system's recommendation on resuming. The contexts are Sendable.
@@ -220,6 +235,11 @@ public final class AudioOutput: @unchecked Sendable {
             decoder = nil
             playing = nil
             sessionLive = true
+            #if os(macOS)
+            // A new session tries again at once (iOS waits for its own events: a call may still be on).
+            activation.clear()
+            updateSilence()
+            #endif
             self.away = away
             model.away(away)
             stats.withLock { $0 = (nil, 0, false) }
@@ -252,7 +272,7 @@ public final class AudioOutput: @unchecked Sendable {
         queue.async { [self] in
             guard muted != on else { return }
             muted = on
-            if !on { activationBlocked = false }
+            if !on { activation.clear() }
             updateSilence()
             if on { stopEngine(reason: "muted", fade: true) }
         }
@@ -280,8 +300,23 @@ public final class AudioOutput: @unchecked Sendable {
         }
     }
 
-    /// Whether the sound is heard now (the foreground rules and Picture in Picture; mute aside). Waits for
-    /// `queue`: never call it from there.
+    /// App Lock locked (`true`) or opened. Locked, nothing is heard, in front or in Picture in Picture, and the
+    /// engine stops at once with no fade (a fade already under way included): nothing of the Mac's sound
+    /// plays behind the lock, not even a 50 ms tail. Opened, the foreground and Picture in Picture rules hold
+    /// again and the next packet starts the engine. Any thread (the work runs next on `queue`, never after a
+    /// packet that came after the call).
+    public func setAppLocked(_ locked: Bool) {
+        queue.async { [self] in
+            guard appLocked != locked else { return }
+            appLocked = locked
+            playoutSay("audio: App Lock \(locked ? "locked: sound off at once" : "opened: sound \(heard ? "heard" : "not heard")")")
+            updateSilence()
+            if locked { stopEngine(reason: "App Lock locked", fade: false) }
+        }
+    }
+
+    /// Whether the sound is heard now (the foreground rules, Picture in Picture and App Lock; mute aside).
+    /// Waits for `queue`: never call it from there.
     public var isHeard: Bool { queue.sync { heard } }
 
     /// The session goes away from home or comes home (the cover's start and bounds). Any thread.
@@ -362,6 +397,22 @@ public final class AudioOutput: @unchecked Sendable {
     /// The last second's numbers, for a HUD. Any thread.
     public var latestSecond: AudioPlayout.Second? { stats.withLock { $0.last } }
 
+    // MARK: - For the tests (`@testable`; each waits for `queue`)
+
+    /// The sink the next engines use (nil: `SoundEngine.sinkFromDefaults`), and how many starts to refuse
+    /// first, as a system would.
+    func setForTesting(sink: SoundEngine.Sink?, refuseStarts: Int) {
+        queue.sync { sinkForTesting = sink; refusalsForTesting = refuseStarts }
+    }
+
+    var activationForTesting: OutputActivation { queue.sync { activation } }
+    var engineRunsForTesting: Bool { queue.sync { engine?.running == true } }
+
+    #if os(macOS)
+    /// What the default output device's listener does when the device changes.
+    func defaultOutputDeviceChangedForTesting() { queue.sync { defaultDeviceChanged() } }
+    #endif
+
     // MARK: - Formats and packets
 
     private func receiveFormat(_ f: AudioFormatMessage) {
@@ -384,7 +435,9 @@ public final class AudioOutput: @unchecked Sendable {
         let now = ViewerClock.now()
         lastPacketAt = now
         startSecondTimer()
-        if !muted, heard, !activationBlocked, engine == nil { startEngine() }
+        // macOS: a refused start whose wait is over is tried again now.
+        if activation.retry(at: now) { updateSilence() }
+        if !muted, heard, !activation.blocked, engine == nil { startEngine() }
         let stamp = ViewerClock.seconds(fromUS: p.captureUS)
         for (i, data) in p.packets.enumerated() {
             let now = ViewerClock.now()
@@ -497,10 +550,18 @@ public final class AudioOutput: @unchecked Sendable {
     // MARK: - The engine
 
     private func startEngine() {
-        let made = SoundEngine(manual: SoundEngine.sinkFromDefaults == .manual, queue: queue)
-        switch made.start() {
+        let made = SoundEngine(manual: (sinkForTesting ?? SoundEngine.sinkFromDefaults) == .manual, queue: queue)
+        let started: SoundEngine.Started
+        if refusalsForTesting > 0 {
+            refusalsForTesting -= 1
+            started = .failure("refused for a test")
+        } else {
+            started = made.start()
+        }
+        switch started {
         case .success:
             engine = made
+            activation.started()
             apply(model.reset(.playback))   // a new timeline: what waited for the last one goes
             readLatencies()
             routeSeen = made.routeName
@@ -519,34 +580,53 @@ public final class AudioOutput: @unchecked Sendable {
                        + "delay \(Self.ms(model.delay(now: now, lag: lag))) (need \(Self.ms(model.need(now: now))): jitter \(Self.ms(model.cover(now: now))), "
                        + "picture \(lag.map { Self.ms($0) } ?? "none") + 1 frame \(Self.ms(1 / streamFPS)))")
         case .failure(let reason):
-            activationBlocked = true
+            #if os(macOS)
+            activation.refused(at: ViewerClock.now(), retries: true)
+            let again = activation.retryAt.map { "; tried again in \(Self.ms($0 - ViewerClock.now()))" } ?? ""
+            #else
+            activation.refused(at: ViewerClock.now(), retries: false)
+            let again = ""
+            #endif
             updateSilence()
-            playoutSay("audio: no sound: \(reason)")
+            playoutSay("audio: no sound: \(reason)\(again)")
         }
         engineBusyUntil = ViewerClock.now()
     }
 
     /// Stops the engine (iOS: lets the session go once no engine of the app plays; macOS: ends the
     /// activity). `fade` turns the player down first and stops the engine once the mixer has ramped it to
-    /// silence (the mixer ramps a volume change over 25 ms, so it waits 50 ms).
+    /// silence (the mixer ramps a volume change over 25 ms, so it waits 50 ms). Without `fade` it stops at
+    /// once, and so do the engines of fades still under way.
     private func stopEngine(reason: String?, fade: Bool = false) {
         deadlineTimer?.cancel()
         deadlineTimer = nil
         apply(model.reset(.playback))
         kept = [:]
+        if !fade { stopFading() }
         guard let e = engine else { return }
         engine = nil
         if fade {
             e.turnDown()
+            fading.append(e)
             queue.asyncAfter(deadline: .now() + Self.fadeWait) { [weak self] in
                 e.stop()
-                self?.engineBusyUntil = ViewerClock.now()
+                guard let self else { return }
+                self.fading.removeAll { $0 === e }
+                self.engineBusyUntil = ViewerClock.now()
             }
         } else {
             e.stop()
             engineBusyUntil = ViewerClock.now()
         }
         if let reason, reason != "idle" { playoutSay("audio: engine off (\(reason))") }
+    }
+
+    /// The engines a fading stop turned down, stopped now (their `fadeWait` then finds them stopped).
+    private func stopFading() {
+        guard !fading.isEmpty else { return }
+        for e in fading { e.stop() }
+        fading = []
+        engineBusyUntil = ViewerClock.now()
     }
 
     private func readLatencies() {
@@ -556,14 +636,15 @@ public final class AudioOutput: @unchecked Sendable {
 
     private func foregroundChanged() {
         updateSilence()
-        if !heard { stopEngine(reason: pipActive ? "Picture in Picture paused" : "in the background", fade: true) }
+        // Under App Lock the engine has stopped already, at once (`setAppLocked`).
+        if !heard { stopEngine(reason: pipActive ? "Picture in Picture paused" : "in the background", fade: !appLocked) }
     }
 
     /// Nothing is decoded while the sound cannot be heard: muted, in the background, or with a start
     /// refused. Each packet still counts for the floor and the cover; once it can be heard again the
     /// decoder's state is stale, so the next packet starts it afresh (a `.playback` reset).
     private func updateSilence() {
-        let silent = muted || !heard || activationBlocked
+        let silent = muted || !heard || activation.blocked
         guard silent != model.muted else { return }
         model.mute(silent)
         if !silent { apply(model.reset(.playback)) }
@@ -580,6 +661,12 @@ public final class AudioOutput: @unchecked Sendable {
     /// The default output device changed: the engine is rebuilt on the new device by the next packet.
     /// On `queue` (the listener's queue).
     private func defaultDeviceChanged() {
+        if activation.blocked {
+            // A start the old device refused may work on the new one: the next packet tries.
+            activation.clear()
+            updateSilence()
+            playoutSay("audio: the default output device changed: trying to start again")
+        }
         guard let e = engine, !e.manual else { return }
         stopEngine(reason: "the default output device changed")
     }
@@ -589,7 +676,7 @@ public final class AudioOutput: @unchecked Sendable {
     /// The system deactivated the session (`didBecomeInactiveNotification`): it has stopped the engine,
     /// and nothing starts it again until the interruption ends.
     private func interruptionBegan() {
-        activationBlocked = true
+        activation.interrupted()
         updateSilence()
         stopEngine(reason: "interrupted")
     }
@@ -597,7 +684,7 @@ public final class AudioOutput: @unchecked Sendable {
     /// The interruption ended (`resumptionRecommendationNotification`): with "should resume" the next
     /// packet starts the engine; without, once the app is active again or the person unmutes.
     private func interruptionEnded(shouldResume: Bool) {
-        activationBlocked = !shouldResume
+        if shouldResume { activation.clear() } else { activation.interrupted() }
         updateSilence()
     }
 
@@ -631,6 +718,8 @@ public final class AudioOutput: @unchecked Sendable {
         // Every object of the old media services is gone: the next packet builds a new engine and session.
         engine?.abandon()
         engine = nil
+        for e in fading { e.abandon() }
+        fading = []
         apply(model.reset(.playback))
         kept = [:]
         playoutSay("audio: media services were reset")

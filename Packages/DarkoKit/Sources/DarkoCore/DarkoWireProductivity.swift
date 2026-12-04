@@ -162,7 +162,8 @@ public enum UnlockPasswordRules {
 /// `UNLOCK_RESULT.result`.
 public enum UnlockResultCode: UInt8, Sendable, Codable, CaseIterable {
     case unlocked = 0
-    /// Typed once, still locked after the Host's 6 s check. The only code that counts as a miss.
+    /// Typed once, still locked after the Host's check (12 s since Fable review §2; 6 s before). The only code that
+    /// counts as a miss.
     case wrongPassword = 1
     case rateLimited = 2
     case notLocked = 3

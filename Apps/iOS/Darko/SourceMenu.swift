@@ -4,7 +4,8 @@
 // DarkoCore's `SourceViewRules`: Follow Pointer moves Fit to Screen to Scale; picking a monitor moves Fit to Screen to
 // that monitor at Scale (the virtual display mirrors them all); Strict Lossless never asks for Scale.
 // M2 (extras blueprint §3.2): with two or more screens on the Mac, "All Screens…" opens the map of them
-// (`AllScreensSheet`), where a tap shows that screen.
+// (`AllScreensSheet`), where a tap shows that screen. Fable review: the label, its symbol and the checkmarks name the
+// Source the Mac shows (`effective`): a Scale Source under Strict Lossless shows Native, so it says "Source: Native".
 import DarkoCore
 import GlassActSession
 import SwiftUI
@@ -48,14 +49,17 @@ struct SourceMenu: View {
                 .disabled(!supportsWindowList)
             }
         } label: {
-            Label("Source: \(Self.title(model.source))", systemImage: Self.symbol(model.source))
+            Label("Source: \(Self.title(shown))", systemImage: Self.symbol(shown))
         }
         .menuOrder(.fixed)
         .accessibilityIdentifier("darko.sourceMenu")
     }
 
+    /// The Source the Mac shows (Strict Lossless never asks for Scale).
+    private var shown: SourceSelection { Self.effective(model.source, strictLossless: model.strictLossless) }
+
     private var sizing: PhysicalSizing? {
-        if case let .display(.physical(_, s)) = model.source { return s }
+        if case let .display(.physical(_, s)) = shown { return s }
         return nil
     }
 
@@ -92,6 +96,15 @@ struct SourceMenu: View {
             Label(title, systemImage: symbol)
             Text(detail)
         }
+    }
+
+    /// What the Mac shows for `source`: Strict Lossless never asks for Scale (`GeometryPolicy.request` sends Native
+    /// instead), so a Scale Source is Native there. Every other Source is itself.
+    static func effective(_ source: SourceSelection, strictLossless: Bool) -> SourceSelection {
+        if strictLossless, case let .display(.physical(id, .scaleToFit)) = source {
+            return .display(.physical(displayID: id, sizing: .native))
+        }
+        return source
     }
 
     static func title(_ source: SourceSelection) -> String {

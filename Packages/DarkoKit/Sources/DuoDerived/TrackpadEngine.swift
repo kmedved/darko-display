@@ -1,7 +1,8 @@
 // Adapted from Duo Desktop app/DuoDesktop/Trackpad.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
 // darko-display changes: `@MainActor` for Swift 6 (Duo documents it as "Main thread"); public API; the Host's
 // pointer is followed whenever the pad is idle (Duo stops at the first touch), and `adopt` takes the pointer from a
-// touch or pointer on the picture, with an injected clock for the echo window.
+// touch or pointer on the picture, with an injected clock for the echo window; `modifierHold` keeps the latched
+// modifiers down from a press to its release, so a drag's moves and its up carry them too.
 import CoreGraphics
 import Foundation
 
@@ -20,6 +21,15 @@ public final class TrackpadEngine {
     public let sink: any InputSink
     /// Wraps clicks so latched keyboard modifiers apply (Command-click).
     public var modifierWrap: (() -> Void) -> Void = { $0() }
+    /// Holds the latched keyboard modifiers down from a button's press until every button this pad pressed is up
+    /// again, so each event of a modifier-drag carries them, as on a Mac whose modifier key stays down: ⌥-drag to
+    /// copy, ⇧-drag to extend a selection, ⌘-drag. Called right before the button goes down (a click button's press,
+    /// a tap-and-hold drag's start), it presses them and returns what lifts them, which the pad calls once, right
+    /// after the last up (held-back ups after a screen switch included; `releaseAll` too). Set by the session (the
+    /// keyboard). Nil: `modifierWrap` around the press alone, and the modifiers lift before the drag moves.
+    public var modifierHold: (() -> () -> Void)?
+    /// What lifts the modifiers `modifierHold` pressed for the press under way.
+    private var heldModifiersRelease: (() -> Void)?
     /// The pointer moved here (canvas px): the view draws it at once, ahead of the Host's report.
     public var onPointer: ((Int, Int) -> Void)?
 
@@ -115,6 +125,7 @@ public final class TrackpadEngine {
         pendingUps = []
         let p = pixel
         for up in ups { sink.sendInput(kind: InputKind.buttonUp, x: p.0, y: p.1, a: up.count, b: up.button) }
+        liftHeldModifiersIfIdle()
     }
 
     /// The pointer was put here another way (a touch on the picture, a pointer's hover or click), canvas pixels: the
@@ -176,11 +187,13 @@ public final class TrackpadEngine {
         placedLocally()
         let p = pixel
         let sink = sink
-        modifierWrap {
+        let click = {
             sink.sendInput(kind: InputKind.move, x: p.0, y: p.1, a: 0, b: 0)
             sink.sendInput(kind: InputKind.buttonDown, x: p.0, y: p.1, a: count, b: button)
             sink.sendInput(kind: InputKind.buttonUp, x: p.0, y: p.1, a: count, b: button)
         }
+        // Modifiers already held for a press under way (`modifierHold`) apply as they are.
+        if heldModifiersRelease != nil { click() } else { modifierWrap(click) }
     }
 
     /// Whether a touch landing at `time` follows a tap closely enough to start a drag (tap, then touch and hold).
@@ -189,6 +202,8 @@ public final class TrackpadEngine {
         return time - last.time <= Self.multiClickInterval
     }
 
+    /// Tap and hold: the Mac's left button goes down here, with the latched modifiers held until the drag's up
+    /// (`modifierHold`), so every move of the drag carries them.
     public func beginDrag() {
         guard !dragging else { return }
         touchedYet = true
@@ -198,7 +213,8 @@ public final class TrackpadEngine {
         // The Left click button already holds the Mac's button down: nothing more to press.
         guard !heldButtons.contains(0) else { return }
         let p = pixel
-        sink.sendInput(kind: InputKind.buttonDown, x: p.0, y: p.1, a: 1, b: 0)
+        let sink = sink
+        pressWithModifiers { sink.sendInput(kind: InputKind.buttonDown, x: p.0, y: p.1, a: 1, b: 0) }
     }
 
     public func endDrag() {
@@ -208,6 +224,23 @@ public final class TrackpadEngine {
         if switching { return pendingUps.append((0, 1)) }
         let p = pixel
         sink.sendInput(kind: InputKind.buttonUp, x: p.0, y: p.1, a: 1, b: 0)
+        liftHeldModifiersIfIdle()
+    }
+
+    /// A button goes down with the latched modifiers: held from here until every button this pad pressed is up
+    /// (`modifierHold`; pressed once, whatever goes down meanwhile), or wrapped around this press alone.
+    private func pressWithModifiers(_ press: () -> Void) {
+        guard let modifierHold else { return modifierWrap(press) }
+        if heldModifiersRelease == nil { heldModifiersRelease = modifierHold() }
+        press()
+    }
+
+    /// Nothing this pad pressed is down any more (no click button, no drag, no up held back by a screen switch): the
+    /// modifiers held since the press go up, after the last up.
+    private func liftHeldModifiersIfIdle() {
+        guard heldButtons.isEmpty, !dragging, pendingUps.isEmpty, let lift = heldModifiersRelease else { return }
+        heldModifiersRelease = nil
+        lift()
     }
 
     // MARK: Click buttons
@@ -235,19 +268,21 @@ public final class TrackpadEngine {
         // A trackpad drag already holds the left button down.
         if button == 0 && dragging { return }
         let sink = sink
-        modifierWrap {
+        pressWithModifiers {
             sink.sendInput(kind: InputKind.move, x: p.0, y: p.1, a: 0, b: 0)
             sink.sendInput(kind: InputKind.buttonDown, x: p.0, y: p.1, a: count, b: button)
         }
     }
 
-    /// The click button came up: the Mac's button goes up where the pointer is now.
+    /// The click button came up: the Mac's button goes up where the pointer is now (then the modifiers held since
+    /// the press, if nothing else is down).
     public func releaseButton(_ button: Int) {
         guard heldButtons.remove(button) != nil else { return }
         if button == 0 && dragging { return }
         if switching { return pendingUps.append((button, lastPress?.count ?? 1)) }
         let p = pixel
         sink.sendInput(kind: InputKind.buttonUp, x: p.0, y: p.1, a: lastPress?.count ?? 1, b: button)
+        liftHeldModifiersIfIdle()
     }
 
     // MARK: Scroll button
@@ -300,6 +335,11 @@ public final class TrackpadEngine {
         resetScroll()
         // A disconnect or a failed switch: nothing waits for the Host's answer; held ups go where the pointer is.
         switchEnded(at: nil)
+        // Nothing stays held: the modifiers go up last, whatever is left.
+        if let lift = heldModifiersRelease {
+            heldModifiersRelease = nil
+            lift()
+        }
     }
 
     private func clamp() {

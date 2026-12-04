@@ -23,6 +23,11 @@
 // blits on the engine's queue with the display link's presenter (`setPiPPump`), handing its last frame back to the
 // picture when it stops; nothing is fed while the app lock pauses the picture or it is hidden; the Mac's cursor is
 // handed to the feeder in canvas pixels; the window's scene is reported (`onWindowSceneChanged`).
+// Carbon Tier 1/3: while the pump blits the display link neither runs nor presents (one presenter drains the dirty
+// tiles at a time), and the pump's frames handed to Picture in Picture report their capture times as presented
+// (`recordGlassToGlass`: the sound's lip-sync and the delay readout keep working in Picture in Picture); the software
+// keyboard's typing goes through the band's keyboard when the window hands it one (`onSoftwareKey`: a latched ⌘ then
+// "c" typed is ⌘C), instead of straight to the Mac.
 import AVFoundation
 import DarkoCore
 import DuoDerived
@@ -96,6 +101,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     var onPointerPlaced: ((Int, Int) -> Void)?
     /// The on-screen keyboard went down without being asked to here (the KeyBar's Hide Keyboard).
     var onSoftwareKeyboardHidden: (() -> Void)?
+    /// The software keyboard's keys (code, down, flags), through the window's `MacKeyboardEngine` (its latches). Nil:
+    /// straight to the Mac.
+    var onSoftwareKey: ((UInt16, Bool, UInt32) -> Void)?
     /// The view's screen: its maximum refresh rate (Hz), for the sound's timing.
     var onDisplayRefresh: ((Double) -> Void)?
     /// The Mac's full display width (HOST_DISPLAY), canvas pixels; nil: the canvas's own.
@@ -164,7 +172,14 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             self.onHostCursor?(self.controller.cursorX, self.controller.cursorY)
             self.cursorMoved()
         }
-        keyboard.onKey = { [weak self] code, down, flags in self?.sendKey(code, down: down, flags: flags) }
+        keyboard.onKey = { [weak self] code, down, flags in
+            guard let self else { return }
+            if let route = self.onSoftwareKey {
+                route(code, down, flags)
+            } else {
+                self.sendKey(code, down: down, flags: flags)
+            }
+        }
         keyboard.onPresses = { [weak self] presses, down in self?.handle(presses, down: down) ?? false }
         addSubview(keyboard)
         installGestures()
@@ -205,6 +220,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let link = CADisplayLink(target: self, selector: #selector(present))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
+        link.isPaused = paused || pump != nil
         self.link = link
     }
 
@@ -214,18 +230,20 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         setPiPPump(false, fps: 0)
     }
 
-    /// The app lock is up: no new frames reach the screen (and no blits run) until it opens.
+    /// The app lock is up: no new frames reach the screen (and no blits run) until it opens. The link also rests while
+    /// Picture in Picture's pump blits.
     var paused = false {
         didSet {
-            link?.isPaused = paused
+            link?.isPaused = paused || pump != nil
             updatePiPFeedAllowed()
         }
     }
 
     @objc private func present() {
         let engine = controller.engine
-        // Nothing new and nothing owed: no queue hop at all while the picture is idle (Carbon B.6).
-        guard !blitInFlight, !paused, presenter.wantsBlit(from: engine) else { return }
+        // Nothing new and nothing owed: no queue hop at all while the picture is idle (Carbon B.6). Never while the
+        // pump blits: one presenter, one drain of its dirty tiles at a time.
+        guard pump == nil, !blitInFlight, !paused, presenter.wantsBlit(from: engine) else { return }
         blitInFlight = true
         let presenter = self.presenter
         let generation = presenterGeneration
@@ -275,17 +293,20 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             guard pump == nil || pumpFPS != fps else { return }
             pump?.cancel()
             let box = pipBox, engine = controller.engine
-            let timer = DispatchSource.makeTimerSource(queue: controller.queue)
-            timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / fps), leeway: .milliseconds(4))
-            timer.setEventHandler { box.pumpTick(engine: engine) }
+            // Build the timer inside `nonisolated` `PiPQueueBox` so Swift 6 never attaches `@MainActor` executor
+            // isolation to the `DispatchSource` handler running on `controller.queue`.
+            let timer = box.makePumpTimer(queue: controller.queue, fps: fps, engine: engine,
+                                          presented: PiPQueueBox.glassToGlassForwarder(to: controller))
             controller.queue.async { box.pumpStarted() }
             timer.resume()
             pump = timer
             pumpFPS = fps
+            link?.isPaused = true
         } else if let timer = pump {
             timer.cancel()
             pump = nil
             pumpFPS = 0
+            link?.isPaused = paused
             let box = pipBox
             controller.queue.async { [weak self] in
                 guard let last = box.pumpStopped() else { return }
@@ -1042,7 +1063,7 @@ extension CanvasView: PiPCanvas {
 
 /// Picture in Picture's state on the engine's queue (`controller.queue`), and only there: the presenter the display
 /// link and the pump share, its generation, the feeder, whether feeding is allowed, and the last surface blitted.
-private final class PiPQueueBox: @unchecked Sendable {
+final class PiPQueueBox: @unchecked Sendable {
     var presenter: SurfacePresenter
     var generation: Int
     var feeder: PiPFrameFeeder?
@@ -1064,16 +1085,49 @@ private final class PiPQueueBox: @unchecked Sendable {
         if tee, feedAllowed { feeder?.push(surface) }
     }
 
+    /// Builds a `DispatchSourceTimer` in a `nonisolated` context so Swift 6 never injects a `@MainActor` executor
+    /// assertion onto a handler scheduled on a background queue.
+    nonisolated static func makeBackgroundPumpTimer(
+        queue: DispatchQueue, fps: Int, tick: @escaping @Sendable () -> Void
+    ) -> any DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / max(1, fps)), leeway: .milliseconds(4))
+        timer.setEventHandler(handler: DispatchWorkItem(block: tick))
+        return timer
+    }
+
     func pumpStarted() {
         pumped = false
         pushedSinceStart = false
     }
 
-    func pumpTick(engine: ViewerEngine) {
+    /// `presented`: a frame handed to Picture in Picture (its capture times, and now), on `queue`.
+    func makePumpTimer(queue: DispatchQueue, fps: Int, engine: ViewerEngine,
+                       presented: @escaping @Sendable ([UInt64], UInt64) -> Void) -> any DispatchSourceTimer {
+        Self.makeBackgroundPumpTimer(queue: queue, fps: fps) { [self] in
+            self.pumpTick(engine: engine, presented: presented)
+        }
+    }
+
+    /// The pump's frame went to Picture in Picture: its capture times reach the controller on the main queue, as the
+    /// display link's do (`recordGlassToGlass`, the sound's lip-sync and the delay readout).
+    nonisolated static func glassToGlassForwarder(to controller: ViewerController)
+        -> @Sendable ([UInt64], UInt64) -> Void {
+        { [weak controller] captureTimestampsUS, presentedUS in
+            guard let controller else { return }
+            DispatchQueue.main.async {
+                controller.recordGlassToGlass(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS)
+            }
+        }
+    }
+
+    func pumpTick(engine: ViewerEngine, presented: ([UInt64], UInt64) -> Void = { _, _ in }) {
         if presenter.wantsBlit(from: engine), let frame = presenter.blit(from: engine) {
             lastSurface = frame.surface
             pumped = true
-            if feedAllowed { feeder?.push(frame.surface) }
+            if feedAllowed, feeder?.push(frame.surface) == .enqueued, !frame.captureTimestampsUS.isEmpty {
+                presented(frame.captureTimestampsUS, MonotonicClock.nowUS)
+            }
         } else if !pushedSinceStart, feedAllowed, let surface = lastSurface {
             feeder?.push(surface)
         }

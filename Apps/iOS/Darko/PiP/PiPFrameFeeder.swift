@@ -6,7 +6,8 @@
 // queue that blits, so a surface is read in the same queue turn that produced it. The gate (App Lock, the lease
 // deadline), the cursor and the cadence are behind `lock` and written on main. A push checks the gate before it
 // reads the surface and again, under the lock, as it enqueues; `flushAndRemoveImage()` flushes under the same lock,
-// so a frame copied while App Lock locked can never land after the flush that erased the PiP window.
+// so a frame copied while App Lock locked can never land after the flush that erased the PiP window. Its `async` form
+// returns only once the renderer has taken the image away (AVKit's restore waits on it).
 //
 // iOS 27 SDK: `AVSampleBufferVideoRenderer`'s own `enqueue`, `flush`, `flush(removingDisplayedImage:…)` and
 // `isReadyForMoreMediaData` are deprecated for Swift (and the layer's `flushAndRemoveImage()` since iOS 18). The
@@ -118,9 +119,10 @@ struct PiPCursorSprites {
 
 final class PiPFrameFeeder: @unchecked Sendable {
     /// The renderer's side, injectable for tests: enqueue one sample buffer (handed over: the feeder keeps no
-    /// reference), whether it takes frames now, flush (removing the displayed image or not).
+    /// reference), whether it takes frames now, flush (removing the displayed image or not). Queued frames are dropped
+    /// before a flush returns; a removing flush hands back the task that ends once the image is gone (nil: gone).
     typealias Enqueue = (sending CMSampleBuffer) -> PiPEnqueueResult
-    typealias Flush = (_ removingDisplayedImage: Bool) -> Void
+    typealias Flush = (_ removingDisplayedImage: Bool) -> Task<Void, Never>?
 
     private let enqueueSink: Enqueue
     private let isReadySink: () -> Bool
@@ -198,11 +200,17 @@ final class PiPFrameFeeder: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Erases what the PiP layer shows and drops what is queued, at once.
+    /// Erases what the PiP layer shows and drops what is queued, at once; the image goes as the renderer gets to it
+    /// (App Lock's lock, the device's, the lease).
     func flushAndRemoveImage() {
-        lock.lock()
-        flushSink(true)
-        lock.unlock()
+        startRemovingFlush()
+    }
+
+    /// The same erase, returning only once the renderer has taken the image away: AVKit's restore is answered after
+    /// it, so the PiP window never animates a desktop frame back into a locked app. Lock first (`setLocked(true)`),
+    /// or a new frame may show again after it.
+    func flushAndRemoveImage() async {
+        await startRemovingFlush()?.value
     }
 
     /// The cursor, from `CanvasView.updateCursorLayer()`.
@@ -270,7 +278,7 @@ final class PiPFrameFeeder: @unchecked Sendable {
         case .enqueued: return .enqueued
         case .dropped: return .notReady
         case .needsFlush:
-            flushSink(false)
+            _ = flushSink(false)
             return .failed
         }
     }
@@ -281,11 +289,18 @@ final class PiPFrameFeeder: @unchecked Sendable {
         locked || blockAfter.map { t >= $0 } == true
     }
 
+    /// The removing flush, under `lock` so no frame copied before it is enqueued after it; the wait for the image to
+    /// go is the caller's, outside the lock.
+    @discardableResult
+    private func startRemovingFlush() -> Task<Void, Never>? {
+        lock.withLock { flushSink(true) }
+    }
+
     /// Under `lock`: past the deadline, erase the window once.
     private func eraseForDeadlineLocked() {
         guard !locked, blockAfter != nil, !deadlineErased else { return }
         deadlineErased = true
-        flushSink(true)
+        _ = flushSink(true)
     }
 
     private func source(for surface: IOSurface) -> CVPixelBuffer? {
@@ -426,7 +441,8 @@ final class PiPFrameFeeder: @unchecked Sendable {
 }
 
 /// The real renderer side: a render synchronizer running on the host clock (the sample buffers' timeline) and the
-/// renderer's iOS 27 receiver. Calls are serialized by the feeder's lock; the removing flush finishes on its own.
+/// renderer's iOS 27 receiver. Calls are serialized by the feeder's lock; the removing flush finishes in a task of its
+/// own, handed back so a caller can wait for the image to be gone.
 private final class PiPRendererLink: @unchecked Sendable {
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let receiver: AVSampleBufferVideoRenderer.Receiver
@@ -459,14 +475,15 @@ private final class PiPRendererLink: @unchecked Sendable {
         }
     }
 
-    func flush(removingImage: Bool) {
+    /// Drops what is queued at once; removing the image too, the task that ends once it is gone.
+    func flush(removingImage: Bool) -> Task<Void, Never>? {
         receiver.flush()
         state.lock()
         needsFlush = false
         if removingImage { removingFlushes += 1 }
         state.unlock()
-        guard removingImage else { return }
-        Task { [self] in
+        guard removingImage else { return nil }
+        return Task { [self] in
             await receiver.flush(removingDisplayedImage: true)
             removingFlushDone()
         }

@@ -77,7 +77,10 @@ struct WindowLedgerStoreTests {
         let dir = try FileManager.default.attributesOfItem(atPath: store.url.deletingLastPathComponent().path)
         #expect((dir[.posixPermissions] as? NSNumber)?.intValue == 0o700)
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: store.url.deletingLastPathComponent().path)
-        #expect(leftovers == [WindowLedgerStore.fileName], "no temporary file left behind: \(leftovers)")
+        #expect(leftovers.sorted() == [WindowLedgerStore.fileName, store.lockURL.lastPathComponent],
+                "no temporary file left behind (the lock's file stays): \(leftovers)")
+        let lock = try FileManager.default.attributesOfItem(atPath: store.lockURL.path)
+        #expect((lock[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         store.remove(7)
         #expect(!FileManager.default.fileExists(atPath: store.url.path))
         #expect(store.lastWriteError == nil)

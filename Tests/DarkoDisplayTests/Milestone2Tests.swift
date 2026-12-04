@@ -96,21 +96,111 @@ struct Milestone2Tests {
 
     // MARK: Keeping awake (Carbon B.7)
 
-    @Test("Behind the lock the screen may sleep")
+    @Test("Behind the lock the screen may sleep: a return past the relock, in the app's order (the lock first)")
     func lockLetsTheScreenSleep() {
-        let model = Fixtures.model()
-        model.setLocked(false)
+        let suite = "darko.tests.m2.lockLetsTheScreenSleep"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        var now = Date(timeIntervalSinceReferenceDate: 2_000_000)
+        let lock = AppLock(defaults: defaults, authenticator: RefusingAuthenticator(), now: { now },
+                           passedForPicture: true)
+        #expect(lock.required)
+        #expect(!lock.locked)
+        let shared = SharedAppLock(lock: lock)
+        shared.requestMenuRebuild = {}
+        // The production window: the shared lock, then its session, fed by `WindowState` as `SessionWindow` feeds it.
+        let state = WindowState(directory: HostDirectoryModel(backend: nil), appLock: shared,
+                                makeModel: { _ in Fixtures.model("lockLetsTheScreenSleep") })
+        let model = state.model
+        defer { state.closed() }
+        state.opened(phase: .active)
+        model.setLocked(lock.locked) // RootRouter's first report of the lock (its `initial` onChange)
+        #expect(!model.locked)
         model.holdsAwake = true
         #expect(UIApplication.shared.isIdleTimerDisabled)
-        model.setLocked(true)
+
+        // Home, past the relock, and back: the scene's phases in their order, each heard by the lock first, so the
+        // session comes back already locked.
+        state.scenePhaseChanged(from: .active, to: .inactive)
+        state.scenePhaseChanged(from: .inactive, to: .background)
+        #expect(lock.backgroundedAt != nil)
+        now += RelockInterval.default.seconds + 1
+        state.scenePhaseChanged(from: .background, to: .inactive)
+        state.scenePhaseChanged(from: .inactive, to: .active)
+        #expect(lock.locked)
+        #expect(model.locked)
         #expect(!model.holdsAwake)
         #expect(!UIApplication.shared.isIdleTimerDisabled)
-        // Unlocking with no picture doesn't keep it awake again.
+        #expect(!model.inputGate.isOpen)
+
+        // Opening with no picture doesn't keep it awake again (RootRouter forwards the lock's opening).
         model.setLocked(false)
         #expect(!model.holdsAwake)
     }
 
     // MARK: The Mac's screens
+
+    @Test("All Screens stops refreshing behind the app lock, and starts again as it opens while still open")
+    func overviewRefreshStopsBehindTheLock() async {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        let screens = model.multiScreen
+        screens.displayListArrived([
+            WireDisplay(displayID: 1, name: "Built-in", x: 0, y: 0, width: 1512, height: 982, pixelsPerPoint100: 200,
+                        isMain: true, isShown: true),
+            WireDisplay(displayID: 2, name: "Studio Display", x: 1512, y: 0, width: 2560, height: 1440,
+                        isMain: false, isShown: false),
+        ])
+        var requests = 0, cancels = 0, lists = 0
+        screens.supportsOverview = { true }
+        screens.requestOverview = { _ in
+            requests += 1
+            return true
+        }
+        screens.cancelOverview = { cancels += 1 }
+        screens.selectDisplay = { id, _ in
+            if id == 0 { lists += 1 }
+            return true
+        }
+
+        screens.openOverview()
+        #expect(screens.refreshing)
+        #expect(lists == 1)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(requests == 1, "the first snapshot at once")
+
+        // Locked: the refresh stops and the Mac's outstanding snapshot is cancelled; All Screens stays open beneath.
+        model.setLocked(true)
+        #expect(screens.appLocked)
+        #expect(!screens.refreshing)
+        #expect(cancels == 1)
+        #expect(screens.showsOverview)
+        let asked = requests
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(requests == asked)
+
+        // Open again, All Screens still up: the list and the snapshots again.
+        model.setLocked(false)
+        #expect(!screens.appLocked)
+        #expect(screens.refreshing)
+        #expect(lists == 2)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(requests == asked + 1)
+
+        // Closed behind the lock: nothing starts as it opens. Opened behind it: nothing until it opens.
+        model.setLocked(true)
+        screens.closeOverview()
+        model.setLocked(false)
+        #expect(!screens.refreshing)
+        model.setLocked(true)
+        screens.openOverview()
+        #expect(screens.showsOverview)
+        #expect(!screens.refreshing)
+        model.setLocked(false)
+        #expect(screens.refreshing)
+        screens.closeOverview()
+        #expect(!screens.refreshing)
+    }
 
     @Test("The screen list leaves out the stage display and keeps the Mac's arrangement")
     func screensFromTheDisplayList() {

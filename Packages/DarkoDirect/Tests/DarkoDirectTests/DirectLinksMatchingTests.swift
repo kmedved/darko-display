@@ -86,22 +86,32 @@ struct DirectLinksMatchingTests {
         LinkListing(service: service, txt: txt, interfaces: interfaces)
     }
 
-    @Test func peerToPeerRowNeedsEveryInterfacePeerToPeer() {
+    @Test func peerToPeerRowNeedsAPeerToPeerInterfaceAndPinsToIt() {
         let tag = P2PTag.make(fingerprint: Self.fp)
         let txt = ["v": "1", "t": tag]
         #expect(DirectLinkMatching.directRow(for: Self.p2p("Darko a1b2c3", txt, [Self.awdl0]), saved: [Self.record])
                 == DirectRow(service: "Darko a1b2c3", name: "Studio Mac", match: .saved(fingerprint: Self.fp)))
         #expect(DirectLinkMatching.directRow(for: Self.p2p("Darko a1b2c3", txt, [Self.awdl0, Self.llw0]),
                                              saved: [Self.record]) != nil)
-        #expect(DirectLinkMatching.directRow(for: Self.p2p("Darko a1b2c3", txt, [Self.awdl0, Self.en0]),
-                                             saved: [Self.record]) == nil, "also listed on Wi-Fi: not a Direct row")
+        // Shared Wi-Fi / client-isolated Wi-Fi reports [en0, awdl0] in one NWBrowser.Result: still matched, and the
+        // dial pins strictly to awdl0 (never en0).
+        #expect(DirectLinkMatching.directRow(for: Self.p2p("Darko a1b2c3", txt, [Self.en0, Self.awdl0]),
+                                             saved: [Self.record])
+                == DirectRow(service: "Darko a1b2c3", name: "Studio Mac", match: .saved(fingerprint: Self.fp)))
+        // Pure Wi-Fi without any peer-to-peer interface (or empty) never matches.
+        #expect(DirectLinkMatching.directRow(for: Self.p2p("Darko a1b2c3", txt, [Self.en0]),
+                                             saved: [Self.record]) == nil)
         #expect(DirectLinkMatching.directRow(for: Self.p2p("Darko a1b2c3", txt, []), saved: [Self.record]) == nil)
-        // The dial pins the peer-to-peer interface.
+        // The dial pins the peer-to-peer interface (never en0).
+        #expect(DirectLinkMatching.peerToPeerInterface(in: [Self.en0, Self.awdl0]) == 1)
         #expect(DirectLinkMatching.peerToPeerInterface(in: [Self.llw0, Self.awdl0]) == 0)
-        let match = DirectLinkMatching.peerToPeerMatch([Self.p2p("Darko a1b2c3", txt, [Self.awdl0, Self.en0]),
-                                                        Self.p2p("Darko d4e5f6", txt, [Self.llw0])],
-                                                       fingerprint: Self.fp)
-        #expect(match?.listing == 1 && match?.interface == 0)
+        let mixedMatch = DirectLinkMatching.peerToPeerMatch(
+            [Self.p2p("Darko a1b2c3", txt, [Self.en0, Self.awdl0])], fingerprint: Self.fp)
+        #expect(mixedMatch?.listing == 0 && mixedMatch?.interface == 1)
+        let pureWifiIgnored = DirectLinkMatching.peerToPeerMatch(
+            [Self.p2p("Darko a1b2c3", txt, [Self.en0]), Self.p2p("Darko d4e5f6", txt, [Self.llw0])],
+            fingerprint: Self.fp)
+        #expect(pureWifiIgnored?.listing == 1 && pureWifiIgnored?.interface == 0)
     }
 
     @Test func tagMismatchIsHidden() {

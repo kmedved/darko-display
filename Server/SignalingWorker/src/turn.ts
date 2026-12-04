@@ -48,16 +48,35 @@ const KEPT = new Set([
 /** RFC 7065 §3.1: a TURN URI without `?transport=` means UDP for `turn:` and TCP for `turns:`. */
 const DEFAULT_TRANSPORT = { turn: "udp", turns: "tcp" } as const;
 
+/** RFC 7064 §3.1 / RFC 7065 §3.1: a URI without a port means 3478, or 5349 for `turns:`. */
+const DEFAULT_PORT = { stun: "3478", turn: "3478", turns: "5349" } as const;
+
 /**
- * `url` in canonical form if it names one of the five kept endpoints, else null. A TURN URI
- * that omits its transport gets the RFC 7065 default spelled out, so clients always see an
- * explicit `?transport=` and `turn:h:3478` dedupes with `turn:h:3478?transport=udp`.
+ * `scheme:host[:port][?transport=udp|tcp]`. The host is a bracketed IPv6 literal (RFC 3986
+ * IP-literal: hex digits, at least one colon, and dots for an embedded IPv4) or a name / IPv4
+ * address with no colon, so an omitted port is never ambiguous: an unbracketed IPv6 address
+ * doesn't parse.
+ */
+const ICE_URL = /^(stun|turns?):(\[[0-9A-Fa-f]*:[0-9A-Fa-f:.]*\]|[^\s:/?#[\]@]+)(?::(\d+))?(?:\?transport=(udp|tcp))?$/;
+
+/**
+ * `url` in canonical form if it names one of the five kept endpoints, else null. A URI that
+ * omits its port or (TURN) its transport gets the RFC 7064 / 7065 default spelled out, so
+ * clients always see `scheme:host:port[?transport=…]`, and `turn:h` and `turn:h:3478` dedupe
+ * with `turn:h:3478?transport=udp`. An IPv6 host keeps its brackets.
  */
 export function canonicalIceUrl(url: string): string | null {
-  const m = /^(stun|turns?):([^?]+):(\d+)(?:\?transport=(udp|tcp))?$/.exec(url);
+  const m = ICE_URL.exec(url);
   if (!m) return null;
-  const [, scheme, host, port, given] = m as unknown as [string, "stun" | "turn" | "turns", string, string, string?];
-  const transport = scheme === "stun" ? given : (given ?? DEFAULT_TRANSPORT[scheme]);
+  const [, scheme, host, given, givenTransport] = m as unknown as [
+    string,
+    "stun" | "turn" | "turns",
+    string,
+    string?,
+    string?,
+  ];
+  const port = given ?? DEFAULT_PORT[scheme];
+  const transport = scheme === "stun" ? givenTransport : (givenTransport ?? DEFAULT_TRANSPORT[scheme]);
   const query = transport ? `?transport=${transport}` : "";
   return KEPT.has(`${scheme}:${port}${query}`) ? `${scheme}:${host}:${port}${query}` : null;
 }

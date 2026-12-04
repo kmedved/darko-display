@@ -7,6 +7,12 @@
 // every window back (`WindowAaShutdown.releaseForQuit`, from `NSApplication.willTerminateNotification`), and SIGINT,
 // SIGTERM and SIGHUP do the same before exiting (`WindowAaShutdown.install`). Both lift the Privacy Curtain first
 // (`recoverAndArmShutdown(beforeRestore:)`).
+//
+// View Only: a view-only key makes no window changes (Glass Act's `AgentAccess`), so its `WINDOW_AA_SET` is refused
+// (`mayResize`), and a peer demoted mid-session has every window put back (`peerDemotedToViewOnly`).
+//
+// Full screen: a window full screen when sharing stops stays pending (and in the ledger) until it leaves full screen;
+// leaving it is a Space change, after which every pending way back is tried again (`spaceChanged`).
 
 import AppKit
 import CoreGraphics
@@ -28,9 +34,20 @@ final class HostWindowAa {
     private weak var darko: DarkoHostSession?
     private weak var controls: (any HostControls)?
     private var observers: [any NSObjectProtocol] = []
+    private var workspaceObservers: [any NSObjectProtocol] = []
+    /// A retry after a Space change, waiting out the full-screen animation.
+    private var spaceRetry: Task<Void, Never>?
+    /// How long after a Space change the pending ways back are tried again (a window leaving full screen is off the
+    /// window list while it animates).
+    static let spaceRetryDelay: Duration = .milliseconds(1500)
     /// The resizer's async work, one after another (a request, a capture change), in arrival order.
     private var tail: Task<Void, Never>?
+    /// `WINDOW_AA_SET`s handed to the resizer and not yet answered.
+    private var applying = 0
     private let log: @MainActor (String) -> Void
+    /// The connected peer may change windows now (not View Only), as Glass Act's `agentAccess` says
+    /// (`DarkoHostExtension` sets it at launch). Fails closed until then.
+    var mayResize: @MainActor () -> Bool = { false }
 
     init(log: @escaping @MainActor (String) -> Void) {
         self.log = log
@@ -67,6 +84,12 @@ final class HostWindowAa {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.screenParametersChanged() }
         })
+        // A window leaving full screen changes Space: a way back held for it (or for anything else) is tried again.
+        workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.spaceChanged() }
+        })
     }
 
     /// The session to report to and the Host to ask (`sharedWindowGeometryChanged`). Installs the session's
@@ -85,10 +108,16 @@ final class HostWindowAa {
     /// One `WINDOW_AA_SET` (the session already checked it is for the shared window): sized by the resizer, then the
     /// Host re-reads the window's frame so capture and input follow it.
     func apply(_ set: DarkoWindowAaSet) async -> DarkoWindowAaState {
+        // A View Only key changes no window (one demoted meanwhile is put back by `peerDemotedToViewOnly`).
+        guard mayResize() else { return Self.answer(set, status: .refused) }
         let request = Self.request(set)
+        applying += 1
         let result = await serially { [resizer] in await resizer.apply(request) }
+        applying -= 1
         controls?.sharedWindowGeometryChanged()
         refreshCaps()
+        // Demoted while it was sized: `peerDemotedToViewOnly` puts it back behind this; never reported applied.
+        guard mayResize() else { return Self.answer(set, status: .refused) }
         return Self.state(result)
     }
 
@@ -118,6 +147,26 @@ final class HostWindowAa {
         refreshCaps()
     }
 
+    /// The connected peer was demoted to View Only mid-session: every window it had sized goes back now (the stage
+    /// display with it), each reported to the Viewer, and again once any resize already under way has finished, so
+    /// none is left sized for a peer that may no longer change windows. Nothing sized: nothing done.
+    func peerDemotedToViewOnly() {
+        let sized = resizer.stage?.stagedWindowID != nil || !resizer.fittedInPlace.isEmpty
+            || !resizer.restorePending.isEmpty
+        guard sized || applying > 0 else { return }
+        log("Per-window Aa: the viewer is now view only; the windows it sized go back")
+        report(resizer.restoreAll())
+        refreshCaps()
+        // A resize under way finishes after this: put back behind it as well.
+        guard applying > 0 else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let results = await self.serially { [resizer = self.resizer] in resizer.restoreAll() }
+            self.report(results)
+            self.refreshCaps()
+        }
+    }
+
     /// The Host's setting changed.
     var prefersStage: Bool {
         get { resizer.preferStage }
@@ -131,6 +180,20 @@ final class HostWindowAa {
     /// `WINDOW_AA_CAPS` now; the session sends it only when it changed (and after each `EXT_HELLO`).
     func refreshCaps() {
         darko?.sendWindowAaCaps(Self.caps(resizer.caps))
+    }
+
+    /// A Space change (a window leaving full screen, say): once the animation is over, every pending way back is tried
+    /// again, behind any resize under way.
+    private func spaceChanged() {
+        guard !resizer.restorePending.isEmpty else { return }
+        spaceRetry?.cancel()
+        spaceRetry = Task { [weak self] in
+            try? await Task.sleep(for: Self.spaceRetryDelay)
+            guard let self, !Task.isCancelled, !self.resizer.restorePending.isEmpty else { return }
+            let results = await self.serially { [resizer = self.resizer] in resizer.retryPendingRestores() }
+            self.report(results)
+            self.refreshCaps()
+        }
     }
 
     private func screenParametersChanged() {

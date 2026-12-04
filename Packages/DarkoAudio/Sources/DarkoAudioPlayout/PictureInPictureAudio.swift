@@ -1,5 +1,6 @@
 // DarkoAudio — Picture in Picture's rules for the Mac's sound on the Viewer: when it is heard, and when the
-// app's audio session is held for AVKit. Pure: Foundation only, every platform.
+// app's audio session is held for AVKit. Foundation only, every platform (iOS also observes AVFAudio's media
+// services reset).
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): iOSClient/PictureInPicturePolicy.swift
 // (`soundHeard`) and iOSClient/PictureInPicture.swift (`holdSession` and its `SessionHold`).
@@ -15,16 +16,25 @@
 //   and let go at once at the session's end or an App Lock lock (`end`).
 // - `SessionHold` is public as `PictureInPictureSessionHold`, its session call injected (iOS:
 //   `AudioOutput.holdSessionForPictureInPicture`, the convenience `init()`), its queue its own and the
-//   hold given back when it goes; DEBUG's lines and `-SillPiPSession` are left to the glue.
+//   hold given back when it goes; DEBUG's lines and `-SillPiPSession` are left to the glue. A held session
+//   is taken again after a media services reset (iOS: `mediaServicesWereResetNotification`).
+// - `heard` takes App Lock: locked, nothing is heard, in front or in Picture in Picture.
 
 import Foundation
+#if os(iOS)
+import AVFAudio
+#endif
 
 /// When the Mac's sound is heard with Picture in Picture.
 public enum PictureInPictureAudio {
     /// The Mac's sound is heard: the app and this window's scene in the foreground, as without Picture in
-    /// Picture, or Picture in Picture playing (active, not paused). Mute is the output's own.
-    public static func heard(appForeground: Bool, sceneForeground: Bool, pipActive: Bool, pipPaused: Bool) -> Bool {
-        (appForeground && sceneForeground) || (pipActive && !pipPaused)
+    /// Picture, or Picture in Picture playing (active, not paused); never while App Lock is locked
+    /// (`appLocked`: Lock Now in front, a lock or lease from Picture in Picture, the device's lock), whatever
+    /// else holds. Mute is the output's own.
+    public static func heard(appForeground: Bool, sceneForeground: Bool, pipActive: Bool, pipPaused: Bool,
+                             appLocked: Bool = false) -> Bool {
+        guard !appLocked else { return false }
+        return (appForeground && sceneForeground) || (pipActive && !pipPaused)
     }
 }
 
@@ -119,20 +129,33 @@ public struct PictureInPictureHold: Equatable, Sendable {
 /// its own (activating a session can block a while, so never on the main thread). A take that failed (a
 /// call has the session) holds nothing, so the give that follows gives nothing back, and asking again while
 /// wanted tries again; a take while held and a give while not are nothing. Given back when it goes.
+///
+/// A media services reset (iOS's `mediaServicesWereResetNotification`, observed here) leaves every session
+/// object new and inactive: a held session is given back and taken again (`.playback`, mixing with other
+/// audio), so AVKit still finds an active playback session for Picture in Picture.
 public final class PictureInPictureSessionHold: @unchecked Sendable {
     private let hold: @Sendable (Bool) -> Bool
     private let queue = DispatchQueue(label: "darko.pip.session", qos: .userInitiated)
     private let lock = NSLock()
     /// Touched under `lock`.
     private var held = false
+    /// iOS: the media services reset's observer, removed when the hold goes.
+    private var resetObserver: (any NSObjectProtocol)?
 
     /// `hold(true)` takes the session and answers whether it holds it now; `hold(false)` lets it go (iOS:
     /// `AudioOutput.holdSessionForPictureInPicture`, which the convenience `init()` uses).
     public init(hold: @escaping @Sendable (Bool) -> Bool) {
         self.hold = hold
+        #if os(iOS)
+        resetObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                                                               object: nil, queue: nil) { [weak self] _ in
+            self?.mediaServicesWereReset()
+        }
+        #endif
     }
 
     deinit {
+        if let resetObserver { NotificationCenter.default.removeObserver(resetObserver) }
         lock.lock()
         let wasHeld = held
         held = false
@@ -162,6 +185,24 @@ public final class PictureInPictureSessionHold: @unchecked Sendable {
         } else if !want, held {
             held = hold(false)
         }
+        return held
+    }
+
+    /// The media services were reset (iOS posts `mediaServicesWereResetNotification`; observed here): a held
+    /// session is given back and taken again, in order with the requests, on the hold's queue; one not held
+    /// is left alone. A take that fails then holds nothing, and the next request tries again. Any thread.
+    public func mediaServicesWereReset() {
+        queue.async { [self] in _ = retake() }
+    }
+
+    /// The reset's work, on the caller's thread (the queue's, and tests): answers whether it holds now.
+    @discardableResult
+    public func retake() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard held else { return false }
+        _ = hold(false)
+        held = hold(true)
         return held
     }
 

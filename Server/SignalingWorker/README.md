@@ -11,7 +11,9 @@ things:
 Only Hosts enrolled in the `ALLOWED_HOST_FPS` secret may open a room. Owning a room proves only
 that a client holds *some* key, and each Host picks its own Viewers, so without enrollment
 anyone who found the URL could host, allowlist themselves, and spend your TURN bandwidth. The
-Worker fails closed: with no valid `ALLOWED_HOST_FPS`, every Host is refused.
+Worker fails closed: with no valid `ALLOWED_HOST_FPS`, every Host is refused. Enrollment is
+checked at the edge too: a request for a room that no enrolled Host owns gets HTTP 404, so it
+never creates or wakes a Durable Object.
 
 Screen pixels never pass through the Worker. Both the Worker and TURN are trusted **for
 availability only**. QUIC mutual TLS with pinned P-256 keys runs end to end, so a hostile Worker
@@ -96,9 +98,9 @@ npx wrangler secret put ALLOWED_HOST_FPS
 ```
 
 Setting the secret deploys a new version, and the Host gets in on its next reconnect (it retries
-with backoff). To retire a Host, list the others without it. The new version refuses its hellos,
-cuts off a socket it still has open when the room wakes, and revokes that socket's live
-sessions' TURN credentials. With no valid entry at all, the log says `ALLOWED_HOST_FPS has no
+with backoff). To retire a Host, list the others without it. The new version refuses its room at
+the edge (404), cuts off a socket it still has open when the room wakes, and revokes the TURN
+credentials of that socket's live sessions and of the room's detached ones. With no valid entry at all, the log says `ALLOWED_HOST_FPS has no
 valid Host key IDs` and every Host is refused.
 
 **4. Check that it works.** `/health` only proves the Worker answers:
@@ -133,9 +135,9 @@ Values are clamped to 60 s–48 h, and 48 h is Cloudflare's maximum. The TTL doe
 
 ### Optional: WAF rate limiting on `/v1/rooms/*`
 
-The Worker already limits unauthenticated sockets: at most 8 pending per room, and each must
-authenticate within 10 s. A per-IP edge rule also stops connection floods before they reach a
-Durable Object. The free plan includes one rate-limiting rule.
+The Worker already limits unauthenticated sockets: at most 8 pending per room (a ninth evicts
+the oldest silent one), and each must authenticate within 3 s. A per-IP edge rule also stops
+connection floods before they reach a Durable Object. The free plan includes one rate-limiting rule.
 
 WAF rules apply only to traffic through **your own zone**, not to `*.workers.dev`. So first
 serve the Worker from a custom domain:
@@ -177,13 +179,15 @@ The host key ID is Glass Act's `QUICIdentity.fingerprint` (the SPKI pin).
 
 ## Protocol (v1)
 
-All frames are JSON text, at most **4096 bytes** (UTF-8). Binary frames are refused. Base64 is
+All frames are JSON text, at most **4096 bytes** (UTF-8), except an authenticated host's
+`allow`, which may be up to **24,576 bytes** (256 key IDs take about 17.2 KB). Binary frames are
+refused. Base64 is
 standard base64 with padding.
 
 | # | Direction | Message |
 |---|---|---|
 | 1 | server → client, on connect | `{"t":"challenge","nonce":"<b64, 32 bytes>","exp":<ms>}` (expires after 30 s) |
-| 2 | client → server, first and only unauthenticated message | `{"t":"hello","role":"host"\|"viewer","nonce":"<echo>","pub":"<b64 X9.63, 65 bytes>","ts":<unix ms>,"sig":"<b64 X9.62 DER>","dev":"<≤64 chars, optional>"}` |
+| 2 | client → server, first and only unauthenticated message | `{"t":"hello","role":"host"\|"viewer","nonce":"<echo>","pub":"<b64 X9.63, 65 bytes>","ts":<unix ms>,"sig":"<b64 X9.62 DER>","dev":"<≤64 UTF-8 bytes, optional>"}` |
 | 3a | server → host | `{"t":"ready","v":<stored allowlist version, 0 if none>}` |
 | 3a | host → server | `{"t":"allow","v":<int>,"fps":["<64 hex>",…]}`. The reply is `{"t":"allow-ok","v"}`, or `{"t":"error","code":"allow-rollback","v":<stored>}` if `v` ≤ the stored version |
 | 3b | server → viewer | `{"t":"welcome","sid":"<24 hex>","ice":[{"urls":[…],"username","credential"}]}` |
@@ -221,8 +225,9 @@ revoked, so media that's still flowing survives the takeover.
 
 **Viewer.** A viewer must pass these checks, in order:
 
-1. The host is online.
-2. The viewer's key ID is in the allowlist.
+1. The viewer's key ID is in the allowlist (the stored one, which outlives the host's socket).
+   A key that isn't learns nothing more, not even whether the host is online.
+2. The host is online.
 3. The room has fewer than 2 live sessions.
 4. The viewer has used fewer than 30 session mints in the last hour. Each session is one pair of
    credentials, one for each side, with `customIdentifier = "<room>:<sid>"`.
@@ -260,21 +265,22 @@ For clients, this means:
 - **After a drop, reconnect the WebSocket with backoff.** A Host reclaims its room with a
   fresh `hello`. A Viewer that needs signaling again joins as a new session, with a new
   `sid` and new credentials. Its old media can keep running on the old credentials until
-  they expire.
+  they expire. After a close that retrying can't fix (1009, 4400, 4403), back off further:
+  the Swift client waits 5 s, 10 s, 30 s, then every 60 s.
 - **Keep the socket open while you can.** A 25 s `ping` keeps NAT bindings alive and costs
   nothing, because the runtime answers with `pong`.
 
 | Close | Meaning (`error.code`) |
 |---|---|
 | 1000 | `bye` / `peer-gone`: the session ended normally |
-| 1009 | `too-big`: frame over 4096 bytes |
+| 1009 | `too-big`: frame over 4096 bytes (a host's `allow`: over 24,576) |
 | 1011 | `turn-unavailable`: the TURN mint failed. Any half that was minted is revoked. |
-| 1013 | `too-many-pending`: 8 sockets in this room are already unauthenticated. Normally refused before the upgrade, with HTTP 429 and `Retry-After: 10`. |
+| 1013 | `too-many-pending`: this socket was still unauthenticated when a ninth one arrived, so it made room. Reconnect and answer the challenge at once. |
 | 4400 | `bad-request`: malformed JSON or fields, a binary frame, a non-hello first message, or a second hello |
 | 4401 | `bad-nonce`, `challenge-expired`, `clock-skew`, `bad-signature` |
 | 4403 | `not-allowed` (a host key not in `ALLOWED_HOST_FPS`, or a viewer not on the host's allowlist), `wrong-room` (an enrolled host key that doesn't own this room), `forbidden` (a viewer sent `allow`) |
 | 4404 | host offline (message `{"t":"host-offline"}`) |
-| 4408 | `auth-timeout`: no valid hello within 10 s (the Durable Object's alarm) |
+| 4408 | `auth-timeout`: no valid hello within 3 s (the Durable Object's alarm) |
 | 4409 | `replaced`: a newer host socket took over |
 | 4429 | `rate-limited`: over 200 messages a minute on this socket, or over 30 mints an hour for this key |
 | 4503 | `busy`: the room already has 2 sessions |

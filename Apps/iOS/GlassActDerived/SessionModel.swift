@@ -39,8 +39,25 @@
 // is redone when its wired interface goes); a nearby Mac listed on a cable, or a Direct Wireless row, dials as a
 // link. The Mac's menus (`DarkoMenuSource`) and the Privacy Curtain (raised after the HELLO when the saved Mac asks for
 // it, `curtainOnConnect`) ride the dial's darko session.
+// Carbon Tiers 1–3: App Lock silences the Mac's sound at once (`darko.setAppLocked`, no 50 ms tail) and a locked
+// return lets the screen sleep (`willEnterForeground(locked:)` goes through `setLocked`); the Mac's copies stay out of
+// the clipboard while locked or in the background, as in Picture in Picture; the Mac's menus are neither asked for
+// nor pressed behind the lock; a Mac whose screen locks (HOST_NOTICE, LOCK_STATE, the curtain's lock) covers Picture in
+// Picture; a link that answered with the Mac's key while its user decides is never refused; a Direct Wireless pairing
+// is a link-only dial (its Bonjour name never becomes an address, a pinned key or a Recent), and only a direct path's
+// address is remembered as the one that worked (or put in Recent) for a saved Mac; a session already on its USB cable
+// never "moves up" to it again; a window that closes stops its nearby links; a picked window's session keeps no Mac
+// display width; another Mac chosen on the cover ends this session first (`endForSwitch`).
+// Fable review: `init` reaches nothing outside the model and reads nothing observable (SwiftUI may build a window's
+// state and throw it away): the identity, the Bonjour browses, the nearby links' watches and the network monitor start
+// in `start()`, once, as the window appears. A pinned dial over a nearby link that meets another Mac's key refuses that
+// link and goes on to the next path (never "Key changed": a listing proves nothing); a link that fails with a relay
+// kept warm beside it tries the saved Mac's remaining direct addresses (LAN, Tailscale) before that relay; a session
+// that drops tells the nearby links it is no longer connected (Direct Wireless browses again); the session log names
+// a picked window by its number only (never its app or title).
 import DarkoCore
 import DarkoDirect
+import Darwin
 import DarkoRelay
 import DarkoSync
 import DarkoViewerEngine
@@ -106,7 +123,13 @@ final class SessionModel {
     /// Bonjour or the network. The host directory is handed to `init` (the app shares one across its windows).
     struct Services {
         var loadsIdentity = true
+        /// Bonjour (`NearbyHosts`) and the nearby links (`DirectLinks`) browse once the window starts (`start()`).
         var browsesNearby = true
+        /// Tests: keep a `DirectLinks` that never browses (its bookkeeping is read; nothing is listed).
+        var keepsIdleDirectLinks = false
+        /// Tests (false): a dial's controller is wired as usual but never started (no network); its callbacks are
+        /// fired by hand.
+        var startsControllers = true
         var defaults: UserDefaults = .standard
         var knownHostsURL: URL = AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts)
         /// Watches the device's network (`PathMonitor`): a change of interfaces re-runs the path selector.
@@ -122,7 +145,8 @@ final class SessionModel {
     }
 
     /// For app-hosted tests: no identity, no Bonjour, and a fresh throwaway directory, pin file and defaults suite.
-    static func testing(name: String = UUID().uuidString) -> SessionModel {
+    static func testing(name: String = UUID().uuidString, idleDirectLinks: Bool = false,
+                        startsControllers: Bool = true) -> SessionModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("darko-tests-\(name)", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
@@ -135,7 +159,9 @@ final class SessionModel {
         directory.passwordVault = vault
         directory.passwordDefaults = defaults
         return SessionModel(directory: directory,
-                            services: Services(loadsIdentity: false, browsesNearby: false, defaults: defaults,
+                            services: Services(loadsIdentity: false, browsesNearby: false,
+                                               keepsIdleDirectLinks: idleDirectLinks,
+                                               startsControllers: startsControllers, defaults: defaults,
                                                knownHostsURL: dir.appendingPathComponent("known_host_keys"),
                                                monitorsNetwork: false, vault: vault, livePictureInPicture: false,
                                                pipHub: PiPHub()))
@@ -278,8 +304,14 @@ final class SessionModel {
     @ObservationIgnored private var linkDial: LinkDial?
     /// A Direct Wireless row of a saved Mac was chosen: its path selection includes Direct Wireless.
     @ObservationIgnored private var nearbyRequested = false
+    /// This dial is a Direct Wireless row's (a pairing window, or a Mac saved with no address): `host` is the Mac's
+    /// Bonjour name, never an address, so it goes into no Recent, no pinned address and no saved address.
+    @ObservationIgnored private(set) var linkOnlyDial = false
     /// The video decoders this dial offered (a warm relay's failover offers the same).
     @ObservationIgnored private var dialDecoders: ViewerVideoDecoders = .glassAct(av1: false)
+    /// A failed link's warm relay, held while the saved Mac's remaining direct addresses are tried first
+    /// (`raceRemainingDirect`); discarded (`bye`) when one answers or the dial ends.
+    @ObservationIgnored private var heldStandby: ConnectionPathSelector.Selection?
 
     private struct LinkDial {
         var name: String
@@ -287,6 +319,8 @@ final class SessionModel {
         var port: UInt16
         /// A Direct Wireless row (nil: a Nearby Mac's wired listing).
         var row: DirectRow?
+        /// Only this link reaches the Mac: `host` is its Bonjour name, not an address (a Direct Wireless row).
+        var isLinkOnly: Bool { row != nil }
     }
 
     /// The relay is on for this device (`RelayDefaults.relayEnabledKey`, unset: on).
@@ -344,6 +378,12 @@ final class SessionModel {
     static let log = Logger(subsystem: "app.darko-display.viewer", category: "ios")
     private var identity: SecIdentity?
     private(set) var viewerFingerprint = ""
+    /// The window started this model (`start()`): its identity, browses, watches and network monitor are up.
+    @ObservationIgnored private(set) var started = false
+    /// This device's identity was looked for (`loadIdentityIfNeeded`), once.
+    @ObservationIgnored private var identityLoaded = false
+    /// `init` is restoring the saved choices: nothing is written back meanwhile.
+    @ObservationIgnored private var restoring = false
     private let knownHosts: KnownHosts
     private let services: Services
     private var dialHost = ""
@@ -387,6 +427,11 @@ final class SessionModel {
     static var deviceName: String { UIDevice.current.name }
 
     /// `directory` is the app's one host directory, shared by every window (one sync engine over one store file).
+    ///
+    /// Nothing here reaches outside the model or reads another object's observable state (Fable 1.1): SwiftUI may run
+    /// a window's initializers again and again for views it throws away, and an `init` that browsed, logged or read
+    /// `DirectLinks` made the app's `WindowGroup` depend on each throwaway (rebuilt every 3 s, two `NWBrowser`s
+    /// leaked each time). Everything live starts in `start()`, once, as the window appears.
     init(directory: HostDirectoryModel, services: Services = .live) {
         self.services = services
         knownHosts = KnownHosts(url: services.knownHostsURL)
@@ -402,29 +447,31 @@ final class SessionModel {
         pip = DarkoPictureInPicture(hub: services.pipHub ?? .shared, defaults: services.defaults,
                                     live: services.livePictureInPicture)
         menus = DarkoMenuSource()
-        directLinks = services.browsesNearby ? DirectLinks(defaults: services.defaults) : nil
+        directLinks = services.browsesNearby || services.keepsIdleDirectLinks
+            ? DirectLinks(defaults: services.defaults) : nil
         restore(d)
-        if services.loadsIdentity {
-            do {
-                let (identity, source) = try QUICIdentity.loadForApp(directory: AppPaths.dataDirectory,
-                                                                     name: "viewer-identity", commonName: "darko-viewer")
-                self.identity = identity
-                viewerFingerprint = try QUICIdentity.fingerprint(of: identity)
-                note("viewer key \(QUICIdentity.keyString(viewerFingerprint)) (\(source.description))")
-            } catch {
-                note("identity error: \(error)")
-                notice = .init(kind: .problem, title: "This device has no identity",
-                               text: "Macs will refuse it. Restart Darko and try again.")
-            }
-        }
-        if services.browsesNearby { nearby.start() }
-        directLinks?.start()
-        watchSavedHostsForLinks()
-        watchLinks()
-        // The directory starts syncing once the app is in front and unlocked (`resume()`), never behind the lock.
+        // The model's own parts, wired to each other (nothing outside it starts here). The directory starts syncing
+        // once the app is in front and unlocked (`resume()`), never behind the lock.
         wireDarko()
         wireMultiScreen()
         wirePiP()
+    }
+
+    deinit { pathMonitor?.cancel() }
+
+    /// The window appeared: this device's identity, the Bonjour browses (`NearbyHosts`, `DirectLinks`), the nearby
+    /// links' watches over the directory and the listings, and the network monitor start, once. Never from `init`
+    /// (see there). A window closed and opened again restarts only its nearby links (`windowOpened`).
+    func start() {
+        guard !started else { return }
+        started = true
+        loadIdentityIfNeeded()
+        if services.browsesNearby {
+            nearby.start()
+            directLinks?.start()
+        }
+        watchSavedHostsForLinks()
+        watchLinks()
         pathMonitor?.start { [weak self] snapshot in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { self?.networkChanged(snapshot) }
@@ -432,7 +479,24 @@ final class SessionModel {
         }
     }
 
-    deinit { pathMonitor?.cancel() }
+    /// This device's identity (the Keychain's, or the file's in a build without the entitlement), looked for once:
+    /// at `start()`, or before a dial or the log's header if they come first.
+    private func loadIdentityIfNeeded() {
+        guard !identityLoaded else { return }
+        identityLoaded = true
+        guard services.loadsIdentity else { return }
+        do {
+            let (identity, source) = try QUICIdentity.loadForApp(directory: AppPaths.dataDirectory,
+                                                                 name: "viewer-identity", commonName: "darko-viewer")
+            self.identity = identity
+            viewerFingerprint = try QUICIdentity.fingerprint(of: identity)
+            note("viewer key \(QUICIdentity.keyString(viewerFingerprint)) (\(source.description))")
+        } catch {
+            note("identity error: \(error)")
+            notice = .init(kind: .problem, title: "This device has no identity",
+                           text: "Macs will refuse it. Restart Darko and try again.")
+        }
+    }
 
     /// One log for the app: its header names the first window's size.
     private static var headerWritten = false
@@ -444,6 +508,7 @@ final class SessionModel {
         Self.headerWritten = true
         SessionLog.shared.writeHeader(arguments: CommandLine.arguments,
                                       displays: ["\(Int(size.width))x\(Int(size.height))@\(Int(scale))x"])
+        loadIdentityIfNeeded() // the next line names this device's key
         SessionLog.shared.write("identity", "viewer_fp=\(viewerFingerprint)")
     }
 
@@ -504,21 +569,28 @@ final class SessionModel {
 
     private static let defaultsKey = "darko.ios.connect"
 
+    /// `init`'s saved choices: assigned from locals (no observable read of the model while it is built) and never
+    /// written back on the way (`av1`'s `didSet` would save a half-restored set).
     private func restore(_ d: [String: Any]) {
+        restoring = true
+        defer { restoring = false }
         host = d["host"] as? String ?? ""
         port = d["port"] as? String ?? "4433"
         recents = d["recents"] as? [String] ?? []
         av1 = d["av1"] as? Bool ?? false
         aa = AaScale.snapped(d["aa"] as? Double ?? AaScale.padDefault)
+        var restoredSource: SourceSelection = .display(.fitted(aa: AaScale.padDefault))
         if let data = d["source"] as? Data, let s = try? JSONDecoder().decode(SourceSelection.self, from: data) {
-            source = s
+            restoredSource = s
             sourceChosen = true
         }
-        if let v = (d["view"] as? String).flatMap(ViewMode.init(rawValue:)) { view = v }
-        source = SourceViewRules.normalized(source: source, view: view)
+        let restoredView = (d["view"] as? String).flatMap(ViewMode.init(rawValue:)) ?? .fit
+        view = restoredView
+        source = SourceViewRules.normalized(source: restoredSource, view: restoredView)
     }
 
     private func save() {
+        guard !restoring else { return }
         var d: [String: Any] = [
             "host": host, "port": port, "recents": recents, "av1": av1, "aa": aa, "view": view.rawValue,
             "fidelity": Int(darko.fidelityMode.rawValue), "audio": darko.audioEnabled,
@@ -573,8 +645,19 @@ final class SessionModel {
             guard let record = directory.hosts.first(where: { HostRecordV1.canonicalFingerprint($0.fp) == fp }) else {
                 return
             }
-            nearbyRequested = true
-            connect(to: record)
+            guard record.addrs.isEmpty else {
+                nearbyRequested = true
+                return connect(to: record)
+            }
+            // Saved from a Direct Wireless pairing, with no address: over this row, pinned to its saved key.
+            directoryDial = nil
+            dialRecord = nil
+            applyPrefs(record.prefs)
+            host = row.name
+            port = "4433"
+            hostKey = record.fp
+            linkDial = LinkDial(name: row.name, host: row.name, port: 4433, row: row)
+            connect()
         case .pairing:
             directoryDial = nil
             dialRecord = nil
@@ -589,10 +672,89 @@ final class SessionModel {
     /// "Search Nearby" (Direct Wireless).
     func searchNearby() { directLinks?.searchNearby() }
 
+    /// True when `host` is a valid IPv6 literal (with optional `%scope`), verified via `inet_pton(AF_INET6, ...)`.
+    static func isIPv6Literal(_ host: String) -> Bool {
+        let bare = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var addr = in6_addr()
+        return bare.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
+    }
+
+    /// Formats a dialed host and port as a Recent entry, bracketing IPv6 literals when a non-default port is present.
+    static func formatRecent(host: String, port: UInt16) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bare = (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
+            ? String(trimmed.dropFirst().dropLast()) : trimmed
+        if port == 4433 { return bare }
+        return bare.contains(":") ? "[\(bare)]:\(port)" : "\(bare):\(port)"
+    }
+
+    /// Splits a Recent entry into `(host, port)`. Prefers an exact match against `knownEndpoints` or `knownHostKeys`
+    /// (recovering ambiguous pre-upgrade unbracketed IPv6:port entries like `fd7a::1:8080`), then handles bracketed
+    /// `[IPv6]:port`, valid bare IPv6, unambiguous pre-upgrade `ipv6:port` (e.g. `fd7a:115c:a1e0::1:57334` where the
+    /// full string is invalid IPv6 and the prefix is valid IPv6), IPv4/hostname with optional `:port`, and default
+    /// port `4433`.
+    static func parseRecent(
+        _ address: String,
+        knownEndpoints: [(host: String, port: UInt16)] = [],
+        knownHostKeys: [String] = []
+    ) -> (host: String, port: String) {
+        let s = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
+            let inside = String(s[s.index(after: s.startIndex)..<close])
+            let rest = s[s.index(after: close)...]
+            if rest.hasPrefix(":"), rest.count > 1 {
+                return (inside, String(rest.dropFirst()))
+            }
+            return (inside, "4433")
+        }
+        let lower = s.lowercased()
+        for known in knownEndpoints {
+            let bare = (known.host.hasPrefix("[") && known.host.hasSuffix("]"))
+                ? String(known.host.dropFirst().dropLast()) : known.host
+            if known.port == 4433, bare.lowercased() == lower {
+                return (bare, "4433")
+            }
+            if "\(bare.lowercased()):\(known.port)" == lower {
+                return (bare, String(known.port))
+            }
+        }
+        // `KnownHosts` stores keys as `"\(host.lowercased()):\(port)"`.
+        if let matched = knownHostKeys.first(where: { $0.lowercased() == lower }),
+           let last = matched.lastIndex(of: ":") {
+            let suffix = String(matched[matched.index(after: last)...])
+            if let p = UInt16(suffix), p > 0 {
+                return (String(matched[..<last]), suffix)
+            }
+        }
+        if let first = s.firstIndex(of: ":") {
+            let afterFirst = s.index(after: first)
+            if s[afterFirst...].contains(":") {
+                if isIPv6Literal(s) {
+                    return (s, "4433")
+                }
+                if let last = s.lastIndex(of: ":") {
+                    let prefix = String(s[..<last])
+                    let suffix = String(s[s.index(after: last)...])
+                    if let p = UInt16(suffix), p > 0, isIPv6Literal(prefix) {
+                        return (prefix, suffix)
+                    }
+                }
+                return (s, "4433")
+            }
+            return (String(s[..<first]), String(s[afterFirst...]))
+        }
+        return (s, "4433")
+    }
+
     func choose(recent address: String) {
-        let parts = address.split(separator: ":", maxSplits: 1)
-        host = String(parts.first ?? "")
-        port = parts.count > 1 ? String(parts[1]) : "4433"
+        let savedEndpoints = directory.hosts.flatMap(\.addrs).map { ($0.host, $0.port) }
+        let knownKeys = knownHosts.all.map(\.key)
+        let parsed = Self.parseRecent(address, knownEndpoints: savedEndpoints, knownHostKeys: knownKeys)
+        host = parsed.host
+        port = parsed.port
+        if let p = UInt16(parsed.port), Self.formatRecent(host: parsed.host, port: p) != address {
+            recents.removeAll { $0 == address }
+        }
         hostKey = ""
         connect()
     }
@@ -883,11 +1045,14 @@ final class SessionModel {
         }
         // Nor is anything but the nearby Mac chosen on a link.
         if let l = linkDial, l.host != host || l.port != port { linkDial = nil }
+        linkOnlyDial = linkDial?.isLinkOnly ?? false
         guard !locked else {
             // Never dial behind the lock: the unlock resumes it.
             resumeOnForeground = true
             return
         }
+        // The dial presents this device's identity (normally loaded already, at `start()`).
+        loadIdentityIfNeeded()
         let typed = hostKey.trimmingCharacters(in: .whitespaces)
         let fingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
         trustingOnFirstUse = fingerprint.isEmpty
@@ -895,7 +1060,10 @@ final class SessionModel {
         dialPort = port
         dialPin = fingerprint
         sessionName = directoryDial.flatMap { $0.name.isEmpty ? nil : $0.name } ?? displayName
-        remember(port == 4433 ? host : "\(host):\(port)")
+        // A typed, nearby or Recent address goes into Recent as it is dialed. A saved Mac's goes in only once a
+        // direct path to it works (`configured`): never an address the relay or a link stood in for. A Direct
+        // Wireless row's Bonjour name is no address at all.
+        if directoryDial == nil, !linkOnlyDial { remember(Self.formatRecent(host: host, port: port)) }
         save()
         notice = nil
         if phase == .idle { phase = .connecting }
@@ -942,7 +1110,10 @@ final class SessionModel {
         // has no other inbound hook). Nothing goes outward on its own: `shareableText()` is nil, so the controller's
         // 0.4 s tick only compares `changeCount`, which never prompts; Paste to Mac sends this device's text on a tap.
         let pasteboard = SessionPasteboard()
-        pasteboard.holdsBack = { [weak self] in self?.onlyInPiP ?? false }
+        pasteboard.holdsBack = { [weak self] in
+            guard let self else { return true }
+            return Self.holdsBackCopies(locked: self.locked, sceneActive: self.sceneActive, onlyInPiP: self.onlyInPiP)
+        }
         controller.pasteboard = pasteboard
         curtainMemory.dialWillStart(hostKey: currentCurtainHostKey())
         curtainWanted = curtainMemory.wanted ?? false
@@ -956,7 +1127,16 @@ final class SessionModel {
         }
         controller.onHostKeyChanged = { [weak self, weak controller] expected, presented in
             guard let self, let controller, self.controller === controller else { return }
-            self.handleHostKeyChanged(expected: expected, presented: presented)
+            if Self.wrongKeyMeansAnotherMac(route: self.route, pinned: !self.dialPin.isEmpty,
+                                            linkOnly: self.linkOnlyDial) {
+                // A nearby listing proves nothing about which Mac it is (a cable's matched by name, say): another
+                // Mac's key there is "not that Mac", so the link is refused and the dial goes on to its next path.
+                // The direct paths keep "Key changed" for a pinned Mac's real change.
+                self.note("another Mac answered on the nearby link: trying “\(self.sessionName)” another way")
+                self.handleConnectionFailure(wrongKeyOnLink: true)
+            } else {
+                self.handleHostKeyChanged(expected: expected, presented: presented)
+            }
         }
         controller.onHostEndedSession = { [weak self, weak controller] reason in
             guard let self, let controller, self.controller === controller else { return }
@@ -994,6 +1174,8 @@ final class SessionModel {
             guard let self, let controller, self.controller === controller,
                   self.windowFlow.receivedWindowList() else { return }
             self.windowChoices = windows
+            // The window picker covers Picture in Picture.
+            self.pip.refresh()
         }
         // Set before `attach`, which chains it: the sound's away and the route badge follow the packet path.
         controller.onPathChange = { [weak self, weak controller] _ in
@@ -1021,7 +1203,7 @@ final class SessionModel {
 
         // Handshake geometry: rides HELLO_OK, before any pixels, so it is asked for before the dial starts.
         applyGeometry(reconnectIfNeeded: false)
-        controller.start()
+        if services.startsControllers { controller.start() }
         startWaiting(for: .configuredCanvas)
         directLinks?.setConnected(true)
         pip.refresh()
@@ -1102,11 +1284,13 @@ final class SessionModel {
     }
 
     private func pathSelected(_ selection: ConnectionPathSelector.Selection?, generation: Int) {
+        // Cancelled or superseded meanwhile: drop what won (a newer dial's own selection is left alone).
+        guard generation == dialGeneration else { return Self.drop(selection) }
         selectorTask = nil
-        guard generation == dialGeneration, controller == nil, !locked, sceneActive else {
-            // The dial was cancelled or superseded meanwhile (or the app left): drop what won.
+        guard controller == nil, !locked, sceneActive else {
+            // The app left (or the lock came up) meanwhile: drop what won, and select again on the return.
             Self.drop(selection)
-            if !locked, !sceneActive, generation == dialGeneration { resumeOnForeground = true }
+            if !locked, !sceneActive { resumeOnForeground = true }
             return
         }
         guard let selection else {
@@ -1315,7 +1499,8 @@ final class SessionModel {
 
     private func noteHost(speaksDarko: Bool) {
         var known = services.defaults.dictionary(forKey: Self.hostKindKey) ?? [:]
-        var keys = [KnownHosts.key(host: dialHost, port: dialPort)]
+        // A Direct Wireless row's "host" is a Bonjour name: only its key is remembered.
+        var keys: [String] = linkOnlyDial ? [] : [KnownHosts.key(host: dialHost, port: dialPort)]
         let fp = HostRecordV1.canonicalFingerprint(controller?.observedHostFingerprint ?? dialPin)
         if !fp.isEmpty { keys.append("fp:" + fp) }
         guard keys.contains(where: { known[$0] as? Bool != speaksDarko }) else { return }
@@ -1375,7 +1560,11 @@ final class SessionModel {
     /// overview's state and snapshots, Per-Window Aa's caps.
     private func wireDarko() {
         darko.onStockHostNeedsTileOnlyReconnect = { [weak self] in self?.stockHostNeedsTileOnlyReconnect() }
-        darko.onLockState = { [weak self] state in self?.autoUnlock?.lockStateArrived(state) }
+        darko.onLockState = { [weak self] state in
+            self?.autoUnlock?.lockStateArrived(state)
+            // A locked Mac covers Picture in Picture (`pipConditions.covered`).
+            self?.pip.refresh()
+        }
         darko.onUnlockResult = { [weak self] result in self?.autoUnlock?.unlockResultArrived(result) }
         darko.onOverviewState = { [weak self] state in self?.multiScreen.overviewStateArrived(state) }
         darko.onOverviewThumb = { [weak self] thumb in self?.multiScreen.overviewThumbArrived(thumb) }
@@ -1387,11 +1576,24 @@ final class SessionModel {
         // M3: the Mac's menus over this session's MENUBAR_REQUEST / MENUBAR_INVOKE, and curtain state.
         darko.onMenuBarTree = { [weak self] tree in self?.menus.treeArrived(tree) }
         darko.onMenuBarResult = { [weak self] result in self?.menus.resultArrived(result) }
-        darko.onCurtainState = { [weak self] state in self?.curtainStateArrived(state) }
+        darko.onCurtainState = { [weak self] state in
+            self?.curtainStateArrived(state)
+            self?.pip.refresh()
+        }
+        // Behind the app lock the Mac's menus are neither asked for nor pressed (the menu bar shows none either).
         menus.wire = DarkoMenuSource.Wire(
-            request: { [weak self] request in self?.darko.sendMenuBarRequest(request) ?? false },
-            invoke: { [weak self] invoke in self?.darko.sendMenuBarInvoke(invoke) ?? false },
-            pausedReason: { [weak self] in self?.darko.inputLeasePauseReason })
+            request: { [weak self] request in
+                guard let self, !self.locked else { return false }
+                return self.darko.sendMenuBarRequest(request)
+            },
+            invoke: { [weak self] invoke in
+                guard let self, !self.locked else { return false }
+                return self.darko.sendMenuBarInvoke(invoke)
+            },
+            pausedReason: { [weak self] in
+                guard let self else { return nil }
+                return self.locked ? "Darko is locked." : self.darko.inputLeasePauseReason
+            })
     }
 
     /// The multi-screen model's way to the Host.
@@ -1488,6 +1690,10 @@ final class SessionModel {
     /// The handshake finished: wait for a picture before showing it, so the screen never sits black. Single Window
     /// asks the host for its windows first.
     private func configured() {
+        let isAutoReconnect: Bool = {
+            if case .reconnecting = phase { return true }
+            return reconnect.attempts > 0
+        }()
         approvalWaitStarted = nil
         linkReady()
         reconnect.sessionEstablished()
@@ -1495,8 +1701,14 @@ final class SessionModel {
         // Auto-Unlock is keyed by the pin this dial made (before a first use's key is remembered below).
         startAutoUnlock(trustOnFirstUse: trustingOnFirstUse)
         rememberHostKeyIfNew()
-        recordVerifiedHost()
-        if let dial = directoryDial { rememberWorkingAddress(dial.current, fingerprint: dial.fingerprint) }
+        recordVerifiedHost(restoringRemoved: !isAutoReconnect)
+        // Only a direct path is a saved address that worked: the relay or a link standing in for the addresses says
+        // nothing about them (the first address would otherwise jump the queue, and go into Recent, every time).
+        if let dial = directoryDial, case .direct? = route {
+            rememberWorkingAddress(dial.current, fingerprint: dial.fingerprint)
+            remember(Self.formatRecent(host: dial.current.host, port: dial.current.port))
+            save()
+        }
         geometryGuard.sessionStarted()
         stopWaiting()
         phase = .loadingPicture
@@ -1544,7 +1756,7 @@ final class SessionModel {
         connectHint = nil
         // The screen stays awake for a live session, never behind the app lock (Carbon B.7).
         holdsAwake = !locked
-        hostDisplayWidth = controller?.hostDisplaySize?.width
+        hostDisplayWidth = currentHostDisplayWidth
         SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height)")
         openInputIfAllowed()
         startThroughput()
@@ -1579,11 +1791,16 @@ final class SessionModel {
                 guard let self, let controller = self.controller else { return }
                 controller.bandwidthSummary { [weak self] line in self?.throughput = line }
                 self.rttText = controller.transportRTTMedianUS.map { Self.milliseconds(Double($0) / 1000) }
-                if self.hostDisplayWidth != controller.hostDisplaySize?.width {
-                    self.hostDisplayWidth = controller.hostDisplaySize?.width
-                }
+                let width = self.currentHostDisplayWidth
+                if self.hostDisplayWidth != width { self.hostDisplayWidth = width }
             }
         }
+    }
+
+    /// The Mac's display width (HOST_DISPLAY) for the deck and the cover, while a display is shared: a picked
+    /// window's canvas is the window, so the Mac display's width last reported would size it wrongly.
+    private var currentHostDisplayWidth: Int? {
+        source.isWindow ? nil : controller?.hostDisplaySize?.width
     }
 
     /// "12.3 ms".
@@ -1595,6 +1812,9 @@ final class SessionModel {
     private func rememberHostKeyIfNew() {
         guard trustingOnFirstUse, let presented = controller?.observedHostFingerprint else { return }
         trustingOnFirstUse = false
+        // A Direct Wireless pairing's "host" is the Mac's Bonjour name: the key is kept with the saved Mac
+        // (`recordVerifiedHost`), never pinned to a name that isn't an address.
+        guard !linkOnlyDial else { return }
         do {
             try knownHosts.remember(host: dialHost, port: dialPort, fingerprint: presented)
             note("trusted new host key \(presented) for \(dialHost):\(dialPort)")
@@ -1605,19 +1825,21 @@ final class SessionModel {
 
     /// A verified key (pinned, or just trusted on first use) goes into the host directory with this address; another
     /// entry listing the address under a different key is surfaced ("Key changed"), never replaced.
-    private func recordVerifiedHost() {
+    private func recordVerifiedHost(restoringRemoved: Bool = true) {
         let presented = controller?.observedHostFingerprint ?? ""
         let fp = presented.isEmpty ? dialPin : presented
         guard !fp.isEmpty else { return }
-        // A saved Mac's address as it was saved (its kind kept); a typed one by its look.
-        let address = directoryDial.map(\.current) ?? HostDirectoryModel.address(host: dialHost, port: dialPort)
+        // A saved Mac's address as it was saved (its kind kept); a typed one by its look; none for a Direct Wireless
+        // pairing (the Mac's Bonjour name is no address: it is saved with its key alone).
+        let address: HostAddress? = linkOnlyDial ? nil
+            : directoryDial.map(\.current) ?? HostDirectoryModel.address(host: dialHost, port: dialPort)
         let conflicts = directory.recordConnection(fingerprint: fp, name: sessionName, address: address,
-                                                   prefs: currentPrefs)
+                                                   prefs: currentPrefs, restoringRemoved: restoringRemoved)
         if let other = conflicts.first {
             notice = .init(kind: .problem, title: "Key changed",
-                           text: "“\(other.name)” is saved in My Hosts with a different key for \(address.host), "
-                               + "so this Mac wasn’t saved there. Check which Mac this is; to save it, remove "
-                               + "“\(other.name)” from My Hosts and connect again.")
+                           text: "“\(other.name)” is saved in My Hosts with a different key for "
+                               + "\(address?.host ?? dialHost), so this Mac wasn’t saved there. Check which Mac "
+                               + "this is; to save it, remove “\(other.name)” from My Hosts and connect again.")
         }
     }
 
@@ -1647,6 +1869,8 @@ final class SessionModel {
     private func endSession(keepWindowChoice: Bool = false) {
         pendingRedial?.cancel(); pendingRedial = nil
         selectorTask?.cancel(); selectorTask = nil
+        // A failed link's warm relay, held while its remaining direct addresses were tried: `bye`.
+        heldStandby?.discardStandbyRelay(); heldStandby = nil
         backgroundSettle?.cancel(); backgroundSettle = nil
         pipEndSettle?.cancel(); pipEndSettle = nil
         upgradeWake?.invalidate(); upgradeWake = nil
@@ -1702,11 +1926,28 @@ final class SessionModel {
         pip.end(.sessionEnded)
     }
 
-    /// The window went away (closed in the app switcher): so does its session.
+    /// The window is up (again): its nearby links browse (a no-op while they already do).
+    func windowOpened() {
+        start()
+        // Closed and opened again: `windowClosed` stopped the nearby links (starting twice is a no-op).
+        if services.browsesNearby { directLinks?.start() }
+    }
+
+    /// The window went away (closed in the app switcher): so does its session, and its nearby links stop browsing
+    /// (Bonjour and Direct Wireless). Upstream's `NearbyHosts` has no stop: its browse goes with this model.
     func windowClosed() {
         endBackgroundTask()
+        defer { directLinks?.stop() }
         guard controller != nil || phase != .idle else { return }
         note("window closed")
+        endSession()
+    }
+
+    /// Another Mac was chosen while this one's session (or dial) is up (the cover's host list): this one ends
+    /// first, so the new dial isn't refused for the session in the way.
+    func endForSwitch() {
+        guard controller != nil || phase != .idle || selectorTask != nil else { return }
+        note("switching to another Mac")
         endSession()
     }
 
@@ -1733,9 +1974,12 @@ final class SessionModel {
         sharedWindowApp = picked.map { $0.appName.isEmpty ? "Window" : $0.appName }
         sharedWindowTitle = picked?.title
         source = .window(id: id)
+        // The canvas is the window now: the Mac display's width no longer sizes anything.
+        hostDisplayWidth = nil
         sourceChosen = true
         save()
-        note("sharing \([picked?.appName ?? "", picked?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " — "))…")
+        // The log names the window by its number only: never its app or its title (they say what's on the Mac).
+        note("sharing window \(id)…")
         if phase != .inSession { phase = .loadingPicture }
         controller?.selectWindow(id)
         windowAaFitSent = false
@@ -1771,19 +2015,23 @@ final class SessionModel {
 
     // MARK: - Failures
 
-    private func handleConnectionFailure() {
+    /// The session failed or dropped (or never came up). `wrongKeyOnLink`: a pinned dial over a nearby link met
+    /// another Mac's key there (`wrongKeyMeansAnotherMac`): that link is refused like any link that failed, and the
+    /// dial goes on to its next path, never "Key changed" (and, with no key of this Mac seen, nothing to ask).
+    private func handleConnectionFailure(wrongKeyOnLink: Bool = false) {
         guard let failed = controller else { return }
         let wasInSession = phase == .inSession
-        // A link that failed before its session was ready is refused (so the redial doesn't loop on it), and its
-        // warm relay, if one was kept, takes the session at once (M3).
+        // A link that failed before its session was ready is refused (so the redial doesn't loop on it); with a relay
+        // kept warm beside it, the saved Mac's remaining direct addresses are tried first, then that relay (M3).
         let failedRoute = route
         let linkFailure = linkStandby.failed()
-        let awaitingApproval = failed.lastFailureAwaitsApproval && !wasInSession
+        let awaitingApproval = !wrongKeyOnLink && failed.lastFailureAwaitsApproval && !wasInSession
         // A redial can fail before the host's key is seen, without a code; while its user is still deciding, the
         // code is the one shown.
         let code = awaitingApproval ? failed.verificationCode() : phase.approvalCode
-        let presentedKey = failed.observedHostFingerprint
-        let reason = failed.lastFailureReason
+        // Another Mac's key is no answer from this one: the dial moves on as if nothing answered.
+        let presentedKey = wrongKeyOnLink ? nil : failed.observedHostFingerprint
+        let reason = wrongKeyOnLink ? "another Mac answered on the link" : failed.lastFailureReason
         stopWaiting()
         dialGeneration += 1
         throughputTimer?.invalidate(); throughputTimer = nil
@@ -1792,6 +2040,8 @@ final class SessionModel {
         darko.detach()
         failed.stop()
         controller = nil
+        // Not connected any more: Direct Wireless may browse again (`NearbyPolicy` stops it while connected).
+        directLinks?.setConnected(false)
         closeICE()
         autoUnlock?.sessionEnded()
         multiScreen.sessionEnded()
@@ -1805,25 +2055,185 @@ final class SessionModel {
         windowChoices = nil
         menus.disconnected()
         if let linkFailure, case let .link(kind)? = failedRoute {
-            directLinks?.refuse(linkFailure.candidate)
-            if kind == .usb { upgrade.moveFailed(at: .now) }
-            SessionLog.shared.write("link_failed", "kind=\(kind.rawValue) reason=\"\(reason)\"")
-            if let selection = linkFailure.standby, let standby = selection.standbyRelay,
-               let fallback = selection.standbyController(fingerprint: dialPin, identity: identity,
-                                                         videoDecoders: dialDecoders, deviceName: Self.deviceName) {
-                note("\(Self.linkName(kind)) didn’t come up: the relay kept warm takes the session")
-                iceSession = standby
-                start(fallback, route: .relay)
-                return
+            if !wrongKeyOnLink,
+               Self.linkAnsweredAwaitingApproval(wasInSession: wasInSession, awaitingApproval: awaitingApproval,
+                                                 presentedKey: presentedKey) {
+                // The Mac answered on the link with its key and is asking its user (ApprovalAlert): the link works,
+                // so it isn't refused, and the approval redial comes back to it.
+                SessionLog.shared.write("link_awaiting_approval", "kind=\(kind.rawValue)")
+                selectionDiscard(linkFailure.standby)
+            } else {
+                directLinks?.refuse(linkFailure.candidate)
+                // A move up to the cable that didn't come up: no other for a while (the normal plan, without it).
+                if kind == .usb { upgrade.moveFailed(at: .now) }
+                SessionLog.shared.write("link_failed",
+                                        "kind=\(kind.rawValue) wrong_key=\(wrongKeyOnLink) reason=\"\(reason)\"")
+                if failOverFromLink(kind: kind, standby: linkFailure.standby, wasInSession: wasInSession,
+                                    reason: reason) {
+                    return
+                }
             }
-            selectionDiscard(linkFailure.standby)
         }
         pip.end(.sessionEnded)
         dialFailed(code: code, presentedKey: presentedKey, wasInSession: wasInSession, reason: reason)
     }
 
+    /// Whether another Mac's key, met by a pinned dial (`onHostKeyChanged`), means "not that Mac" rather than "Key
+    /// changed": over a nearby link (USB, Direct Wireless) its listing proves nothing about which Mac it is (a cable
+    /// matched by name, an AWDL peer), so the link is refused and the dial goes on. Direct, Tailscale and relay dials
+    /// reach the pinned Mac's own address or room: a different key there is the real alert. So is a Direct Wireless
+    /// row dialed on its own (`linkOnly`: it has no other path, and its pin is that row's own).
+    nonisolated static func wrongKeyMeansAnotherMac(route: Route?, pinned: Bool, linkOnly: Bool) -> Bool {
+        guard pinned, !linkOnly, case .link? = route else { return false }
+        return true
+    }
+
+    /// What follows a nearby link that failed before its session was ready (after it is refused).
+    enum LinkFailover: Equatable {
+        /// The saved Mac's remaining direct addresses (LAN, Tailscale, MagicDNS), raced now; the warm relay after.
+        case directFirst
+        /// The relay kept warm beside the link takes the session at once.
+        case standby
+        /// No warm relay: the normal redial (its plan no longer has the refused link).
+        case redial
+    }
+
+    /// The order after a failed link: a warm relay waits until the direct addresses the plan had after the link
+    /// have had their turn (a LAN or Tailscale path beats the relay); without one, the normal redial.
+    nonisolated static func linkFailover(remainingDirect: Int, warmStandby: Bool) -> LinkFailover {
+        guard warmStandby else { return .redial }
+        return remainingDirect > 0 ? .directFirst : .standby
+    }
+
+    /// The direct addresses a plan tries after its `kind` link step (`ConnectionPathSelector.plan`): after USB,
+    /// every address (LAN, then Tailscale and the rest); after Direct Wireless, those after the LAN ones. Empty for
+    /// a kind the plan has no step for.
+    nonisolated static func directAddresses(after kind: PacketPathInfo.Kind, addresses: [HostAddress],
+                                            network: NetworkSnapshot?) -> [HostAddress] {
+        let steps = ConnectionPathSelector.plan(addresses: addresses, network: network, usb: kind == .usb,
+                                                nearby: kind == .peerToPeer)
+        guard let at = steps.firstIndex(where: { step in
+            if case let .link(link) = step { return link.kind == kind }
+            return false
+        }) else { return [] }
+        return steps[(at + 1)...].compactMap { step -> HostAddress? in
+            if case let .address(direct) = step { return direct.address }
+            return nil
+        }
+    }
+
+    /// This dial's saved Mac's direct addresses still to try after its failed `kind` link.
+    private func remainingDirectAddresses(after kind: PacketPathInfo.Kind) -> [HostAddress] {
+        guard let dial = directoryDial, dialRecord != nil, !linkOnlyDial else { return [] }
+        return Self.directAddresses(after: kind, addresses: dial.addresses, network: network ?? pathMonitor?.current)
+    }
+
+    /// A refused link's way on: its remaining direct addresses first (with the warm relay held), the warm relay
+    /// itself, or (false) the normal redial, the warm relay gone.
+    private func failOverFromLink(kind: PacketPathInfo.Kind, standby: ConnectionPathSelector.Selection?,
+                                  wasInSession: Bool, reason: String) -> Bool {
+        let warm = standby?.standbyRelay != nil
+        let remaining = warm ? remainingDirectAddresses(after: kind) : []
+        switch Self.linkFailover(remainingDirect: remaining.count, warmStandby: warm) {
+        case .directFirst:
+            raceRemainingDirect(remaining, standby: standby, kind: kind, wasInSession: wasInSession, reason: reason)
+            return true
+        case .standby:
+            if let standby, startStandby(standby, kind: kind) { return true }
+            return false
+        case .redial:
+            selectionDiscard(standby)
+            return false
+        }
+    }
+
+    /// Races `addresses` (pinned sign-in queries, the selector's direct steps) while the warm relay waits: the first
+    /// that answers takes the session; if none does, the relay does (or, with it gone, the normal failure path).
+    private func raceRemainingDirect(_ addresses: [HostAddress], standby: ConnectionPathSelector.Selection?,
+                                     kind: PacketPathInfo.Kind, wasInSession: Bool, reason: String) {
+        note("\(Self.linkName(kind)) didn’t come up: trying “\(sessionName)” at its other addresses "
+             + "(the relay kept warm)")
+        SessionLog.shared.write("link_failover_direct", "kind=\(kind.rawValue) addresses=\(addresses.count)")
+        heldStandby = standby
+        let steps = ConnectionPathSelector.directPlan(addresses: addresses, network: nil)
+        let racers = ConnectionPathSelector.viewerRacers(hostFingerprint: dialPin, deviceName: Self.deviceName,
+                                                         relay: nil)
+        dialGeneration += 1
+        let generation = dialGeneration
+        selectorTask = Task { [weak self] in
+            let outcome = await ConnectionPathSelector.select(plan: steps, racers: racers)
+            self?.remainingDirectFinished(outcome, generation: generation, kind: kind, wasInSession: wasInSession,
+                                         reason: reason)
+        }
+    }
+
+    private func remainingDirectFinished(_ outcome: ConnectionPathSelector.Outcome<HostAddress, ICESession>,
+                                         generation: Int, kind: PacketPathInfo.Kind, wasInSession: Bool,
+                                         reason: String) {
+        // Superseded (cancelled, a new dial): `endSession` already sent the held relay `bye`.
+        guard generation == dialGeneration else { return }
+        selectorTask = nil
+        let standby = heldStandby
+        heldStandby = nil
+        guard controller == nil, !locked, sceneActive else {
+            standby?.discardStandbyRelay()
+            if controller == nil, !locked, !sceneActive { resumeOnForeground = true }
+            return
+        }
+        if case let .direct(address, _) = outcome {
+            standby?.discardStandbyRelay()
+            if var dial = directoryDial, dial.select(address) {
+                directoryDial = dial
+                host = address.host
+                port = String(address.port)
+            }
+            dialHost = address.host
+            dialPort = address.port
+            note("path: \(address.host):\(address.port) (\(address.kind.rawValue))")
+            let controller = ViewerController(host: address.host, port: address.port, fingerprint: dialPin,
+                                              identity: identity, videoDecoders: dialDecoders,
+                                              deviceName: Self.deviceName)
+            return start(controller, route: .direct(address.kind))
+        }
+        if let standby, startStandby(standby, kind: kind) { return }
+        pip.end(.sessionEnded)
+        dialFailed(code: nil, presentedKey: nil, wasInSession: wasInSession, reason: reason)
+    }
+
+    /// The relay kept warm beside a failed link takes the session at once (no signaling again). False when its path
+    /// has ended meanwhile or aged past the Host's attach window (it is closed, `bye`).
+    private func startStandby(_ selection: ConnectionPathSelector.Selection, kind: PacketPathInfo.Kind) -> Bool {
+        guard let standby = selection.standbyRelay else {
+            selection.discardStandbyRelay()
+            return false
+        }
+        if let connectedAt = standby.connectedAt,
+           ContinuousClock.now - connectedAt > ConnectionPathSelector.maxPrewarmAge {
+            selection.discardStandbyRelay()
+            return false
+        }
+        guard let fallback = selection.standbyController(fingerprint: dialPin, identity: identity,
+                                                         videoDecoders: dialDecoders, deviceName: Self.deviceName)
+        else {
+            selection.discardStandbyRelay()
+            return false
+        }
+        note("\(Self.linkName(kind)) didn’t come up: the relay kept warm takes the session")
+        SessionLog.shared.write("link_failover_relay", "kind=\(kind.rawValue)")
+        iceSession = standby
+        start(fallback, route: .relay)
+        return true
+    }
+
     private func selectionDiscard(_ selection: ConnectionPathSelector.Selection?) {
         selection?.discardStandbyRelay()
+    }
+
+    /// A link that failed before its session was ready, but reached the Mac (its key was seen) while the Mac's user
+    /// is still deciding: no refusal (DirectLinks' 60 s would abort the 1 s approval redial on that link).
+    nonisolated static func linkAnsweredAwaitingApproval(wasInSession: Bool, awaitingApproval: Bool,
+                                                         presentedKey: String?) -> Bool {
+        !wasInSession && (awaitingApproval || presentedKey != nil)
     }
 
     /// After a failed dial or a lost session (the controller is gone): a saved Mac's address that never answered
@@ -2059,6 +2469,11 @@ final class SessionModel {
     func setLocked(_ on: Bool) {
         // Picture in Picture first: App Lock locking stops it and erases its window before anything else (M3).
         pip.setAppLocked(on)
+        // The Mac's sound stops at once with the lock (no fade, not even a 50 ms tail), and is heard again as it opens.
+        darko.setAppLocked(on)
+        soundAppLocked = on
+        // All Screens' overview stops refreshing behind the lock (the Mac's thumbnails aren't asked for unseen).
+        multiScreen.setAppLocked(on)
         guard on != locked else { return }
         locked = on
         if on {
@@ -2148,18 +2563,21 @@ final class SessionModel {
         endBackgroundTask()
     }
 
-    /// Back in front. While the lock is up nothing resumes and nothing redials: `unlocked()` does that.
+    /// Back in front. While the lock is up nothing resumes and nothing redials: `unlocked()` does that. The lock's
+    /// state goes through `setLocked` (never straight into `locked`, which would skip it): locked, the gate shuts,
+    /// held input goes, the sound stops and the screen may sleep (`holdsAwake` off).
     func willEnterForeground(locked: Bool) {
         endBackgroundTask()
         backgroundSettle?.cancel(); backgroundSettle = nil
         pipEndSettle?.cancel(); pipEndSettle = nil
         sceneActive = true
-        self.locked = locked
         guard !locked else {
+            setLocked(true)
             inputGate.close()
             return
         }
-        resume()
+        // Open: `unlocked()` resumes when the model still thought it locked; otherwise resume here.
+        if self.locked { setLocked(false) } else { resume() }
     }
 
     /// The lock opened: resume the session, or redial one the background ended.
@@ -2202,6 +2620,15 @@ final class SessionModel {
 
     // MARK: - Picture in Picture (PiP blueprint §2.3)
 
+    /// The Mac's copies stay out of this device's clipboard: behind the app lock, in the background, or with the
+    /// picture showing only in Picture in Picture.
+    nonisolated static func holdsBackCopies(locked: Bool, sceneActive: Bool, onlyInPiP: Bool) -> Bool {
+        locked || !sceneActive || onlyInPiP
+    }
+
+    /// What the Mac's sound was last told of App Lock (`darko.setAppLocked`; tests read it).
+    @ObservationIgnored private(set) var soundAppLocked = false
+
     /// The picture shows only in Picture in Picture (the person is in another app): no viewport goes to the Mac and
     /// the Mac's copies stay out of the clipboard.
     var onlyInPiP: Bool {
@@ -2214,7 +2641,14 @@ final class SessionModel {
         return DarkoPictureInPicture.Conditions(
             connected: controller != nil, streaming: live,
             pictureCame: live && !darko.shouldHidePictureUntilExactKeyframe,
-            covered: hostNoticeCode != HostNotice.none || windowChoices != nil)
+            covered: hostNoticeCode != HostNotice.none || windowChoices != nil || macPictureLocked)
+    }
+
+    /// The Mac's screen is locked by any report: HOST_NOTICE or Auto-Unlock's view (`macScreenLocked`), darko's
+    /// LOCK_STATE itself, or the Privacy Curtain up under the Mac's lock screen. Picture in Picture never shows (or
+    /// keeps) a picture from before it.
+    var macPictureLocked: Bool {
+        macScreenLocked || darko.lockState?.state.isLocked == true || curtainState?.status == .locked
     }
 
     private func wirePiP() {
@@ -2289,8 +2723,10 @@ final class SessionModel {
     func linksChanged() {
         upgradeWake?.invalidate()
         upgradeWake = nil
-        guard let links = directLinks, let controller, phase == .inSession, let record = dialRecord,
-              directoryDial != nil, !locked, sceneActive, !pip.state.active else { return }
+        guard let links = directLinks, let controller, let record = dialRecord,
+              Self.mayMoveUpToCable(route: route, inSession: phase == .inSession, savedMac: directoryDial != nil,
+                                    locked: locked, sceneActive: sceneActive, pipActive: pip.state.active)
+        else { return }
         let cable = links.usbCandidate(for: record, nearbyName: nil)
         switch upgrade.decide(current: controller.pathInfo.kind, cableListedSince: cable?.listedSince,
                               refused: false, now: .now) {
@@ -2312,6 +2748,14 @@ final class SessionModel {
             phase = .reconnecting(attempt: 1)
             connect()
         }
+    }
+
+    /// Whether a session may move up to its USB cable now (before `LinkUpgradePolicy` decides): a saved Mac's
+    /// session, in front and unlocked, not in Picture in Picture, and not on the cable already (`.link(.usb)`: a
+    /// USB-C Ethernet adapter's non-link-local address resolves the cable to UDP, and a move-up would loop every 5 s).
+    nonisolated static func mayMoveUpToCable(route: Route?, inSession: Bool, savedMac: Bool, locked: Bool,
+                                             sceneActive: Bool, pipActive: Bool) -> Bool {
+        inSession && savedMac && !locked && sceneActive && !pipActive && route != .link(.usb)
     }
 
     /// The link's session is ready (its pinned handshake passed): the warm relay goes, a USB move up succeeded, and a
@@ -2495,6 +2939,10 @@ final class SessionModel {
         fakeCurtain = fake
         curtainWanted = fake.active
     }
+
+    /// The connect screen's Recent addresses (`--darko-fake-recents`), in place of the saved ones; nothing is saved
+    /// unless one is removed (which saves what is left).
+    func applyFake(recents fake: [String]) { recents = fake }
     #endif
 
     /// Paste to Mac: this device's clipboard text becomes the Mac's, ready for ⌘V.

@@ -3,17 +3,23 @@
 // Host's and the Viewer's clocks are never compared), and nothing here imports GlassAct or UIKit.
 //
 // Host: `HostInputLeaseGate` issues tokens, and at the shared input boundary, before anything is injected, refuses
-// every INPUT whose stamp is missing, of another generation, unknown, or older than its lease's age limit by the
+// every INPUT whose stamp is missing, of another generation, unknown, or older than its admission limit by the
 // Host's clock, even when a newer token has been issued since. It tracks exactly which buttons and keys this session
 // injected, so a refusal or an invalidation lets go of those (once, at the last accepted pointer) and of nothing
 // else, and an up whose down was refused is never injected. While it holds any, a Viewer that has echoed nothing
 // fresh (`INPUT_LEASE_ACK`, or a valid stamp) for the age limit is gone: the gate lets go of them itself and moves to
 // a new generation (`checkHeldInputDeadline`), instead of leaving a drag or a key down for the rest of a blackout.
 //
+// Two limits. `maxAgeMs`, the lease's age limit, measures silence: the Viewer's own pause (from receipt), the
+// held-input watchdog, and which lease echoes count. A stamped INPUT (or resync, or menu press) is admitted for
+// `maxAgeMs + transitHeadroomMs` from issue: the Viewer may stamp with a lease up to `maxAgeMs` old by its receipt,
+// and the input still has to travel, through the jitter spikes of an ordinary Wi-Fi or Tailscale path. A click queued
+// in a blackout is seconds old, and another generation's is refused whatever its age.
+//
 // Viewer: `ViewerInputLeaseState` stamps at recognition time while its lease is fresh, closes ("Connection paused")
 // the moment the lease ages out, and reopens only after a fresh lease, a surface presented since it
-// (`INPUT_RESYNC`), and the Host's acknowledgement of that very resync (`INPUT_RESYNC_ACK`). Nothing is buffered for
-// later.
+// (`INPUT_RESYNC`, on the newest lease), and the Host's acknowledgement of that very resync (`INPUT_RESYNC_ACK`).
+// Nothing is buffered for later. Each pause → reopen is timed (`ViewerInputLeaseState.Recovery`).
 
 /// Glass Act INPUT kinds (DESIGN §3.8) as the lease sees them: the low 7 bits (0x80 marks agent input). Key events
 /// carry the key code in `x` and CGEventFlags in `a`; button events the click count in `a` and the button in `b`.
@@ -77,12 +83,17 @@ public enum HostInputDropReason: Equatable, Sendable, CaseIterable {
     case staleGeneration
     /// A token this generation never issued, or one so old it has left the history.
     case unknownToken
-    /// Older than its lease's `maxAgeMs` by the Host's clock, measured from issue.
+    /// Older than its admission limit (`maxAgeMs` + `transitHeadroomMs`) by the Host's clock, measured from issue.
     case expired
     /// The generation is new and the Viewer has not resynced on it yet.
     case awaitingResync
     /// A valid stamp, but an up for a button or key this session never pressed (or already let go of).
     case orphanRelease
+    /// A press of a new button or key while the session already holds `HostInputLeaseGate.maxHeldButtons` buttons
+    /// (or `maxHeldKeys` keys): never tracked, never injected.
+    case tooManyHeld
+    /// The peer may only watch (a View Only key): refused before the gate tracks anything (`refuseViewOnly()`).
+    case viewOnly
 }
 
 /// What the Host does with one INPUT.
@@ -159,13 +170,55 @@ public enum HostInputResyncOutcome: Equatable, Sendable {
 /// A new gate starts awaiting the Viewer's first resync. Tokens count up from `firstToken`, so later tokens compare
 /// greater (serial-number order on 32 bits).
 public struct HostInputLeaseGate: Sendable {
-    /// Tokens remembered (at the default heartbeat, 4 s: far beyond the largest age limit).
+    /// Tokens remembered (at the default heartbeat, 4 s: far beyond the largest admission limit).
     public static let tokenHistory = 32
     public static let defaultHeartbeatMs: UInt16 = 125
-    /// The adaptive age limit stays within these bounds.
+    /// The adaptive age limit stays within these bounds on a link whose own round trip fits them (every LAN, Wi-Fi
+    /// and ordinary internet path). A slower link raises the ceiling (`maxAgeCeilingMs`), up to
+    /// `highLatencyMaxAgeCeilingMs`.
     public static let maxAgeBoundsMs: ClosedRange<UInt16> = 350 ... 800
+    /// The highest age limit a link's round trip can raise the ceiling to: the wire's own maximum
+    /// (`DarkoInputLease.maxAgeRange`), which every Viewer decodes. A link that needs more than this
+    /// (`linkExceedsMaxAgeCeiling`) cannot keep the lease open, and the Viewer says the network is too slow.
+    public static let highLatencyMaxAgeCeilingMs: UInt16 = DarkoInputLease.maxAgeRange.upperBound
+    /// Buttons and keys the gate tracks as held at most. A press of another one past these is refused
+    /// (`.tooManyHeld`): a peer cannot grow the gate's state (or the releases it makes) without bound. The Mac has
+    /// three mouse buttons and no keyboard reaches 32 keys at once.
+    public static let maxHeldButtons = 16
+    public static let maxHeldKeys = 32
     /// Slack added to the age limit for scheduling.
     public static let maxAgeMarginMs: UInt64 = 50
+    /// How far past its lease's `maxAgeMs` a stamped INPUT, resync or menu press is still admitted: the stamp's trip
+    /// to the Host. The Viewer stamps with a lease up to `maxAgeMs` old by its own receipt, so without this a tap
+    /// recognised near the end of that window, or delayed by one ordinary jitter spike, was refused although nothing
+    /// about it was stale. Astra's jittery Tailscale session (8.5 ms median RTT, 354 ms limit): a tap stamped on a
+    /// lease held ~155 ms reached the Host 184 ms after recognition and was refused `expired`. 250 ms covers a
+    /// 180–250 ms one-way spike on top of a heartbeat's hold. Silence is still measured with `maxAgeMs` alone (the
+    /// Viewer's pause, the held-input watchdog, lease echoes), so a held button is let go of as fast as before, and a
+    /// click queued in a blackout (seconds old) or stamped in another generation is refused as before.
+    public static let transitHeadroomMs: UInt16 = 250
+
+    /// Admission and recovery timings on the Host's clock (µs), for diagnostics: plain stores, no allocation, nothing
+    /// sent.
+    public struct Diagnostics: Equatable, Sendable {
+        /// The age from issue of the last admitted INPUT's token, and the oldest admitted since the gate began.
+        public var lastAdmittedTokenAgeUS: UInt64 = 0
+        public var maxAdmittedTokenAgeUS: UInt64 = 0
+        /// INPUTs admitted only thanks to `transitHeadroomMs` (older than their lease's `maxAgeMs`).
+        public var admittedWithinHeadroom = 0
+        /// The last `INPUT_RESYNC` taken up (one of the generation then current): when it came, its token's age from
+        /// issue (nil: a token never issued, or one past the history), and whether it was accepted (else it restarted
+        /// the generation).
+        public var lastResyncAtUS: UInt64?
+        public var lastResyncTokenAgeUS: UInt64?
+        public var lastResyncAccepted = false
+        /// The last time the Viewer went silent past the age limit: its last fresh echo before the silence, and the
+        /// first after it (the link carrying the Viewer's word again).
+        public var lastSilenceStartUS: UInt64?
+        public var lastSilenceEndUS: UInt64?
+
+        public init() {}
+    }
 
     /// Why every outstanding token stopped counting.
     public enum InvalidationReason: Equatable, Sendable, CaseIterable {
@@ -199,12 +252,20 @@ public struct HostInputLeaseGate: Sendable {
     public let heartbeatMs: UInt16
     /// The age limit the next lease carries (`updateLinkEstimate`).
     public private(set) var maxAgeMs: UInt16
+    /// The last link estimate's own round trip needs more than `highLatencyMaxAgeCeilingMs`: the lease cannot stay
+    /// open on it, however high the limit (`linkExceedsMaxAgeCeiling(rttUS:jitterUS:heartbeatMs:)`).
+    public private(set) var linkTooSlowForLease = false
     public private(set) var lastInvalidation: InvalidationReason?
     /// The position of the last accepted move, button down or button up: where synthetic button ups go.
     public private(set) var lastPointer: (x: Int, y: Int)?
     /// When the Viewer last showed it is reachable (Host clock): a valid `INPUT_LEASE_ACK`, a stamp that passed, or an
     /// accepted resync. Nil until the first.
     public private(set) var lastViewerEchoUS: UInt64?
+    public private(set) var diagnostics = Diagnostics()
+
+    /// What a stamped INPUT, resync or menu press is admitted at: `maxAgeMs + transitHeadroomMs` (for leases issued
+    /// from now on; each token keeps its own).
+    public var admissionLimitMs: UInt16 { maxAgeMs + Self.transitHeadroomMs }
 
     /// This generation's tokens, oldest first, at most `tokenHistory`.
     private var issued: [Issued] = []
@@ -224,19 +285,50 @@ public struct HostInputLeaseGate: Sendable {
     }
 
     /// The age limit for a link: `2·heartbeat + 2·RTT + jitter + 50 ms`, rounded up to whole milliseconds and kept
-    /// within 350…800 ms.
+    /// within 350 ms and the link's ceiling (`maxAgeCeilingMs`): 800 ms on a link whose own round trip fits it, and
+    /// more, up to `highLatencyMaxAgeCeilingMs`, on one whose round trip alone needs more (a satellite or a far
+    /// relay). Before, an 800 ms ceiling on a 400–900 ms link aged every lease out on its way: the Viewer never
+    /// reopened, and nothing told the user why.
     public static func maxAgeMs(rttUS: UInt64, jitterUS: UInt64, heartbeatMs: UInt16) -> UInt16 {
+        let ms = requiredMs(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
+        let ceiling = UInt64(maxAgeCeilingMs(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs))
+        return UInt16(min(ceiling, max(UInt64(maxAgeBoundsMs.lowerBound), ms)))
+    }
+
+    /// The age limit's ceiling for a link: what its base round trip alone needs (`2·heartbeat + 2·base RTT + 50 ms`),
+    /// kept within 800 ms (`maxAgeBoundsMs`) and `highLatencyMaxAgeCeilingMs`. The base round trip is `rttUS - jitterUS`
+    /// (the Host's estimate is the smoothed RTT and its excess over the path's minimum, so this is the minimum): a
+    /// blackout or a jitter spike inflates the smoothed RTT and the jitter, never the base, so a fast link's limit
+    /// (and with it how soon a held button is let go of in a blackout) stays within 800 ms as before.
+    public static func maxAgeCeilingMs(rttUS: UInt64, jitterUS: UInt64, heartbeatMs: UInt16) -> UInt16 {
+        let base = rttUS > jitterUS ? rttUS - jitterUS : 0
+        let need = requiredMs(rttUS: base, jitterUS: 0, heartbeatMs: heartbeatMs)
+        let low = UInt64(maxAgeBoundsMs.upperBound), high = UInt64(highLatencyMaxAgeCeilingMs)
+        return UInt16(min(high, max(low, need)))
+    }
+
+    /// The link is too slow for the lease even at `highLatencyMaxAgeCeilingMs` (the wire's maximum): its base round
+    /// trip, plus the heartbeat a Viewer may hold a lease before stamping with it and the scheduling margin, is past
+    /// the limit, so no lease echo comes back in time and a resync is at the edge of its admission. The Viewer says
+    /// the network is too slow instead of only "Connection paused".
+    public static func linkExceedsMaxAgeCeiling(rttUS: UInt64, jitterUS: UInt64, heartbeatMs: UInt16) -> Bool {
+        let cap: UInt64 = 60_000_000
+        let base = min(rttUS > jitterUS ? rttUS - jitterUS : 0, cap)
+        return base + UInt64(heartbeatMs) * 1000 + maxAgeMarginMs * 1000 > UInt64(highLatencyMaxAgeCeilingMs) * 1000
+    }
+
+    /// `2·heartbeat + 2·RTT + jitter + 50 ms` in whole milliseconds, rounded up.
+    private static func requiredMs(rttUS: UInt64, jitterUS: UInt64, heartbeatMs: UInt16) -> UInt64 {
         let cap: UInt64 = 60_000_000 // no overflow, whatever a bad estimate says
         let us = 2 * UInt64(heartbeatMs) * 1000 + 2 * min(rttUS, cap) + min(jitterUS, cap) + maxAgeMarginMs * 1000
-        let ms = (us + 999) / 1000
-        let bounds = maxAgeBoundsMs
-        return UInt16(min(UInt64(bounds.upperBound), max(UInt64(bounds.lowerBound), ms)))
+        return (us + 999) / 1000
     }
 
     /// A new RTT / jitter estimate: leases issued from now on carry the matching age limit. Tokens already issued
     /// keep their own.
     public mutating func updateLinkEstimate(rttUS: UInt64, jitterUS: UInt64) {
         maxAgeMs = Self.maxAgeMs(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
+        linkTooSlowForLease = Self.linkExceedsMaxAgeCeiling(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
     }
 
     /// A new token in the current generation, issued at `nowUS`. Send it to the Viewer as `INPUT_LEASE`.
@@ -277,53 +369,100 @@ public struct HostInputLeaseGate: Sendable {
         staged = nil
         guard let stamp else { return refuse(.missingStamp, stamp: nil) }
         guard stamp.isRelease == DarkoInputKind.isRelease(kind) else { return refuse(.mismatchedStamp, stamp: stamp) }
-        if let reason = tokenProblem(stamp.generation, stamp.token, nowUS: nowUS) {
-            return refuse(reason, stamp: stamp)
+        let token: (ageUS: UInt64, maxAgeUS: UInt64)
+        switch check(stamp.generation, stamp.token, nowUS: nowUS, within: .admission) {
+        case let .problem(reason): return refuse(reason, stamp: stamp)
+        case let .young(ageUS, maxAgeUS): token = (ageUS, maxAgeUS)
         }
-        lastViewerEchoUS = nowUS // a young token of this generation: the Viewer is reachable now
+        noteEcho(nowUS: nowUS) // a young token of this generation: the Viewer is reachable now
         guard !awaitingResync else { return refuse(.awaitingResync, stamp: stamp) }
         switch DarkoInputKind.base(kind) {
         case DarkoInputKind.move:
             lastPointer = (x, y)
         case DarkoInputKind.buttonDown:
+            guard buttons[b] != nil || buttons.count < Self.maxHeldButtons else {
+                return .drop(.tooManyHeld, syntheticReleases: [])
+            }
             lastPointer = (x, y)
             buttons[b] = Held(token: buttons[b]?.token ?? stamp.token, clicks: max(1, a))
         case DarkoInputKind.buttonUp:
             guard buttons.removeValue(forKey: b) != nil else { return .drop(.orphanRelease, syntheticReleases: []) }
             lastPointer = (x, y)
         case DarkoInputKind.keyDown:
-            if keys[x] == nil { keys[x] = Held(token: stamp.token, clicks: 0) }
+            if keys[x] == nil {
+                guard keys.count < Self.maxHeldKeys else { return .drop(.tooManyHeld, syntheticReleases: []) }
+                keys[x] = Held(token: stamp.token, clicks: 0)
+            }
         case DarkoInputKind.keyUp:
             guard keys.removeValue(forKey: x) != nil else { return .drop(.orphanRelease, syntheticReleases: []) }
         default:
             break // scrolls and kinds the gate doesn't track
         }
+        noteAdmitted(tokenAgeUS: token.ageUS, maxAgeUS: token.maxAgeUS)
         return .allow
     }
 
-    /// One `INPUT_RESYNC` at `nowUS`. Accepted, it carries the `INPUT_RESYNC_ACK` that reopens the Viewer; a resync
-    /// whose token aged out on the way restarts the generation instead, with no ack.
-    public mutating func acceptResync(_ resync: DarkoInputResync, nowUS: UInt64) -> HostInputResyncOutcome {
+    /// The INPUT right behind the staged stamp, from a peer that may only watch (a View Only key): refused before
+    /// anything about it is tracked (no held button or key, no pointer, no echo), its stamp used up. Whatever this
+    /// session still held from before the peer became View Only is let go of, once. The caller asks this instead of
+    /// `evaluateInput`.
+    public mutating func refuseViewOnly() -> HostInputDecision {
+        staged = nil
+        return .drop(.viewOnly, syntheticReleases: releaseAll())
+    }
+
+    /// The picture was rebuilt at another size within the session (the same display at another scale): the last
+    /// accepted pointer, in the old picture's pixels, is carried to the same place in the new one's, so a release
+    /// made from now on (an invalidation's, the watchdog's, a resync's) lands where the press was, never at the old
+    /// picture's coordinates read in the new one. A size of 0 forgets the pointer (releases go at the origin).
+    public mutating func remapPointer(fromWidth: Int, fromHeight: Int, toWidth: Int, toHeight: Int) {
+        guard let p = lastPointer else { return }
+        guard fromWidth > 0, fromHeight > 0, toWidth > 0, toHeight > 0 else {
+            lastPointer = nil
+            return
+        }
+        guard fromWidth != toWidth || fromHeight != toHeight else { return }
+        func scale(_ v: Int, _ from: Int, _ to: Int) -> Int {
+            let scaled = (Double(v) * Double(to) / Double(from)).rounded()
+            return Int(min(Double(to - 1), max(0, scaled)))
+        }
+        lastPointer = (scale(p.x, fromWidth, toWidth), scale(p.y, fromHeight, toHeight))
+    }
+
+    /// One `INPUT_RESYNC` that arrived at `nowUS`. Accepted, it carries the `INPUT_RESYNC_ACK` that reopens the Viewer;
+    /// a resync whose token aged out on the way (past the admission limit) restarts the generation instead, with no
+    /// ack. The lease either answer carries is issued at `issuingAtUS` (default `nowUS`): a Host that handles the
+    /// resync later than it arrived (its engine queue held up by a slow encode tick) judges the token at its arrival
+    /// and issues the answer's lease when it actually sends it.
+    public mutating func acceptResync(_ resync: DarkoInputResync, nowUS: UInt64,
+                                      issuingAtUS: UInt64? = nil) -> HostInputResyncOutcome {
         guard resync.generation == generation else { return .ignored(.staleGeneration) }
         guard resync.surfacePresentedSeq != 0 else { return .ignored(.noSurface) }
         let releases = releaseAll()
-        guard tokenProblem(resync.generation, resync.token, nowUS: nowUS) == nil else {
+        let check = check(resync.generation, resync.token, nowUS: nowUS, within: .admission)
+        diagnostics.lastResyncAtUS = nowUS
+        diagnostics.lastResyncTokenAgeUS = issuedAge(of: resync.token, nowUS: nowUS)
+        let issueAt = max(issuingAtUS ?? nowUS, nowUS)
+        guard case .young = check else {
+            diagnostics.lastResyncAccepted = false
             _ = invalidateGeneration(reason: .staleResync)
-            return .restarted(lease: issueLease(nowUS: nowUS), syntheticReleases: releases)
+            return .restarted(lease: issueLease(nowUS: issueAt), syntheticReleases: releases)
         }
+        diagnostics.lastResyncAccepted = true
         awaitingResync = false
-        lastViewerEchoUS = nowUS
-        return .accepted(lease: issueLease(nowUS: nowUS), syntheticReleases: releases,
+        noteEcho(nowUS: nowUS)
+        return .accepted(lease: issueLease(nowUS: issueAt), syntheticReleases: releases,
                          ack: DarkoInputResyncAck(acking: resync))
     }
 
     /// One `INPUT_LEASE_ACK` at `nowUS`. It counts (true) only for a token of the current generation still within its
-    /// age limit: a round trip that came back in time. An echo of an older generation, or one that took longer than
-    /// the age limit, says nothing about now.
+    /// age limit (`maxAgeMs`, no transit headroom: the echo measures the round trip itself): a round trip that came
+    /// back in time. An echo of an older generation, or one that took longer than the age limit, says nothing about
+    /// now.
     @discardableResult
     public mutating func noteLeaseAck(_ ack: DarkoInputLeaseAck, nowUS: UInt64) -> Bool {
-        guard tokenProblem(ack.generation, ack.token, nowUS: nowUS) == nil else { return false }
-        lastViewerEchoUS = nowUS
+        guard case .young = check(ack.generation, ack.token, nowUS: nowUS, within: .maxAge) else { return false }
+        noteEcho(nowUS: nowUS)
         return true
     }
 
@@ -334,11 +473,19 @@ public struct HostInputLeaseGate: Sendable {
     /// in place of the heartbeat's. Nil while nothing is held or the Viewer is in touch.
     public mutating func checkHeldInputDeadline(nowUS: UInt64)
         -> (lease: DarkoInputLease, syntheticReleases: [SyntheticRelease])? {
-        guard !buttons.isEmpty || !keys.isEmpty else { return nil }
-        let lastEcho = lastViewerEchoUS ?? 0
-        guard nowUS > lastEcho, nowUS - lastEcho > UInt64(maxAgeMs) * 1000 else { return nil }
+        guard isHeldInputOverdue(nowUS: nowUS) else { return nil }
         let releases = invalidateGeneration(reason: .blackoutExpired)
         return (issueLease(nowUS: nowUS), releases)
+    }
+
+    /// Read-only: the held-input watchdog's question at `nowUS` (`checkHeldInputDeadline` acts on it): this session
+    /// holds a button or key, and the Viewer has shown nothing (`lastViewerEchoUS`) for longer than the age limit. A
+    /// Host that looks on one queue and acts on another (its engine queue, where echoes are handled in arrival order)
+    /// asks this first and acts once what arrived before `nowUS` has been handled.
+    public func isHeldInputOverdue(nowUS: UInt64) -> Bool {
+        guard !buttons.isEmpty || !keys.isEmpty else { return false }
+        let lastEcho = lastViewerEchoUS ?? 0
+        return nowUS > lastEcho && nowUS - lastEcho > UInt64(maxAgeMs) * 1000
     }
 
     /// Lets go of every button and key this session still has down (buttons first, at the last accepted pointer;
@@ -349,13 +496,26 @@ public struct HostInputLeaseGate: Sendable {
 
     /// Read-only: whether an action stamped `(generation, token)` would be admitted at `nowUS`. True only when the
     /// generation is current and resynced (`awaitingResync` off), the token is one this generation issued and still
-    /// remembers, and it is within its age limit by the Host's clock, measured from issue. For a Host action
+    /// remembers, and it is within its admission limit by the Host's clock, measured from issue. For a Host action
     /// committed later than its message's receipt, like a menu press (`MENUBAR_INVOKE`'s stamp), checked at receipt
     /// and again right before it is made. `generation` is the wire's u32 (`DarkoMenuBarInvoke.leaseGeneration`):
     /// anything past u16, and 0, is never fresh. Nothing changes: no echo is noted, nothing is released.
     public func isLeaseFresh(generation: UInt32, token: UInt32, nowUS: UInt64) -> Bool {
         guard !awaitingResync, let generation = UInt16(exactly: generation) else { return false }
-        return tokenProblem(generation, token, nowUS: nowUS) == nil
+        if case .young = check(generation, token, nowUS: nowUS, within: .admission) { return true }
+        return false
+    }
+
+    /// Read-only: whether a Host action whose stamp was admitted earlier, in `generation` (`isLeaseFresh` at its
+    /// receipt), may still be made at `nowUS`, however long the Host itself took meanwhile: the generation is still
+    /// current and resynced, and the link is live, the Viewer having shown it is reachable (`lastViewerEchoUS`)
+    /// within the age limit. For a menu press made after the Host's own accessibility walk: the walk ages the stamp
+    /// on the Host's clock, but on a healthy link the lease echoes keep coming, while a blackout, a new generation or
+    /// a pending resync still refuse it. `generation` as `isLeaseFresh`'s. Nothing changes.
+    public func isLeaseLive(generation: UInt32, nowUS: UInt64) -> Bool {
+        guard !awaitingResync, let generation = UInt16(exactly: generation), generation == self.generation,
+              let lastEcho = lastViewerEchoUS else { return false }
+        return nowUS <= lastEcho || nowUS - lastEcho <= UInt64(maxAgeMs) * 1000
     }
 
     /// Buttons this session has down, ascending.
@@ -367,12 +527,51 @@ public struct HostInputLeaseGate: Sendable {
 
     // MARK: Private
 
-    /// Nil when `(generation, token)` is current and young enough at `nowUS`.
-    private func tokenProblem(_ generation: UInt16, _ token: UInt32, nowUS: UInt64) -> HostInputDropReason? {
-        guard generation == self.generation else { return .staleGeneration }
-        guard let entry = issued.last(where: { $0.token == token }) else { return .unknownToken }
-        guard nowUS <= entry.issuedUS || nowUS - entry.issuedUS <= entry.maxAgeUS else { return .expired }
-        return nil
+    private enum Limit {
+        /// The lease's `maxAgeMs`: silence (lease echoes).
+        case maxAge
+        /// `maxAgeMs + transitHeadroomMs`: what a stamp carried here is admitted at.
+        case admission
+    }
+
+    private enum TokenCheck {
+        case young(ageUS: UInt64, maxAgeUS: UInt64)
+        case problem(HostInputDropReason)
+    }
+
+    /// Whether `(generation, token)` is current and within `limit` at `nowUS`, and if so its age from issue.
+    private func check(_ generation: UInt16, _ token: UInt32, nowUS: UInt64, within limit: Limit) -> TokenCheck {
+        guard generation == self.generation else { return .problem(.staleGeneration) }
+        guard let entry = issued.last(where: { $0.token == token }) else { return .problem(.unknownToken) }
+        let ageUS = nowUS > entry.issuedUS ? nowUS - entry.issuedUS : 0
+        let limitUS = entry.maxAgeUS + (limit == .admission ? UInt64(Self.transitHeadroomMs) * 1000 : 0)
+        guard ageUS <= limitUS else { return .problem(.expired) }
+        return .young(ageUS: ageUS, maxAgeUS: entry.maxAgeUS)
+    }
+
+    /// The age from issue of a token this generation still remembers.
+    private func issuedAge(of token: UInt32, nowUS: UInt64) -> UInt64? {
+        guard let entry = issued.last(where: { $0.token == token }) else { return nil }
+        return nowUS > entry.issuedUS ? nowUS - entry.issuedUS : 0
+    }
+
+    /// The Viewer showed it is reachable at `nowUS`; a silence past the age limit before it is noted. Never moves
+    /// back: an echo judged at an earlier arrival than one already noted changes nothing.
+    private mutating func noteEcho(nowUS: UInt64) {
+        if let last = lastViewerEchoUS {
+            guard nowUS > last else { return }
+            if nowUS - last > UInt64(maxAgeMs) * 1000 {
+                diagnostics.lastSilenceStartUS = last
+                diagnostics.lastSilenceEndUS = nowUS
+            }
+        }
+        lastViewerEchoUS = nowUS
+    }
+
+    private mutating func noteAdmitted(tokenAgeUS: UInt64, maxAgeUS: UInt64) {
+        diagnostics.lastAdmittedTokenAgeUS = tokenAgeUS
+        diagnostics.maxAdmittedTokenAgeUS = max(diagnostics.maxAdmittedTokenAgeUS, tokenAgeUS)
+        if tokenAgeUS > maxAgeUS { diagnostics.admittedWithinHeadroom += 1 }
     }
 
     /// Drops the INPUT. In the current generation, whatever was pressed under the stamp's token or an earlier one is
@@ -458,6 +657,16 @@ public enum ViewerInputLeaseDecision: Equatable, Sendable {
 /// ack (an earlier resync's, an older generation's) is ignored. So the first click after `onResumed` always carries a
 /// token the Host is admitting.
 ///
+/// With `onResyncReady` set, a resync that falls due is not sent on the spot: `onResyncReady` fires, and the session
+/// calls `sendReadyResync(nowUS:)` once everything delivered with what made it due has been applied. After a blackout
+/// the reliable control stream hands over its whole backlog of leases at once; resyncing in the middle of it (on the
+/// second lease's static-desktop checkpoint, or a frame presented meanwhile) would echo a token issued during the
+/// blackout, which the Host, measuring from issue, finds expired: a new generation and one more round trip. Sent at the
+/// end of the delivery, the resync carries the newest token.
+///
+/// `recovery` times each pause and its recovery (Viewer clock): the pause, the first lease after it, the first surface
+/// after that, the resync and the ack that reopened the gate.
+///
 /// Every `INPUT_LEASE` should also be echoed to the Host at once (`INPUT_LEASE_ACK`), whatever the gate's state: the
 /// Host's held-input watchdog lives on it.
 @MainActor
@@ -483,11 +692,46 @@ public final class ViewerInputLeaseState {
     public var onResumed: (() -> Void)?
     /// Send this `INPUT_RESYNC` now. The gate stays closed until its `INPUT_RESYNC_ACK` arrives.
     public var onNeedsResync: ((DarkoInputResync) -> Void)?
+    /// Set, a resync that falls due waits for `sendReadyResync(nowUS:)`: call it once what is being delivered now has
+    /// all been applied (fires once per wait). Nil: the resync goes out (`onNeedsResync`) the moment it is due.
+    public var onResyncReady: (() -> Void)?
+
+    /// One pause and its recovery, by the Viewer's clock.
+    public struct Recovery: Equatable, Sendable {
+        public var reason: ViewerInputPauseReason
+        /// The gate closed.
+        public var pausedAtUS: UInt64
+        /// The first lease after the pause, and every lease until the gate reopened (a backlog comes at once).
+        public var firstLeaseAtUS: UInt64?
+        public var leasesReceived = 0
+        /// The first surface presented after that lease.
+        public var firstSurfaceAtUS: UInt64?
+        /// The latest `INPUT_RESYNC` sent, and how many were (more than one: the Host restarted the generation, or the
+        /// lease aged out while one waited).
+        public var resyncSentAtUS: UInt64?
+        public var resyncsSent = 0
+        /// The `INPUT_RESYNC_ACK` that reopened the gate.
+        public var resumedAtUS: UInt64?
+
+        public init(reason: ViewerInputPauseReason, pausedAtUS: UInt64) {
+            self.reason = reason
+            self.pausedAtUS = pausedAtUS
+        }
+
+        public var isComplete: Bool { resumedAtUS != nil }
+        /// Pause to reopen.
+        public var durationUS: UInt64? { resumedAtUS.map { $0 > pausedAtUS ? $0 - pausedAtUS : 0 } }
+    }
+
+    /// The pause in progress, or the last one, once it closed after being open (nil before any).
+    public private(set) var recovery: Recovery?
 
     /// A fresh lease has arrived since the gate closed (or since the generation changed).
     private var freshLeaseSinceClose = false
     /// A surface has been presented since that lease.
     private var surfaceSinceLease = false
+    /// A due resync waits for `sendReadyResync` (`onResyncReady` fired).
+    private var resyncScheduled = false
 
     public init() {}
 
@@ -500,7 +744,7 @@ public final class ViewerInputLeaseState {
         checkExpiry(nowUS: nowUS)
         if let lease, lease.generation != newLease.generation {
             if status == .open {
-                close(.generationChanged)
+                close(.generationChanged, nowUS: nowUS)
             } else {
                 // The Host has moved on, whether past the resync on its way or because that resync's token had aged
                 // out: no ack for it will come. Resync on the new generation, once its surface has been presented.
@@ -510,6 +754,10 @@ public final class ViewerInputLeaseState {
         }
         lease = newLease
         leaseReceivedAtUS = nowUS
+        updateRecovery {
+            if $0.firstLeaseAtUS == nil { $0.firstLeaseAtUS = nowUS }
+            $0.leasesReceived += 1
+        }
         // Open, or waiting for the ack of a resync in this generation (the lease only keeps the wait fresh).
         guard status != .open, awaitingHostConfirmation == nil else { return }
         if !freshLeaseSinceClose {
@@ -527,6 +775,7 @@ public final class ViewerInputLeaseState {
         checkExpiry(nowUS: nowUS)
         guard status != .open, awaitingHostConfirmation == nil, freshLeaseSinceClose else { return }
         surfaceSinceLease = true
+        updateRecovery { if $0.firstSurfaceAtUS == nil { $0.firstSurfaceAtUS = nowUS } }
         completeIfReady(nowUS: nowUS)
     }
 
@@ -541,8 +790,20 @@ public final class ViewerInputLeaseState {
         status = .open
         freshLeaseSinceClose = false
         surfaceSinceLease = false
+        updateRecovery { $0.resumedAtUS = nowUS }
         onResumed?()
         return true
+    }
+
+    /// Sends the resync `onResyncReady` announced (`onNeedsResync`), on the newest lease, if it is still due at
+    /// `nowUS`: nothing if the lease aged out, the generation moved on without a surface since, or none is waiting.
+    @discardableResult
+    public func sendReadyResync(nowUS: UInt64) -> DarkoInputResync? {
+        guard resyncScheduled else { return nil }
+        resyncScheduled = false
+        checkExpiry(nowUS: nowUS)
+        guard let lease, isReadyToResync(nowUS: nowUS) else { return nil }
+        return sendResync(lease: lease, nowUS: nowUS)
     }
 
     /// Call where an input is recognised, before any queue hop; send the stamp ahead of the INPUT.
@@ -580,6 +841,8 @@ public final class ViewerInputLeaseState {
         awaitingHostConfirmation = nil
         freshLeaseSinceClose = false
         surfaceSinceLease = false
+        resyncScheduled = false
+        recovery = nil
         if wasOpen { onPaused?(.awaitingFirstLease) }
     }
 
@@ -597,28 +860,55 @@ public final class ViewerInputLeaseState {
         awaitingHostConfirmation = nil
         freshLeaseSinceClose = false
         surfaceSinceLease = false
-        if status != .closed(.leaseExpired) { close(.leaseExpired) }
+        if status != .closed(.leaseExpired) { close(.leaseExpired, nowUS: nowUS) }
     }
 
-    private func close(_ reason: ViewerInputPauseReason) {
+    private func close(_ reason: ViewerInputPauseReason, nowUS: UInt64) {
         status = .closed(reason)
         awaitingHostConfirmation = nil
         freshLeaseSinceClose = false
         surfaceSinceLease = false
+        // A pause that closes again before reopening (an expiry while resyncing) is still the same recovery.
+        if recovery?.isComplete ?? true { recovery = Recovery(reason: reason, pausedAtUS: nowUS) }
         onPaused?(reason)
     }
 
-    /// A fresh lease and a surface presented since: send the resync, and wait (closed) for the Host's ack of it.
+    private func updateRecovery(_ body: (inout Recovery) -> Void) {
+        guard var current = recovery, !current.isComplete else { return }
+        body(&current)
+        recovery = current
+    }
+
+    private func isReadyToResync(nowUS: UInt64) -> Bool {
+        status != .open && awaitingHostConfirmation == nil && freshLeaseSinceClose && surfaceSinceLease
+            && lease != nil && !isExpired(nowUS: nowUS)
+    }
+
+    /// A fresh lease and a surface presented since: send the resync (or, with `onResyncReady`, announce it), and wait
+    /// (closed) for the Host's ack of it.
     private func completeIfReady(nowUS: UInt64) {
-        guard status != .open, awaitingHostConfirmation == nil, freshLeaseSinceClose, surfaceSinceLease, let lease,
-              !isExpired(nowUS: nowUS) else {
-            return
+        guard let lease, isReadyToResync(nowUS: nowUS) else { return }
+        if let onResyncReady {
+            guard !resyncScheduled else { return }
+            resyncScheduled = true
+            onResyncReady()
+        } else {
+            sendResync(lease: lease, nowUS: nowUS)
         }
+    }
+
+    @discardableResult
+    private func sendResync(lease: DarkoInputLease, nowUS: UInt64) -> DarkoInputResync {
         let resync = DarkoInputResync(generation: lease.generation, token: lease.token,
                                       surfacePresentedSeq: lastPresentedSeq)
         awaitingHostConfirmation = resync
         freshLeaseSinceClose = false
         surfaceSinceLease = false
+        updateRecovery {
+            $0.resyncSentAtUS = nowUS
+            $0.resyncsSent += 1
+        }
         onNeedsResync?(resync)
+        return resync
     }
 }

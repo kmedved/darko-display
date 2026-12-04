@@ -120,6 +120,15 @@ final class DarkoPair: @unchecked Sendable {
     private(set) var viewerReceived: [ControlMessage] = []
     private var hostDeframer = ControlDeframer()
     private var viewerDeframer = ControlDeframer()
+    /// While set, control bytes toward that side wait here, in order (a stalled direction of the reliable stream);
+    /// `releaseToHost` / `releaseToViewer` hand them over in one read, as QUIC does with a backlog.
+    var holdsToHost = false
+    var holdsToViewer = false
+    /// When the Host's transport takes each control read in (the engine's `arrivedUS`): nil, the link's now. A test
+    /// whose Host session judges arrivals on its own lease clock sets that clock here.
+    var hostArrivals: (@Sendable () -> UInt64)?
+    private var heldToHost = Data()
+    private var heldToViewer = Data()
 
     var now: UInt64 { link.nowUS }
 
@@ -147,19 +156,19 @@ final class DarkoPair: @unchecked Sendable {
         viewer = ViewerEngine(transport: link.b, videoDecoders: viewerDecoders ?? (video ? Self.mockDecoders : nil))
         link.a.onControl = { [weak self] data in
             guard let self else { return }
-            self.hostDeframer.append(data)
-            while let event = self.hostDeframer.next() {
-                if case .message(let m) = event { self.hostReceived.append(m) }
+            if self.holdsToHost {
+                self.heldToHost.append(data)
+            } else {
+                self.deliverToHost(data)
             }
-            self.host.handleControl(data, nowUS: self.link.nowUS)
         }
         link.b.onControl = { [weak self] data in
             guard let self else { return }
-            self.viewerDeframer.append(data)
-            while let event = self.viewerDeframer.next() {
-                if case .message(let m) = event { self.viewerReceived.append(m) }
+            if self.holdsToViewer {
+                self.heldToViewer.append(data)
+            } else {
+                self.deliverToViewer(data)
             }
-            self.viewer.handleControl(data, nowUS: self.link.nowUS)
         }
         link.b.onDatagram = { [weak self] data in
             guard let self else { return }
@@ -169,6 +178,40 @@ final class DarkoPair: @unchecked Sendable {
             guard let self else { return }
             self.viewer.handleVideo(data, nowUS: self.link.nowUS)
         }
+    }
+
+    /// What waited toward the Host (`holdsToHost`), in one read; the direction flows again. `arrivedUS`: when the
+    /// Host's transport took it in (the engine's `arrivedUS`; default the link's now), as a Host whose engine queue
+    /// gets to it later than it arrived.
+    func releaseToHost(arrivedUS: UInt64? = nil) {
+        holdsToHost = false
+        let data = heldToHost
+        heldToHost = Data()
+        if !data.isEmpty { deliverToHost(data, arrivedUS: arrivedUS) }
+    }
+
+    /// What waited toward the Viewer (`holdsToViewer`), in one read; the direction flows again.
+    func releaseToViewer() {
+        holdsToViewer = false
+        let data = heldToViewer
+        heldToViewer = Data()
+        if !data.isEmpty { deliverToViewer(data) }
+    }
+
+    private func deliverToHost(_ data: Data, arrivedUS: UInt64? = nil) {
+        hostDeframer.append(data)
+        while let event = hostDeframer.next() {
+            if case .message(let m) = event { hostReceived.append(m) }
+        }
+        host.handleControl(data, nowUS: arrivedUS ?? hostArrivals?() ?? link.nowUS)
+    }
+
+    private func deliverToViewer(_ data: Data) {
+        viewerDeframer.append(data)
+        while let event = viewerDeframer.next() {
+            if case .message(let m) = event { viewerReceived.append(m) }
+        }
+        viewer.handleControl(data, nowUS: link.nowUS)
     }
 
     /// The host's HELLO, and the handshake (control latency is 0 on this link).
@@ -407,6 +450,7 @@ final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
     enum Event: Equatable {
         case started, ended, muted(Bool), foreground(Bool), picture(Int), message(AudioStreamMessage)
         case away(Bool), refresh(Double), streamFPS(Int), rtt(Int?), pictureInPicture(active: Bool, paused: Bool)
+        case appLocked(Bool)
     }
     private let lock = NSLock()
     private var log: [Event] = []
@@ -445,6 +489,7 @@ final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
     func setMuted(_ on: Bool) { add(.muted(on)) }
     func setSceneForeground(_ on: Bool) { add(.foreground(on)) }
     func setPictureInPicture(active: Bool, paused: Bool) { add(.pictureInPicture(active: active, paused: paused)) }
+    func setAppLocked(_ locked: Bool) { add(.appLocked(locked)) }
     func setAway(_ on: Bool) { add(.away(on)) }
     func setRefresh(_ seconds: Double) { add(.refresh(seconds)) }
     func setStreamFPS(_ fps: Int) { add(.streamFPS(fps)) }

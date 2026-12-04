@@ -80,6 +80,115 @@ import Testing
         #expect(p.delay(attempt: 6, random: 1) == 45, "jitter takes up to a quarter off")
         #expect(!SignalingReconnectPolicy.never.enabled)
     }
+
+    @Test func fatalClosesBackOffFiveTenThirtySixty() {
+        let p = SignalingReconnectPolicy.backoff
+        #expect((0..<6).map { p.fatalDelay(attempt: $0, random: 0) } == [5, 10, 30, 60, 60, 60])
+        #expect(p.fatalDelay(attempt: 2, random: 1) == 22.5, "with the same jitter")
+        #expect(SignalingReconnectPolicy.fatalCloseCodes == [1009, 4400, 4403])
+        // Capped at maxDelay, like every wait (the tests' fast policies stay fast).
+        let fast = SignalingReconnectPolicy(enabled: true, initialDelay: 0.05, maxDelay: 0.2, jitter: 0)
+        #expect(fast.fatalDelay(attempt: 0, random: 0) == 0.2)
+        #expect(SignalingReconnectPolicy(enabled: true, fatalDelays: []).fatalDelay(attempt: 0, random: 0) == 60)
+    }
+
+    @Test func helloDeviceIsCutToSixtyFourUTF8BytesOnACharacterBoundary() throws {
+        typealias Hello = SignalingMessage.Hello
+        let family = "👨‍👩‍👧‍👦" // one Character, 25 UTF-8 bytes, 11 UTF-16 units
+        #expect(Hello.deviceField(String(repeating: family, count: 30)) == family + family)
+        #expect(Hello.deviceField(String(repeating: "€", count: 30)) == String(repeating: "€", count: 21))
+        #expect(Hello.deviceField(String(repeating: "x", count: 65)) == String(repeating: "x", count: 64))
+        #expect(Hello.deviceField("Kevin’s iPhone") == "Kevin’s iPhone")
+        #expect(Hello.deviceField("") == "")
+        let hello = try Hello.signed(role: .viewer, room: String(repeating: "0", count: 64), nonce: "n",
+                                     timestampMS: 1, signer: EphemeralRelaySigner(),
+                                     deviceName: String(repeating: family, count: 30))
+        #expect(hello.dev.utf8.count <= Hello.maxDeviceBytes && hello.dev == family + family)
+    }
+}
+
+/// A Worker that ends every socket of one client the same way: the challenge, then (after the hello) `before`, then a
+/// close with the next of `codes` (the last repeating).
+final class RefusingWorker: Sendable {
+    let codes: [Int]
+    let before: [SignalingMessage]
+    let opened = Locked(0)
+
+    init(codes: [Int], before: [SignalingMessage] = []) {
+        self.codes = codes
+        self.before = before
+    }
+
+    var connector: SignalingConnector {
+        { [self] _ in
+            let n = opened.mutate { $0 += 1; return $0 }
+            let frames = [SignalingMessage.challenge(nonce: "bm9uY2U=", exp: .max)] + before
+            return ScriptedSocket(frames: frames.compactMap { try? $0.encoded() },
+                                  close: codes[min(n, codes.count) - 1])
+        }
+    }
+}
+
+/// Hands out `frames`, then fails every receive with close `close`; takes whatever is sent.
+final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
+    private let frames: Locked<[String]>
+    private let code: Int
+
+    init(frames: [String], close code: Int) {
+        self.frames = Locked(frames)
+        self.code = code
+    }
+
+    func send(_ text: String) async throws {}
+
+    func receive() async throws -> String {
+        if let next = frames.mutate({ $0.isEmpty ? nil : $0.removeFirst() }) { return next }
+        throw SignalingTransportError.closed(code: code, reason: "scripted")
+    }
+
+    func close() {}
+}
+
+@Suite(.serialized) struct SignalingBackoffTests {
+    /// The waits a host client takes between sockets against `worker` (jitter off), until it has taken `count`.
+    static func waits(against worker: RefusingWorker, count: Int) async -> [Duration] {
+        let signer = EphemeralRelaySigner()
+        let client = SignalingClient(baseURL: URL(string: "wss://relay.test")!,
+                                     room: RelayRoom.id(hostFingerprint: signer.fingerprint), role: .host,
+                                     signer: signer, reconnect: SignalingReconnectPolicy(enabled: true, jitter: 0),
+                                     connector: worker.connector)
+        let waits = Locked<[Duration]>([])
+        await client.setReconnectSleep { wait in
+            let taken = waits.mutate { $0.append(wait); return $0.count }
+            if taken >= count { try? await Task.sleep(for: .seconds(60)) } // parked until stop() cancels it
+        }
+        await client.start()
+        _ = await eventually { waits.get().count >= count }
+        await client.stop()
+        return Array(waits.get().prefix(count))
+    }
+
+    @Test func aHostWhoseAllowIsTooBigBacksOffDespiteReady() async {
+        // ready → allow → 1009, every time: `ready` resets the ordinary ladder, not this one.
+        let worker = RefusingWorker(codes: [1009], before: [.ready(v: 0)])
+        #expect(await Self.waits(against: worker, count: 6) == [5, 10, 30, 60, 60, 60].map { .seconds($0) })
+    }
+
+    @Test func aHostNotEnrolledBacksOff() async {
+        let worker = RefusingWorker(codes: [4403], before: [.error(code: "not-allowed")])
+        #expect(await Self.waits(against: worker, count: 5) == [5, 10, 30, 60, 60].map { .seconds($0) })
+        let malformed = RefusingWorker(codes: [4400], before: [.error(code: "bad-request")])
+        #expect(await Self.waits(against: malformed, count: 2) == [5, 10].map { .seconds($0) })
+    }
+
+    @Test func ordinaryDropsKeepTheOneSecondLadderAndResetTheFatalOne() async {
+        // Cloudflare recycling a healthy socket: back after 1 s each time (ready resets the ladder).
+        let recycled = RefusingWorker(codes: [1001], before: [.ready(v: 0)])
+        #expect(await Self.waits(against: recycled, count: 3) == [1, 1, 1].map { .seconds($0) })
+        // Two refusals, a socket that ends some other way, then a refusal again: the fatal ladder starts over.
+        let mixed = RefusingWorker(codes: [4403, 4403, 1006, 4403])
+        #expect(await Self.waits(against: mixed, count: 4) == [5, 10, 1, 5].map { .seconds($0) })
+    }
 }
 
 @Suite(.serialized) struct SignalingClientTests {

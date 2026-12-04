@@ -406,15 +406,28 @@ struct HostHelperTests {
 
     @Test("the screen-lock reading")
     func screenLock() {
-        check(ScreenLockReading.notifications["com.apple.screenIsLocked"] == true
-              && ScreenLockReading.notifications["com.apple.screenIsUnlocked"] == false, "loginwindow's lock and unlock")
-        check(ScreenLockReading.notifications["com.apple.sessionDidMoveOffConsole"] == true
-              && ScreenLockReading.notifications["com.apple.sessionDidMoveOnConsole"] == false, "fast user switching")
+        check(ScreenLockReading.claims["com.apple.screenIsLocked"] == .locked
+              && ScreenLockReading.claims["com.apple.screenIsUnlocked"] == .unlocked, "loginwindow's lock and unlock")
+        check(ScreenLockReading.claims["com.apple.sessionDidMoveOffConsole"] == .offConsole
+              && ScreenLockReading.claims["com.apple.sessionDidMoveOnConsole"] == .onConsole, "fast user switching")
+        check(!ScreenLockReading.Claim.onConsole.isMet(by: .offConsole) && ScreenLockReading.Claim.onConsole.isMet(by: .locked),
+              "back on the console is no unlock: the login window may still be locked")
         check(ScreenLockReading.locked(onConsole: nil, screenIsLocked: nil, hasDictionary: false), "no session dictionary: locked")
         check(ScreenLockReading.locked(onConsole: false, screenIsLocked: false, hasDictionary: true), "off the console: locked")
         check(ScreenLockReading.locked(onConsole: nil, screenIsLocked: nil, hasDictionary: true), "no console key: locked")
         check(ScreenLockReading.locked(onConsole: true, screenIsLocked: true, hasDictionary: true), "the screen locked: locked")
         check(!ScreenLockReading.locked(onConsole: true, screenIsLocked: false, hasDictionary: true), "on the console, unlocked")
         check(!ScreenLockReading.locked(onConsole: true, screenIsLocked: nil, hasDictionary: true), "on the console, no lock key: unlocked")
+        check(ScreenLockReading.state(onConsole: false, screenIsLocked: true, hasDictionary: true) == .offConsole,
+              "off the console wins over locked")
+        check(ScreenLockReading.state(onConsole: nil, screenIsLocked: nil, hasDictionary: false) == .locked, "no session dictionary: locked")
+        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": NSNumber(value: true),
+                                                          "CGSSessionScreenIsLocked": NSNumber(value: true)]) == .locked,
+              "the dictionary's NSNumbers: locked")
+        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": "yes"]) == .locked,
+              "a lock key that is no Bool: locked")
+        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": "yes"]) == .offConsole,
+              "a console key that is no Bool: off the console")
+        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": true]) == .unlocked, "on the console, no lock key")
     }
 }

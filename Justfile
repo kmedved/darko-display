@@ -54,7 +54,7 @@ test-worker:
 # vendor/glassact: its fast suite (ScreenCaptureUpdateTests included), then the fork's Darko tests in full (DarkoStreamTests and QUICSessionTakeoverTests are real QUIC, not in the fast lane)
 test-glassact: rust
     cd vendor/glassact && GLASSACT_FAST=1 swift test
-    cd vendor/glassact && swift test --filter 'DarkoWireTests|DarkoFidelityTests|DarkoStreamTests|QUICSessionTakeoverTests'
+    cd vendor/glassact && swift test --filter 'DarkoWireTests|DarkoFidelityTests|DarkoStreamTests|QUICSessionTakeoverTests|ReplayAddressTests|QUICAddressSpoofTests|SignInQUICTests'
 
 # Darko Host and Darko Viewer: Debug, arm64, unsigned → .build/dd/Build/Products/Debug/
 build-mac *ARGS: gen

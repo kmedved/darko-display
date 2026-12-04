@@ -16,6 +16,9 @@ public protocol DarkoAudioPlayback: AnyObject, Sendable {
     /// This Viewer's Picture in Picture: while it plays (`active`, not `paused`) the sound is heard with the app in
     /// the background; paused or stopped, the scene's foreground rules again.
     func setPictureInPicture(active: Bool, paused: Bool)
+    /// App Lock locked (`true`) or opened: locked, nothing is heard (in front or in Picture in Picture), at once
+    /// with no fade.
+    func setAppLocked(_ locked: Bool)
     /// The path became WAN or relayed (`true`), or local again: the jitter target's floor (Carbon B.2).
     func setAway(_ on: Bool)
     /// The panel's refresh period, seconds.

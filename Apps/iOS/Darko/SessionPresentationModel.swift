@@ -7,7 +7,8 @@
 // M2: the trackpad's push past a screen's edge goes to `MultiScreenModel` (and the deck carries on from the Host's
 // answer); the input lease's pause lifts everything held here; the cover opens on a locked Mac's password field
 // (unless it is expected to unlock by itself) and keeps the place last tapped above the keyboard; the Mac's full
-// display width (HOST_DISPLAY) sizes the cover's Mac.
+// display width (HOST_DISPLAY) sizes the cover's Mac. Fable review: the floating capsule's auto-hide
+// (`controlsAutoHide`) and what covers it (`controlsCovered`: nothing hides it from under a presentation).
 import CoreGraphics
 import DarkoCore
 import DuoDerived
@@ -41,6 +42,17 @@ final class SessionPresentationModel {
     var pictureLocked = false
     /// The Connection sheet is up.
     var showingInfo = false
+    /// The floating capsule's auto-hide (iPad, the Duo flat).
+    let controlsAutoHide = ControlsAutoHide()
+
+    /// Something is presented over the session, or wants the controls (the Connection popover, All Screens, the
+    /// window picker, the keyboard, the app lock): the capsule stays up.
+    var controlsCovered: Bool {
+        showingInfo || typing || model.multiScreen.showsOverview || model.windowChoices != nil || model.locked
+    }
+
+    /// The capsule may hide by itself: a session on screen with nothing presented over it.
+    var controlsMayHide: Bool { model.phase == .inSession && !controlsCovered }
 
     /// The picture's canvas view while one is up (`CanvasView`), for its keyboard and held input.
     @ObservationIgnored weak var canvas: CanvasView?
@@ -69,6 +81,7 @@ final class SessionPresentationModel {
         // The input lease paused (a stalled link, or the Mac resyncing): nothing held here survives it.
         model.darko.onInputLeasePaused = { [weak self] _ in self?.inputLeasePaused() }
         model.onReleaseHeldInput = { [weak self] in self?.releaseLocalInput() }
+        controlsAutoHide.mayHide = { [weak self] in self?.controlsMayHide ?? false }
     }
 
     // MARK: Presentation

@@ -6,7 +6,8 @@
 // build's values still read. M2 (transport blueprint §3.5) adds `relay`, still `v: 1`: optional overrides only, so
 // an M1 device that edits the record and drops the key does no harm. M3 (M3 blueprint §4.4) adds
 // `curtainOnConnect` the same way: a per-Mac choice that follows the Host to every device, top-level rather than in
-// `prefs` because a connection rewrites `prefs` from the session's own state.
+// `prefs` because a connection rewrites `prefs` from the session's own state. The M3 review adds `stamps` the same way
+// (when each part last changed), so the directory merges per field instead of taking the newest whole record.
 import CryptoKit
 import DarkoCore
 import Foundation
@@ -88,10 +89,69 @@ public struct RelayConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// When each part of a record last changed, so the directory merges per field (M3 review F): a device that edits one
+/// field never reverts another device's newer edit of a different one, and a removal is undone only by a re-add on a
+/// device that saw it. Every stamp is optional and the whole object is omitted when nil: a record without it (M1–M3,
+/// or a Host not edited since it was added) reads every stamp as its `editedAt`. An older build that edits the record
+/// drops the key, which only ever means "everything as of `editedAt`" (the old whole-record rule), and can't undo a
+/// removal at all.
+public struct HostFieldStamps: Codable, Equatable, Sendable {
+    public var name: Date?
+    public var prefs: Date?
+    public var relay: Date?
+    public var curtain: Date?
+    /// The address list's order (or membership) last changed.
+    public var order: Date?
+    /// The latest removal. On a live record, the removal that `restored` undid.
+    public var removed: Date?
+    /// A device holding the tombstone added the Host back. Only this undoes a removal: a live copy from a device that
+    /// never saw the removal (a connect there, an edit there, a clock running ahead) never does.
+    public var restored: Date?
+    /// Per address `pinKey`: when each present address was added.
+    public var addrsAdded: [String: Date]?
+    /// Per address `pinKey`: when it was last removed (kept, so a device that still lists it can't bring it back).
+    public var addrsRemoved: [String: Date]?
+
+    public init(name: Date? = nil, prefs: Date? = nil, relay: Date? = nil, curtain: Date? = nil, order: Date? = nil,
+                removed: Date? = nil, restored: Date? = nil, addrsAdded: [String: Date]? = nil,
+                addrsRemoved: [String: Date]? = nil) {
+        let q: (Date?) -> Date? = { $0.map(HostRecordV1.quantized) }
+        self.name = q(name)
+        self.prefs = q(prefs)
+        self.relay = q(relay)
+        self.curtain = q(curtain)
+        self.order = q(order)
+        self.removed = q(removed)
+        self.restored = q(restored)
+        self.addrsAdded = addrsAdded?.mapValues(HostRecordV1.quantized)
+        self.addrsRemoved = addrsRemoved?.mapValues(HostRecordV1.quantized)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, prefs, relay, curtain, order, removed, restored, addrsAdded, addrsRemoved
+    }
+
+    /// Every date to whole milliseconds, as `editedAt`, so a decoded stamp compares equal to the one encoded.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: try c.decodeIfPresent(Date.self, forKey: .name),
+                  prefs: try c.decodeIfPresent(Date.self, forKey: .prefs),
+                  relay: try c.decodeIfPresent(Date.self, forKey: .relay),
+                  curtain: try c.decodeIfPresent(Date.self, forKey: .curtain),
+                  order: try c.decodeIfPresent(Date.self, forKey: .order),
+                  removed: try c.decodeIfPresent(Date.self, forKey: .removed),
+                  restored: try c.decodeIfPresent(Date.self, forKey: .restored),
+                  addrsAdded: try c.decodeIfPresent([String: Date].self, forKey: .addrsAdded),
+                  addrsRemoved: try c.decodeIfPresent([String: Date].self, forKey: .addrsRemoved))
+    }
+}
+
 /// The synced record (`DarkoHost`, encrypted `payload` field), JSON:
 /// `{"v":1,"fp":…,"keyAlg":"p256-spki-sha256","name":…,"addrs":[…],"prefs":{…},"editedAt":"…Z","removed":false}`,
-/// plus `"relay":{…}` only when an override is set and `"curtainOnConnect":…` only when chosen (each omitted when nil,
-/// so an M1 or M2 record re-encodes byte for byte).
+/// plus `"relay":{…}` only when an override is set, `"curtainOnConnect":…` only when chosen and `"stamps":{…}` only
+/// once edited (each omitted when nil, so an M1, M2 or M3 record re-encodes byte for byte).
+///
+/// `==` compares what the record says, not `stamps` (when each part changed); `isIdentical(to:)` compares both.
 public struct HostRecordV1: Codable, Equatable, Sendable {
     public static let version = 1
     public static let keyAlgorithm = "p256-spki-sha256"
@@ -113,10 +173,13 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
     /// "Curtain this Mac's screen while I'm connected" (M3): sent as `CURTAIN_SET` after `EXT_HELLO` when true. Nil:
     /// the default (off). An M1/M2 device that edits the record drops it, which only ever means the default.
     public var curtainOnConnect: Bool?
+    /// When each part last changed (the per-field merge). Nil: every part as of `editedAt`. Kept by the directory
+    /// (`HostDirectorySnapshot`); an edit passed to a save needn't carry it.
+    public var stamps: HostFieldStamps?
 
     public init(fp: String, name: String, addrs: [HostAddress] = [], prefs: HostPrefs = .empty, editedAt: Date,
                 removed: Bool = false, keyAlg: String = HostRecordV1.keyAlgorithm, relay: RelayConfig? = nil,
-                curtainOnConnect: Bool? = nil) {
+                curtainOnConnect: Bool? = nil, stamps: HostFieldStamps? = nil) {
         v = Self.version
         self.fp = Self.canonicalFingerprint(fp)
         self.keyAlg = keyAlg
@@ -127,6 +190,32 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         self.removed = removed
         self.relay = relay
         self.curtainOnConnect = curtainOnConnect
+        self.stamps = stamps
+    }
+
+    /// What the record says; `stamps` (when each part changed) aside.
+    public static func == (a: HostRecordV1, b: HostRecordV1) -> Bool {
+        a.v == b.v && a.fp == b.fp && a.keyAlg == b.keyAlg && a.name == b.name && a.addrs == b.addrs
+            && a.prefs == b.prefs && a.editedAt == b.editedAt && a.removed == b.removed && a.relay == b.relay
+            && a.curtainOnConnect == b.curtainOnConnect
+    }
+
+    /// The same record and the same stamps, a missing stamp read as `editedAt`: nothing to send or take.
+    public func isIdentical(to other: HostRecordV1) -> Bool {
+        self == other && resolvedStamps == other.resolvedStamps
+    }
+
+    /// Every stamp spelled out (a missing one is `editedAt`; `addrsAdded` lists exactly the present addresses).
+    public var effectiveStamps: HostFieldStamps { resolvedStamps.stored }
+
+    var resolvedStamps: ResolvedStamps {
+        let s = stamps, e = editedAt
+        var added: [String: Date] = [:]
+        for a in addrs where added[a.pinKey] == nil { added[a.pinKey] = s?.addrsAdded?[a.pinKey] ?? e }
+        return ResolvedStamps(name: s?.name ?? e, prefs: s?.prefs ?? e, relay: s?.relay ?? e,
+                              curtain: s?.curtain ?? e, order: s?.order ?? e,
+                              removed: removed ? (s?.removed ?? e) : s?.removed, restored: s?.restored,
+                              added: added, addrsRemoved: s?.addrsRemoved ?? [:])
     }
 
     /// The CloudKit record name: `"h-" + hex(SHA256("darko-display.host.v1|" + fp))[0..<32]`. Deterministic, so two
@@ -183,10 +272,10 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
 
     // MARK: Decoding with defaults
 
-    /// The synthesized `encode(to:)` writes optionals with `encodeIfPresent`, so a nil `relay` or `curtainOnConnect`
-    /// writes no key.
+    /// The synthesized `encode(to:)` writes optionals with `encodeIfPresent`, so a nil `relay`, `curtainOnConnect` or
+    /// `stamps` writes no key.
     private enum CodingKeys: String, CodingKey {
-        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed, relay, curtainOnConnect
+        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed, relay, curtainOnConnect, stamps
     }
 
     public init(from decoder: any Decoder) throws {
@@ -201,5 +290,25 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
         relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay)
         curtainOnConnect = try c.decodeIfPresent(Bool.self, forKey: .curtainOnConnect)
+        stamps = try c.decodeIfPresent(HostFieldStamps.self, forKey: .stamps)
+    }
+}
+
+/// A record's stamps with every gap filled (the merge works on these).
+struct ResolvedStamps: Equatable {
+    var name: Date
+    var prefs: Date
+    var relay: Date
+    var curtain: Date
+    var order: Date
+    var removed: Date?
+    var restored: Date?
+    var added: [String: Date]
+    var addrsRemoved: [String: Date]
+
+    var stored: HostFieldStamps {
+        HostFieldStamps(name: name, prefs: prefs, relay: relay, curtain: curtain, order: order, removed: removed,
+                        restored: restored, addrsAdded: added.isEmpty ? nil : added,
+                        addrsRemoved: addrsRemoved.isEmpty ? nil : addrsRemoved)
     }
 }

@@ -59,13 +59,23 @@ struct UnlockTypingGateTests {
         #expect(try #require(r.types.first).0 >= 1.3 + UnlockTypingGate.settle - 0.01)
     }
 
-    /// With no field signal at all, an awake, locked display counts as ready only after the longer settle.
-    @Test func fallbackAfterAwakeAndLocked() throws {
+    /// With no field signal at all, an awake, locked display is never typed into (Fable review §2: the password
+    /// typed blind could land in whatever has the keyboard): the gate gives up at its deadline, `.notReady`.
+    @Test func noFieldSignalNeverTypes() throws {
         let r = run { _ in UnlockLockScreen(locked: true, displayAwake: true, fieldReady: false) }
-        #expect(r.types.count == 1)
-        let first = try #require(r.types.first)
-        #expect(abs(first.0 - UnlockTypingGate.fallbackSettle) <= 0.11)
-        #expect(!first.1)
+        #expect(r.types.isEmpty)
+        #expect(r.end == .notReady)
+        var gate = UnlockTypingGate(now: 0)
+        var t = 0.0
+        var answer: Step = .wait
+        while t < UnlockTypingGate.deadline + 1, answer == .wait {
+            answer = gate.step(now: t, UnlockLockScreen(locked: true, displayAwake: true, fieldReady: false))
+            t += UnlockTypingGate.interval
+        }
+        #expect(answer == .notReady && t >= UnlockTypingGate.deadline)
+        // A field that shows late, but in time, is still typed into once it has settled.
+        let late = run { t in UnlockLockScreen(locked: true, displayAwake: true, fieldReady: t >= 9.0) }
+        #expect(late.types.count == 1 && late.types.first?.1 == true)
     }
 
     /// A display that never wakes is never typed into; the gate gives up at its deadline, waking it every 2 s.

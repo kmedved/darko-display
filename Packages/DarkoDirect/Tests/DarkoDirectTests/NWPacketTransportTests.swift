@@ -394,4 +394,35 @@ final class NWQUICHarness: @unchecked Sendable {
         s = S(startedAt: 0)
         #expect(s.apply(.failed("posix 50"), now: 0.2) == .lost("posix 50"))
     }
+
+    @Test func peerToPeerDialScopesBonjourServiceEndpoint() async throws {
+        let iface = try #require(await loopbackInterface())
+        let service = NWEndpoint.service(name: "Darko abc123", type: "_darko-p2p._udp", domain: "local.", interface: nil)
+
+        let p2p = LinkCandidate(kind: .peerToPeer, endpoint: service, interface: iface, name: "Studio", listedSince: .now)
+        let scoped = NWPacketTransport.dialEndpoint(for: p2p)
+        guard case let .service(name: n, type: t, domain: d, interface: bound) = scoped else {
+            Issue.record("expected scoped Bonjour service endpoint, got \(scoped)")
+            return
+        }
+        #expect(n == "Darko abc123" && t == "_darko-p2p._udp" && d == "local." && bound == iface)
+
+        let transport = NWPacketTransport.dial(p2p)
+        #expect(transport.connection.parameters.includePeerToPeer == true)
+        #expect(transport.connection.parameters.requiredInterface == nil)
+        transport.cancel()
+
+        // USB leaves the service endpoint unscoped and pins requiredInterface instead.
+        let usb = LinkCandidate(kind: .usb, endpoint: service, interface: iface, name: "Studio", listedSince: .now)
+        let usbEp = NWPacketTransport.dialEndpoint(for: usb)
+        if case let .service(name: _, type: _, domain: _, interface: usbBound) = usbEp {
+            #expect(usbBound == nil)
+        } else {
+            Issue.record("expected service endpoint for usb")
+        }
+        let usbTransport = NWPacketTransport.dial(usb)
+        #expect(usbTransport.connection.parameters.includePeerToPeer == false)
+        #expect(usbTransport.connection.parameters.requiredInterface == iface)
+        usbTransport.cancel()
+    }
 }

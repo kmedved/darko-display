@@ -7,6 +7,11 @@
 	     Config/DarkoDisplay.xcconfig; Xcode merges both into the built Info.plist. -->
 	<key>GlassActCommit</key>
 	<string>$(GLASSACT_COMMIT)</string>
+	<!-- AppPaths.folderName: this device's file identity, pinned Mac keys and session logs live in "Darko Display"
+	     (Application Support and Logs in the app's container), as Darko Host's do; DarkoDisplayApp moves an older
+	     "Glass Act" folder's contents there once (AppFolderMigration). -->
+	<key>GlassActAppFolder</key>
+	<string>$(DARKO_APP_FOLDER)</string>
 	<!-- Finding hosts on the local network (Glass Act's Bonjour service). -->
 	<!-- _darko-p2p._udp: Direct Wireless (AWDL), browsed only on Search Nearby or for a Mac once reached that way. -->
 	<key>NSBonjourServices</key>

@@ -3,15 +3,22 @@
 // this file keeps upstream's glass controls capsule, now Source (with the Mac's monitors and Single Window), View, Aa,
 // Fidelity and Sound before upstream's Keyboard, Paste to Mac, Connection and Disconnect; the capsule can stand in a
 // row (scrolling when it doesn't fit), in a column (the phone sideways) or split in two (the book pose's two pages);
-// every target is at least 44 pt and carries a layout-test probe; it stays up (no auto-hide: on the Duo and the
-// iPhone it is part of the layout, not over the picture); Actual Size became the canvas's own reset; the Connection
-// sheet adds the Source, the fidelity state and the sound; the Single Window picker is a sheet on `RootRouter` (it
-// opens before this screen exists); the window title and the Session menu's actions are unchanged.
+// every target is at least 44 pt and carries a layout-test probe; where it is part of the layout (the Duo's pages, the
+// iPhone's rows) it stays up; where it floats over the picture (iPad, the Duo flat) it has Hide Controls and hides
+// itself after a few idle seconds (`ControlsAutoHide`, SessionContainer.swift); Actual Size became the canvas's own
+// reset; the Connection sheet adds the Source, the fidelity state and the sound; the Single Window picker is a sheet
+// on `RootRouter` (it opens before this screen exists); the window title and the Session menu's actions are unchanged.
 // M2: the Connection sheet shows the route (LAN, Tailscale or the Zero-VPN relay), the round trip and the processing
 // delay above the minimum path, and opens a saved Mac's settings (Auto-Unlock, the relay).
 // M3: the Mac's menus (`MacMenusControl`, a UIKit pull-down) after Fidelity when the Host offers `.menuBar`, and the
 // Privacy Curtain (`CurtainControl`) after Sound when it offers `.privacyCurtain`; the capsule's glass stays plain
 // `.regular` (never `.interactive()`) for both; the route badge names USB and Direct Wireless links.
+// Carbon Tiers 1, 3: Keyboard and Disconnect are pinned at the capsule's end, outside the part that scrolls, so an
+// iPhone (402 pt upright, 874 × 402 sideways) always shows them; when the rest doesn't fit it scrolls with its
+// indicator showing (flashed as it appears), so nothing is cut off unseen. The Connection popover (and the Mac's
+// settings from it) never shows over the app lock.
+// Fable review: the Connection popover is one container for VoiceOver and the UI tests (`darko.connectionInfo` with its
+// lines inside), and its Source line names the Source the Mac shows (Strict Lossless: Native, never Scale).
 import DarkoCore
 import DarkoSync
 import DuoDerived
@@ -27,25 +34,38 @@ struct SessionControls: View {
     let presentation: SessionPresentationModel
     var axis: Axis = .horizontal
     var part: Part = .all
+    /// The capsule floats over the picture: Hide Controls (before Keyboard and Disconnect) puts it away.
+    var onHide: (() -> Void)? = nil
 
     /// A row of 44 pt targets in the glass capsule.
     static let barHeight: CGFloat = 52
 
     @State private var aaOpen = false
+    @Environment(\.appLocked) private var appLocked
 
     var body: some View {
-        ViewThatFits(in: axis == .horizontal ? .horizontal : .vertical) {
-            bar
-            ScrollView(axis == .horizontal ? .horizontal : .vertical, showsIndicators: false) { bar }
-                .scrollBounceBehavior(.basedOnSize)
-                .clipShape(.capsule)
+        let stack = axis == .horizontal
+            ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        stack {
+            ViewThatFits(in: axis == .horizontal ? .horizontal : .vertical) {
+                bar
+                // What doesn't fit scrolls, its indicator showing (and flashed as it appears): never cut off unseen.
+                ScrollView(axis == .horizontal ? .horizontal : .vertical) { bar }
+                    .scrollIndicators(.visible)
+                    .scrollIndicatorsFlash(onAppear: true)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .clipShape(.capsule)
+            }
+            // Always in reach, whatever the width: the keyboard and the way out.
+            if part != .picture { pinned }
         }
         // Not `.interactive()`: on iOS 27.2 the interactive glass's touch-down animation races the menus inside it
         // (Source, View, Fidelity, Sound) as they open; SwiftUI updates the menu mid-presentation and UIKit aborts the
         // app ("UICollectionView dataSource is not set"). Each control keeps its own highlight.
         .glassEffect(.regular, in: .capsule)
-        .popover(isPresented: Binding(get: { presentation.showingInfo && part != .picture },
-                                      set: { presentation.showingInfo = $0 })) {
+        // Never over the app lock (`RootRouter` clears it as the lock comes up).
+        .popover(isPresented: Binding(get: { presentation.showingInfo && part != .picture && !appLocked },
+                                      set: { if !appLocked { presentation.showingInfo = $0 } })) {
             ConnectionInfo(model: model)
                 .presentationCompactAdaptation(.sheet)
         }
@@ -62,14 +82,33 @@ struct SessionControls: View {
             }
             if part != .picture { sessionControls }
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
-        .font(.title3)
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .accessibilityShowsLargeContentViewer()
+        .controlBarStyle()
         .padding(axis == .horizontal ? .horizontal : .vertical, 10)
         .padding(axis == .horizontal ? .vertical : .horizontal, 4)
         .opacity(aaOpen ? 0.98 : 1)
+    }
+
+    /// Keyboard and Disconnect, outside the part that scrolls.
+    private var pinned: some View {
+        let layout = axis == .horizontal
+            ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 4))
+        return layout {
+            if let onHide {
+                Button("Hide Controls", systemImage: "chevron.up", action: onHide)
+                    .target("hideControls")
+                    .accessibilityIdentifier("darko.hideControls")
+            }
+            Button(presentation.typing ? "Hide Keyboard" : "Keyboard",
+                   systemImage: presentation.typing ? "keyboard.chevron.compact.down" : "keyboard") {
+                presentation.setTyping(!presentation.typing)
+            }
+            .target("keyboard")
+            Button("Disconnect", systemImage: "xmark", role: .destructive) { model.disconnect() }
+                .target("disconnect")
+        }
+        .controlBarStyle()
+        .padding(axis == .horizontal ? .trailing : .bottom, 10)
+        .padding(axis == .horizontal ? .vertical : .horizontal, 4)
     }
 
     /// What the Mac shares and how it is shown.
@@ -96,11 +135,6 @@ struct SessionControls: View {
             }
             .target("deck")
         }
-        Button(presentation.typing ? "Hide Keyboard" : "Keyboard",
-               systemImage: presentation.typing ? "keyboard.chevron.compact.down" : "keyboard") {
-            presentation.setTyping(!presentation.typing)
-        }
-        .target("keyboard")
         PasteToMac { text in model.sendClipboard(text) }
             .frame(width: 44, height: 44)
             .accessibilityLabel("Paste to Mac")
@@ -110,12 +144,20 @@ struct SessionControls: View {
             presentation.showingInfo.toggle()
         }
         .target("info")
-        Button("Disconnect", systemImage: "xmark", role: .destructive) { model.disconnect() }
-            .target("disconnect")
+        // Keyboard and Disconnect are `pinned`, outside the part that scrolls.
     }
 }
 
 private extension View {
+    /// The capsule's controls: icons only, plain buttons, the bar's type size.
+    func controlBarStyle() -> some View {
+        labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .font(.title3)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .accessibilityShowsLargeContentViewer()
+    }
+
     /// A 44 pt target with its probe.
     func target(_ name: String) -> some View {
         frame(minWidth: KeyLook.minTouch, minHeight: KeyLook.minTouch)
@@ -128,6 +170,7 @@ private extension View {
 struct ConnectionInfo: View {
     let model: SessionModel
     @State private var settingsFor: HostRecordV1?
+    @Environment(\.appLocked) private var appLocked
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -145,7 +188,7 @@ struct ConnectionInfo: View {
                 Text("Measuring…").foregroundStyle(.secondary)
             }
             if let grid = model.grid {
-                Text("\(grid.width) × \(grid.height) pixels · \(SourceMenu.title(model.source))")
+                Text("\(grid.width) × \(grid.height) pixels · \(sourceTitle)")
                     .foregroundStyle(.secondary)
             }
             if model.source.isWindow, let app = model.sharedWindowApp {
@@ -171,16 +214,27 @@ struct ConnectionInfo: View {
             }
             if let record = savedRecord {
                 Button("Mac Settings…", systemImage: "gearshape") { settingsFor = record }
+                    .disabled(appLocked)
                     .accessibilityIdentifier("darko.macSettings")
             }
         }
         .font(.callout)
         .padding(18)
         .frame(minWidth: 260, alignment: .leading)
+        // One container with its lines inside (an identifier alone would merge them into one element).
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("darko.connectionInfo")
-        .sheet(isPresented: Binding(get: { settingsFor != nil }, set: { if !$0 { settingsFor = nil } })) {
+        // Never over the app lock: refused while locked, and dismissed as it comes up.
+        .sheet(isPresented: Binding(get: { settingsFor != nil && !appLocked && !model.locked },
+                                    set: { if !$0 { settingsFor = nil } })) {
             if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
         }
+        .onChange(of: appLocked) { _, locked in if locked { settingsFor = nil } }
+    }
+
+    /// The Source the Mac shows: under Strict Lossless a Scale Source is Native (`SourceMenu.effective`).
+    private var sourceTitle: String {
+        SourceMenu.title(SourceMenu.effective(model.source, strictLossless: model.strictLossless))
     }
 
     /// The route badge's symbol: the relay's cloud, a USB cable, Direct Wireless, or the network.

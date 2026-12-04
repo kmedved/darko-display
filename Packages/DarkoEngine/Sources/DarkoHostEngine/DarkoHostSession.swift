@@ -11,6 +11,7 @@ public import Foundation
 public import CoreGraphics
 public import GlassActCore
 public import GlassActTransport
+import GlassActWire
 public import DarkoCore
 import DarkoAudioWire
 public import DarkoAudioHost
@@ -24,7 +25,7 @@ import os
 ///
 /// **Engine queue** (the Host's `encodeQueue`, given at init): `configure` runs for each engine before its
 /// `start()` — the session's first and every in-session rebuild — and sets `DarkoWire.capsBit` in its HELLO,
-/// installs `onDarkoExtension` and `onFilterInput`, and re-applies the fidelity knobs (a rebuilt engine starts with
+/// installs `onDarkoExtensionAt` and `onFilterInputAt` (each with its arrival), and re-applies the fidelity knobs (a rebuilt engine starts with
 /// upstream's defaults). `DARKO_EXT` from the Viewer arrives there too: `EXT_HELLO` is answered with the Host's
 /// (`options.features`, AAC-ELD); `FIDELITY_SET` applies `HostFidelityKnobs` at once (`lossyFirstPaintEnabled`
 /// before `videoSuppressed`, whose setter dissolves a live region); `INPUT_STAMP` / `INPUT_RESYNC` /
@@ -35,14 +36,20 @@ import os
 ///
 /// **Input freshness lease** (`DarkoFeatures.inputLease`, Astra's 3-second blackout fix): with the feature in force
 /// the session issues `INPUT_LEASE` every `inputLeaseHeartbeatMs` (unchanged desktops included), and every INPUT
-/// passes `HostInputLeaseGate` in `HostEngine.onFilterInput` before the Host injects it. A stale one is dropped; what
-/// this session pressed and the drop leaves held is let go of through `injectSyntheticRelease`, synchronously, on the
-/// engine queue. Agent input (kind flag `0x80`) passes untouched. `invalidateInputGeneration(reason:)` starts a new
-/// generation (display or window switch, engine rebuild, wake, blackout). An accepted `INPUT_RESYNC` is answered with
-/// a fresh lease and then `INPUT_RESYNC_ACK` (the Viewer reopens on it); one whose token aged out gets a new
-/// generation's lease and no ack. Each heartbeat first runs the held-input watchdog: while this session holds a
-/// button or key and the Viewer's `INPUT_LEASE_ACK` echoes (or valid stamps) have stopped for the age limit, the
-/// generation expires and what it held is let go of at once, through `injectSyntheticRelease`, on the engine queue.
+/// passes `HostInputLeaseGate` in `HostEngine.onFilterInputAt` before the Host injects it. A stale one is dropped;
+/// what this session pressed and the drop leaves held is let go of through `injectSyntheticRelease`, synchronously,
+/// on the engine queue. Agent input (kind flag `0x80`) passes untouched. `invalidateInputGeneration(reason:)` starts a
+/// new generation (display or window switch, engine rebuild, wake, blackout). An accepted `INPUT_RESYNC` is answered
+/// with a fresh lease and then `INPUT_RESYNC_ACK` (the Viewer reopens on it); one whose token aged out gets a new
+/// generation's lease and no ack. Inputs, resyncs and the Viewer's echoes are judged at their arrival (the engine's
+/// `arrivedUS`, stamped on the transport's queue), never at the moment the engine queue gets to them: a 300–650 ms
+/// encode tick ahead of them ages nothing. The heartbeat runs on its own queue, so a slow encode tick never holds it
+/// up: once the engine is past its HELLO its lease goes straight to the control stream (the QUIC transport's own
+/// send; issue and send under one lock, so leases go in the order they were issued). Each heartbeat first looks at
+/// the held-input watchdog: while this session holds a button or key and the Viewer's `INPUT_LEASE_ACK` echoes (or
+/// valid stamps) have stopped for the age limit, the engine queue looks again at the same moment, once what arrived
+/// before it has been handled there; still overdue, the generation expires and what it held is let go of, through
+/// `injectSyntheticRelease`, on the engine queue (where every injection runs, in order).
 ///
 /// **Main actor**: session start and end, the auto-scale veto, capture-target changes, the screen lock, the audio
 /// pipeline (`AudioPipeline.follow`, status as `AUDIO_STATE`), `LOCK_STATE` and `UNLOCK_REQUEST`
@@ -54,10 +61,11 @@ import os
 /// **Menu bar** (`DarkoFeatures.menuBar`): the session refuses a request or a press itself, before the handler and so
 /// before any accessibility call: `notOffered` without the feature or a handler, `notAllowed` for a view-only key or
 /// an agent, `locked` while the Mac is locked (presses would still reach apps behind the lock screen), and, for a
-/// press, `late` when the input lease is in force and its stamp (taken where the person chose the item) is not fresh
-/// by the Host's gate, and `changed` when its version or app is not the last tree shown this connection (or was shown
-/// before the Mac last locked). The Host app's press handler rechecks all of it with `canCommitMenuInvoke` right
-/// before `AXPress`. A handler's answer is dropped if its connection ended meanwhile; if the Mac locked or unlocked
+/// press, `late` when the input lease is in force and its stamp (taken where the person chose the item) was not fresh
+/// by the Host's gate at its arrival, and `changed` when its version or app is not the last tree shown this
+/// connection (or was shown before the Mac last locked). The Host app's press handler rechecks it with
+/// `canCommitMenuInvoke` right before `AXPress`, where the lease asks for the stamp's generation still in force on a
+/// live link (the Host's own walk to the item ages nothing). A handler's answer is dropped if its connection ended meanwhile; if the Mac locked or unlocked
 /// meanwhile (the menu epoch moved), only a status-only answer goes, never its tree or note, and a tree already on its
 /// way is dropped right before its write. A tree goes inline as `DARKO_EXT 0x61` while it fits in 8 KiB, otherwise as
 /// bulk TLV `0x20` through `DarkoStreamBulkPacer.sendNow`, on the pacer's own queue (never the engine's), ahead of any
@@ -145,7 +153,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// Whether the Host's own scaling has the capture below its full size (`HostControls.captureIsReduced`).
     public typealias CaptureReductionLookup = @MainActor @Sendable () -> Bool
     /// `HostControls.injectSyntheticRelease`: on the engine queue, synchronously, lets go of one key (kind 6) or
-    /// button (kind 3) this session pressed, past `onFilterInput`.
+    /// button (kind 3) this session pressed, past `onFilterInputAt`.
     public typealias SyntheticReleaseInjector = @Sendable (_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32,
                                                            _ b: Int32) -> Void
     /// The link's round trip and jitter, µs (for the lease's adaptive age limit).
@@ -168,6 +176,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var lockStatesSent = 0
         public var unlockResultsSent = 0
         public var overviewStatesSent = 0
+        /// `OVERVIEW_REQUEST`s answered `failed` without snapshots (a view-only key, an agent, a single-window
+        /// session), at receipt or when the capture was ready.
+        public var overviewRequestsRefused = 0
+        /// `OVERVIEW_REQUEST`s answered `busy`: the bulk pacer at its byte or entry cap (Fable 1.6).
+        public var overviewRequestsBusy = 0
         public var windowAaStatesSent = 0
         public var windowAaCapsSent = 0
         public var inputLeasesSent = 0
@@ -205,6 +218,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var menuBarTreesBulk = 0
         /// Trees over the 64 KiB TLV body cap (never one `DarkoMenuBarTree.fitting` makes): dropped.
         public var menuBarTreesUnsendable = 0
+        /// Bulk trees the pacer refused at its caps (Fable 1.6): an answer went as a `failed` status instead.
+        public var menuBarTreesBusy = 0
         public var menuBarResultsSent = 0
         /// Handler answers that came after their connection ended: dropped.
         public var menuBarLateAnswersDropped = 0
@@ -222,13 +237,17 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var curtainStatesSent = 0
     }
 
-    /// The lease gate as last left on the engine queue (nil without the feature).
+    /// The lease gate now (nil without the feature).
     public struct InputLeaseStatus: Equatable, Sendable {
         public var generation: UInt16
         public var awaitingResync: Bool
         public var maxAgeMs: UInt16
+        /// What a stamped input is admitted at: `maxAgeMs + HostInputLeaseGate.transitHeadroomMs`.
+        public var admissionLimitMs: UInt16
         public var heldButtons: [Int]
         public var heldKeys: [Int]
+        /// Token ages at admission, the last resync's, and the Viewer's last silence (Host clock).
+        public var diagnostics: HostInputLeaseGate.Diagnostics
     }
 
     public let encodeQueue: DispatchQueue
@@ -237,6 +256,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private let windowOwner: WindowOwnerLookup
     private let captureIsReduced: CaptureReductionLookup?
     private let clock: @Sendable () -> UInt64
+    /// `HostEngine`'s arrival stamps are on `clock` (`arrival(_:)`).
+    private let arrivalsOnClock: Bool
+    /// The default `clock` (`ContinuousMonotonicClock`, which counts while the Mac sleeps): the engine's arrival
+    /// stamps are on the uptime clock and are carried onto it (`arrival(_:)`).
+    private let arrivalsFromUptime: Bool
     private let overviewCapturer: (any OverviewCapturing)?
     private let screenRecordingAllowed: (@MainActor () -> Bool)?
     private static let log = Logger(subsystem: "darko.engine", category: "host")
@@ -273,10 +297,6 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var engineHeight = 0
         var lastFidelityState: FidelityState?
         var lastAudioState: DarkoAudioState?
-        var leaseStatus: InputLeaseStatus?
-        /// The lease gate as last left on the engine queue, for checks off it (a menu press's stamp, on main). Kept
-        /// current wherever the gate's freshness changes (`publishLeaseStatus`: issue, invalidation, resync).
-        var leaseGate: HostInputLeaseGate?
         /// Moves at every screen lock change and connection change (never reset): a menu tree or press answer begun
         /// in an older epoch never goes, and one already on its way is dropped right before its write.
         var menuEpoch: UInt64 = 0
@@ -302,12 +322,48 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             rungFull = nil
             lastFidelityState = nil
             lastAudioState = nil
-            leaseStatus = nil
-            leaseGate = nil
             menuEpoch &+= 1
         }
     }
     private let shared = OSAllocatedUnfairLock(uncheckedState: Shared())
+
+    // MARK: Input lease (any thread, under its own lock)
+
+    /// The input lease, under `leaseLock`: the engine queue (input, resync, echoes, invalidation), the lease queue
+    /// (the heartbeat) and main (a menu press's stamp) all use the gate itself, so a check off the engine queue is
+    /// never against a stale copy. `shared`'s lock is never taken while this one is held, nor this one under it.
+    private struct LeaseState {
+        var gate: HostInputLeaseGate?
+        /// The connection the gate belongs to.
+        var connection: UInt64 = 0
+        /// The control stream's own send (the QUIC transport's, any thread): the lease queue's heartbeat goes through
+        /// it. Nil: every lease goes through the engine queue.
+        var sendControl: (@Sendable (Data) -> Void)?
+        /// The engine queue last saw the live engine past its HELLO (`helloSent` or `running`): the lease queue may
+        /// send. Off at each engine's `configure` until the engine queue sees it again.
+        var engineReady = false
+        var linkRTT: LinkRTTLookup?
+        /// A resync was accepted and no input has been admitted since: the next one's token age is logged.
+        var logsFirstAdmission = false
+        /// A heartbeat handed to the engine queue (no direct send yet) and not yet run there.
+        var heartbeatQueued = false
+        /// A watchdog look handed to the engine queue and not yet run there.
+        var watchdogQueued = false
+        /// The peer may only watch (a View Only key; main's verdict, `refreshInputViewOnly`): its INPUT is refused
+        /// before the gate tracks anything (`HostInputLeaseGate.refuseViewOnly`).
+        var inputViewOnly = false
+        /// When main last gave its verdict (lease clock), and whether a fresh one is on its way: an INPUT asks again
+        /// at most every `viewOnlyRecheckUS`, since the Host app can switch a key to View Only mid-session.
+        var viewOnlyCheckedUS: UInt64?
+        var viewOnlyRefreshQueued = false
+        /// The last link estimate's verdict that was logged (`HostInputLeaseGate.linkTooSlowForLease`).
+        var linkTooSlowLogged = false
+    }
+    /// How often an INPUT asks main again whether the peer may only watch.
+    private static let viewOnlyRecheckUS: UInt64 = 250_000
+    private let leaseLock = OSAllocatedUnfairLock(uncheckedState: LeaseState())
+    /// The heartbeat's own queue: a slow encode tick never holds it up.
+    private let leaseQueue = DispatchQueue(label: "darko.engine.host.lease", qos: .userInteractive)
 
     // MARK: Engine queue
 
@@ -317,10 +373,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var ceilingEncoders: [WeakCeilingEncoder] = []
     private var stateTimer: (any DispatchSourceTimer)?
     private var pendingState: (state: FidelityState, sinceNS: UInt64)?
-    private var leaseGate: HostInputLeaseGate?
+    /// The heartbeat's timer (made and cancelled here; it fires on `leaseQueue`).
     private var leaseTimer: (any DispatchSourceTimer)?
     private var injectRelease: SyntheticReleaseInjector?
-    private var linkRTT: LinkRTTLookup?
 
     // MARK: Main actor
 
@@ -347,6 +402,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var unlockServiceStorage: HostUnlockService?
     private var lastLockState: DarkoLockState?
     private var lockPoll: Task<Void, Never>?
+    /// Unlock attempts under way, by serial: cancelled when their session ends or is replaced.
+    private var unlockTasks: [UInt64: Task<Void, Never>] = [:]
+    private var unlockSerial: UInt64 = 0
     /// The lock epoch without an `unlockService` (bumped at each lock).
     private var fallbackLockEpoch: UInt16 = 0
     private var thumbnailerStorage: OverviewThumbnailer?
@@ -384,18 +442,26 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     }
 
     /// `captureIsReduced`: the Host's `HostControls.captureIsReduced` (nil: the Host never scales the capture).
-    /// `clock`: monotonic µs for the input lease (default `MonotonicClock`). `overviewCapturer`: All Screens'
-    /// snapshots (default ScreenCaptureKit). `screenRecordingAllowed`: default `CGPreflightScreenCaptureAccess`.
+    /// `clock`: monotonic µs for the input lease (default `ContinuousMonotonicClock.nowUS`, which keeps counting while
+    /// the Mac sleeps, so a token or a press from before a sleep is as old after it as it really is; Glass Act's
+    /// `MonotonicClock` stops). `arrivalsOnClock`: an injected `clock`
+    /// on the engine's own arrival clock (`HostEngine.onFilterInputAt`'s `arrivedUS`), so arrivals are judged as
+    /// stamped; otherwise an injected clock judges each at the moment the engine queue gets to it (always on with the
+    /// default clock). `overviewCapturer`: All Screens' snapshots (default ScreenCaptureKit). `screenRecordingAllowed`:
+    /// default `CGPreflightScreenCaptureAccess`.
     public init(encodeQueue: DispatchQueue, options: Options = Options(), makeAudioSource: AudioSourceMaker? = nil,
                 windowOwner: WindowOwnerLookup? = nil, captureIsReduced: CaptureReductionLookup? = nil,
-                clock: (@Sendable () -> UInt64)? = nil, overviewCapturer: (any OverviewCapturing)? = nil,
+                clock: (@Sendable () -> UInt64)? = nil, arrivalsOnClock: Bool = false,
+                overviewCapturer: (any OverviewCapturing)? = nil,
                 screenRecordingAllowed: (@MainActor () -> Bool)? = nil) {
         self.encodeQueue = encodeQueue
         self.options = options
         self.makeAudioSource = makeAudioSource
         self.windowOwner = windowOwner ?? Self.cgWindowOwner
         self.captureIsReduced = captureIsReduced
-        self.clock = clock ?? { MonotonicClock.nowUS }
+        self.clock = clock ?? { ContinuousMonotonicClock.nowUS }
+        self.arrivalsOnClock = clock == nil || arrivalsOnClock
+        arrivalsFromUptime = clock == nil
         self.overviewCapturer = overviewCapturer
         self.screenRecordingAllowed = screenRecordingAllowed
     }
@@ -438,8 +504,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     public var counters: Counters { shared.withLockUnchecked { $0.counters } }
     /// INPUT the lease gate dropped, by reason (all sessions).
     public var inputDropReasons: [HostInputDropReason: Int] { shared.withLockUnchecked { $0.inputDrops } }
-    /// The lease gate now (nil without the feature in force).
-    public var inputLeaseStatus: InputLeaseStatus? { shared.withLockUnchecked { $0.leaseStatus } }
+    /// The lease gate now (nil without the feature in force, and between sessions).
+    public var inputLeaseStatus: InputLeaseStatus? {
+        let connection = shared.withLockUnchecked { $0.connection }
+        return leaseLock.withLockUnchecked { l in l.connection == connection ? l.gate.map(Self.status) : nil }
+    }
     /// The session's audio sender (nil between sessions).
     public var audioSender: AudioStreamSender? { shared.withLockUnchecked { $0.sender } }
     /// The session's bulk-stream pacer (nil between sessions).
@@ -501,7 +570,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// For each engine the Host builds, on the engine queue before its `start()`. `baseRateLimit`: the Host's own
     /// bandwidth setting (nil: the engine's `rateLimit` as the Host set it). `injectSyntheticRelease`: the Host's
     /// `HostControls.injectSyntheticRelease` (nil: through the engine's `onInput`). `requestScaleChange`: the Host's
-    /// `HostControls.setCaptureScale` (main actor; nil = native).
+    /// `HostControls.setCaptureScale` (main actor; nil = native). The lease's heartbeat goes straight to `transport`'s
+    /// control stream from its own queue.
     public func configure(engine: HostEngine, transport: QUICTransport, baseRateLimit: RateLimit? = nil,
                           injectSyntheticRelease: SyntheticReleaseInjector? = nil,
                           requestScaleChange: @escaping @MainActor @Sendable (Int?) -> Void) {
@@ -510,21 +580,26 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             return (r.smoothedUS, r.smoothedUS > r.minUS ? r.smoothedUS - r.minUS : 0)
         }
         configure(engine: engine, darkoStream: transport, peer: DarkoPeer(transport: transport),
-                  baseRateLimit: baseRateLimit, linkRTT: rtt, injectSyntheticRelease: injectSyntheticRelease,
-                  requestScaleChange: requestScaleChange)
+                  baseRateLimit: baseRateLimit, linkRTT: rtt,
+                  sendControl: { [weak transport] data in transport?.sendControl(data) },
+                  injectSyntheticRelease: injectSyntheticRelease, requestScaleChange: requestScaleChange)
     }
 
     /// `configure` with any darko stream (tests use a stand-in). `peer` is used only when no `sessionBegan` came
-    /// for this stream.
+    /// for this stream. `sendControl`: the engine's transport's `sendControl` (any thread), for the lease's
+    /// heartbeat off the engine queue; nil: every lease goes through the engine queue.
     public func configure(engine: HostEngine, darkoStream: any DarkoStreamTransport, peer: DarkoPeer = DarkoPeer(),
                           baseRateLimit: RateLimit? = nil, linkRTT: LinkRTTLookup? = nil,
+                          sendControl: (@Sendable (Data) -> Void)? = nil,
                           injectSyntheticRelease: SyntheticReleaseInjector? = nil,
                           requestScaleChange: @escaping @MainActor @Sendable (Int?) -> Void) {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
         let width = engine.grid.width, height = engine.grid.height
         let relayed = darkoStream.pathInfo.route == .relayed
-        let (connection, adopted, knobs) = shared.withLockUnchecked { s -> (UInt64, Bool, HostFidelityKnobs) in
+        let (connection, adopted, knobs, old) = shared.withLockUnchecked {
+            s -> (UInt64, Bool, HostFidelityKnobs, (width: Int, height: Int)) in
             var adopted = false
+            let old = (width: s.engineWidth, height: s.engineHeight)
             if s.stream !== darkoStream {
                 // No `sessionBegan` for this stream: adopt it here (its audio sink is set on main).
                 s.pacer?.close()
@@ -548,7 +623,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             s.engineWidth = width
             s.engineHeight = height
             s.counters.enginesConfigured += 1
-            return (s.connection, adopted, s.knobs)
+            return (s.connection, adopted, s.knobs, old)
         }
         if adopted {
             installStreamReset(darkoStream)
@@ -557,27 +632,37 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             }
         }
         injectRelease = injectSyntheticRelease
-        self.linkRTT = linkRTT
         if engineConnection != connection {
             pendingState = nil
             ceilingEncoders.removeAll()
             stopInputLease(releasing: false)
-        } else if leaseGate != nil {
+        } else if leaseLock.withLockUnchecked({ $0.gate != nil }) {
             // An in-session rebuild: every token the old engine's Viewer holds stops counting. The new engine sends
-            // the next lease once it is up (the heartbeat; its HELLO's `EXT_HELLO` answer too).
+            // the next lease once it is up (the heartbeat; its HELLO's `EXT_HELLO` answer too). The Host has already
+            // moved its picture mapping to the new engine's size, so what this session held is let go of at the last
+            // pointer carried into the new picture's pixels, never at the old picture's coordinates.
+            leaseLock.withLockUnchecked { l in
+                l.gate?.remapPointer(fromWidth: old.width, fromHeight: old.height, toWidth: width, toHeight: height)
+            }
             invalidateOnEncodeQueue(.reconnect, sendLease: false)
+        }
+        leaseLock.withLockUnchecked { l in
+            // Nothing goes from the lease queue until the engine queue has seen this engine past its HELLO.
+            l.engineReady = false
+            l.sendControl = sendControl
+            l.linkRTT = linkRTT
         }
         self.engine = engine
         engineConnection = connection
         self.baseRateLimit = baseRateLimit ?? engine.rateLimit
         engine.extraHelloCaps |= DarkoWire.capsBit
-        engine.onDarkoExtension = { [weak self, weak engine] sub, body in
+        engine.onDarkoExtensionAt = { [weak self, weak engine] sub, body, arrivedUS in
             guard let self, let engine else { return }
-            self.received(sub: sub, body: body, engine: engine)
+            self.received(sub: sub, body: body, arrivedUS: arrivedUS, engine: engine)
         }
-        engine.onFilterInput = { [weak self, weak engine] kind, x, y, a, b in
+        engine.onFilterInputAt = { [weak self, weak engine] kind, x, y, a, b, arrivedUS in
             guard let self else { return true }
-            return self.filterInput(kind: kind, x: x, y: y, a: a, b: b, engine: engine)
+            return self.filterInput(kind: kind, x: x, y: y, a: a, b: b, arrivedUS: arrivedUS, engine: engine)
         }
         let recovery = engine.onLinkRoomForFullResolution
         engine.onLinkRoomForFullResolution = { [weak self] in
@@ -631,8 +716,22 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
     }
 
-    /// One `DARKO_EXT` from the Viewer (engine queue).
-    private func received(sub: UInt8, body: [UInt8], engine: HostEngine) {
+    /// When an INPUT or `DARKO_EXT` arrived, on the lease's clock: the engine's stamp on the transport's queue (an
+    /// engine queue held up by a slow encode tick ages nothing), or the clock now when its stamps are on another
+    /// clock (`arrivalsOnClock` off: an injected test clock).
+    private func arrival(_ arrivedUS: UInt64) -> UInt64 {
+        let now = clock()
+        guard arrivalsOnClock else { return now }
+        // The engine stamps on the uptime clock (`MonotonicClock`); the default lease clock counts sleep too.
+        let arrived = arrivalsFromUptime
+            ? ContinuousMonotonicClock.continuous(fromUptimeUS: arrivedUS, uptimeNowUS: ContinuousMonotonicClock.uptimeUS,
+                                                  continuousNowUS: now)
+            : arrivedUS
+        return min(arrived, now)
+    }
+
+    /// One `DARKO_EXT` from the Viewer (engine queue), which arrived at `arrivedUS` (`HostEngine.onDarkoExtensionAt`).
+    private func received(sub: UInt8, body: [UInt8], arrivedUS: UInt64, engine: HostEngine) {
         guard let message = DarkoExtMessage.decode(sub: sub, payload: body[...]) else {
             let isUnlock = sub == DarkoWire.Sub.unlockRequest
             shared.withLockUnchecked { s in
@@ -660,12 +759,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             }
             onMain { $0.audioRequested(connection: connection) }
         case .inputStamp(let stamp):
-            guard leaseGate != nil else { return }
-            leaseGate?.stageStamp(stamp)
+            leaseLock.withLockUnchecked { $0.gate?.stageStamp(stamp) }
         case .inputResync(let resync):
-            resyncReceived(resync, engine: engine)
+            resyncReceived(resync, arrivedUS: arrivedUS, engine: engine)
         case .inputLeaseAck(let ack):
-            leaseAckReceived(ack)
+            leaseAckReceived(ack, arrivedUS: arrivedUS)
         case .unlockRequest(let request):
             // One owner from here, wiped once answered (`UnlockRequestBox`).
             let box = UnlockRequestBox(request)
@@ -673,14 +771,16 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         case .overviewRequest(let request):
             onMain { $0.overviewRequested(request, connection: connection) }
         case .overviewCancel(let cancel):
-            shared.withLockUnchecked { $0.pacer }?.cancel(seq: cancel.seq)
+            shared.withLockUnchecked { s in s.connection == connection ? s.pacer : nil }?.cancel(seq: cancel.seq)
             onMain { $0.overviewCancelled(cancel, connection: connection) }
         case .windowAaSet(let set):
             onMain { $0.windowAaRequested(set, connection: connection) }
         case .menuBarRequest(let request):
             onMain { $0.menuBarRequested(request, connection: connection) }
         case .menuBarInvoke(let invoke):
-            onMain { $0.menuBarInvoked(invoke, connection: connection) }
+            // Its stamp is judged at its arrival, on main.
+            let receivedUS = arrival(arrivedUS)
+            onMain { $0.menuBarInvoked(invoke, connection: connection, receivedUS: receivedUS) }
         case .curtainSet(let set):
             onMain { $0.curtainSetRequested(set, connection: connection) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
@@ -715,12 +815,24 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                                                            codecs: [DarkoWire.Codec.aacELD]))
         engine.sendDarkoExtension(sub: reply.sub, body: reply.encodePayload())
         if active.contains(.inputLease) {
-            if leaseGate == nil {
-                leaseGate = HostInputLeaseGate(heartbeatMs: options.inputLeaseHeartbeatMs)
-                publishLeaseStatus()
-                say("darko: input lease on (\(options.inputLeaseHeartbeatMs) ms heartbeat)")
+            let ready = Self.isPastHello(engine), issuingUS = clock(), leaseConnection = engineConnection
+            let heartbeatMs = options.inputLeaseHeartbeatMs
+            let (created, sent) = leaseLock.withLockUnchecked { l -> (Bool, Bool) in
+                var created = false
+                if l.gate == nil {
+                    l.gate = HostInputLeaseGate(heartbeatMs: heartbeatMs)
+                    l.connection = leaseConnection
+                    l.logsFirstAdmission = false
+                    created = true
+                }
+                l.engineReady = ready
+                guard ready, var gate = l.gate else { return (created, false) }
+                Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: issuingUS, engine: engine)
+                l.gate = gate
+                return (created, true)
             }
-            sendLease(engine)
+            if created { say("darko: input lease on (\(heartbeatMs) ms heartbeat)") }
+            if sent { shared.withLockUnchecked { $0.counters.inputLeasesSent += 1 } }
             startLeaseTimer()
         } else {
             stopInputLease(releasing: true)
@@ -872,6 +984,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         stateTimer = nil
         pendingState = nil
         stopInputLease(releasing: true)
+        leaseLock.withLockUnchecked { l in
+            l.engineReady = false
+            l.sendControl = nil
+            l.linkRTT = nil
+        }
         engine = nil
         ceilingEncoders.removeAll()
     }
@@ -883,24 +1000,49 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         if let pacer { stream.setOnDarkoBulkStreamReset { [weak pacer] in pacer?.streamDidReset() } }
     }
 
-    // MARK: - Input freshness lease (engine queue)
+    // MARK: - Input freshness lease (engine queue; the heartbeat on the lease queue)
 
-    /// `HostEngine.onFilterInput`: agent input passes untouched; without the lease, everything passes; with it, the
-    /// gate decides, and a drop injects the releases it hands back, synchronously, before returning false.
-    private func filterInput(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32, engine: HostEngine?) -> Bool {
+    /// `HostEngine.onFilterInputAt`: agent input passes untouched; without the lease, everything passes; with it, the
+    /// gate decides at the input's arrival (`arrival(_:)`), and a drop injects the releases it hands back,
+    /// synchronously, before returning false.
+    private func filterInput(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32, arrivedUS: UInt64,
+                             engine: HostEngine?) -> Bool {
         if kind & DarkoInputKind.agentFlag != 0 {
             shared.withLockUnchecked { $0.counters.agentInputsPassed += 1 }
             return true
         }
-        guard var gate = leaseGate else { return true }
-        let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: clock())
-        leaseGate = gate
-        switch decision {
-        case .allow:
-            shared.withLockUnchecked { s in
-                s.counters.inputsAdmitted += 1
-                s.leaseStatus = Self.status(gate)
+        let nowUS = arrival(arrivedUS), clockUS = clock()
+        var recheckViewOnly = false
+        let verdict = leaseLock.withLockUnchecked { l -> (decision: HostInputDecision, note: String?)? in
+            guard var gate = l.gate else { return nil }
+            if !l.viewOnlyRefreshQueued,
+               l.viewOnlyCheckedUS.map({ clockUS < $0 || clockUS - $0 >= Self.viewOnlyRecheckUS }) ?? true {
+                l.viewOnlyRefreshQueued = true
+                recheckViewOnly = true
             }
+            // A View Only peer's INPUT never reaches the gate's tracking (no held button or key, however many).
+            if l.inputViewOnly {
+                let decision = gate.refuseViewOnly()
+                l.gate = gate
+                return (decision, nil)
+            }
+            let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: nowUS)
+            l.gate = gate
+            guard decision == .allow, l.logsFirstAdmission else { return (decision, nil) }
+            l.logsFirstAdmission = false
+            return (decision, "darko: first input after resync admitted (token "
+                + "\(gate.diagnostics.lastAdmittedTokenAgeUS / 1000) ms old, limit \(gate.admissionLimitMs) ms)")
+        }
+        if recheckViewOnly {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.refreshInputViewOnly() }
+            }
+        }
+        guard let verdict else { return true }
+        switch verdict.decision {
+        case .allow:
+            shared.withLockUnchecked { $0.counters.inputsAdmitted += 1 }
+            if let note = verdict.note { say(note) }
             return true
         case let .drop(reason, releases):
             shared.withLockUnchecked { s in
@@ -908,72 +1050,164 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                 s.inputDrops[reason, default: 0] += 1
             }
             inject(releases, engine: engine)
-            publishLeaseStatus()
             return false
         }
     }
 
-    /// `INPUT_RESYNC` (engine queue): the Viewer holds nothing now, so whatever this session still has down is let
-    /// go of; then the lease the gate hands back, at once, and, when accepted, the `INPUT_RESYNC_ACK` that reopens
-    /// the Viewer, right behind it on the ordered stream. A resync whose token aged out gets the new generation's
+    /// `INPUT_RESYNC` (engine queue), judged at its arrival: the Viewer holds nothing now, so whatever this session
+    /// still has down is let go of; the lease the gate hands back goes at once, issued now (when it is sent), and,
+    /// when accepted, the `INPUT_RESYNC_ACK` that reopens the Viewer, right behind it on the ordered stream (no
+    /// heartbeat between them: both under the lease lock). A resync whose token aged out gets the new generation's
     /// lease and no ack.
-    private func resyncReceived(_ resync: DarkoInputResync, engine: HostEngine) {
-        guard var gate = leaseGate else { return }
-        let outcome = gate.acceptResync(resync, nowUS: clock())
-        leaseGate = gate
+    private func resyncReceived(_ resync: DarkoInputResync, arrivedUS: UInt64, engine: HostEngine) {
+        let judgedUS = arrival(arrivedUS), issuingUS = clock(), ready = Self.isPastHello(engine)
+        let answered = leaseLock.withLockUnchecked { l -> (outcome: HostInputResyncOutcome, gate: HostInputLeaseGate,
+                                                            sent: Bool)? in
+            guard var gate = l.gate else { return nil }
+            let outcome = gate.acceptResync(resync, nowUS: judgedUS, issuingAtUS: issuingUS)
+            l.gate = gate
+            l.engineReady = ready
+            if outcome.isAccepted { l.logsFirstAdmission = true }
+            guard ready, let lease = outcome.lease else { return (outcome, gate, false) }
+            Self.send(lease, engine: engine)
+            if let ack = outcome.ack {
+                let message = DarkoExtMessage.inputResyncAck(ack)
+                engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload())
+            }
+            return (outcome, gate, true)
+        }
+        guard let (outcome, gate, sent) = answered else { return }
         inject(outcome.syntheticReleases, engine: engine)
+        let age = gate.diagnostics.lastResyncTokenAgeUS.map { "token \($0 / 1000) ms old" } ?? "token unknown"
+        shared.withLockUnchecked { s in
+            if sent { s.counters.inputLeasesSent += 1 }
+            if sent, outcome.ack != nil { s.counters.inputResyncAcksSent += 1 }
+            if case .accepted = outcome { s.counters.inputResyncsAccepted += 1 }
+            if case .restarted = outcome { s.counters.inputResyncsRestarted += 1 }
+        }
         if case .accepted = outcome {
-            shared.withLockUnchecked { $0.counters.inputResyncsAccepted += 1 }
+            say("darko: input resync accepted (\(age), limit \(gate.admissionLimitMs) ms\(Self.silenceNote(gate)))")
         } else if case .restarted = outcome {
-            shared.withLockUnchecked { $0.counters.inputResyncsRestarted += 1 }
+            say("darko: input resync refused (\(age), limit \(gate.admissionLimitMs) ms)")
             say("darko: input generation \(gate.generation) (stale resync)")
         }
-        if let lease = outcome.lease { send(lease, engine: engine) }
-        if let ack = outcome.ack {
-            let message = DarkoExtMessage.inputResyncAck(ack)
-            engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload())
-            shared.withLockUnchecked { $0.counters.inputResyncAcksSent += 1 }
-        }
-        publishLeaseStatus()
     }
 
-    /// `INPUT_LEASE_ACK` (engine queue): the Viewer's echo, which keeps the held-input watchdog quiet.
-    private func leaseAckReceived(_ ack: DarkoInputLeaseAck) {
-        guard var gate = leaseGate else { return }
-        let valid = gate.noteLeaseAck(ack, nowUS: clock())
-        leaseGate = gate
+    /// `INPUT_LEASE_ACK` (engine queue), at its arrival: the Viewer's echo, which keeps the held-input watchdog quiet
+    /// and a menu press's link live (`canCommitMenuInvoke`).
+    private func leaseAckReceived(_ ack: DarkoInputLeaseAck, arrivedUS: UInt64) {
+        let nowUS = arrival(arrivedUS)
+        let valid = leaseLock.withLockUnchecked { l -> Bool? in
+            guard var gate = l.gate else { return nil }
+            let valid = gate.noteLeaseAck(ack, nowUS: nowUS)
+            l.gate = gate
+            return valid
+        }
+        guard let valid else { return }
         shared.withLockUnchecked { s in
             s.counters.inputLeaseAcksReceived += 1
             if valid { s.counters.inputLeaseAcksValid += 1 }
         }
     }
 
-    /// One heartbeat now (engine queue): the held-input watchdog, then `INPUT_LEASE`. The timer calls it every
-    /// `inputLeaseHeartbeatMs`; with `inputLeaseAutoHeartbeat` off, tests call it themselves.
+    /// One heartbeat now (engine queue): the held-input watchdog, then `INPUT_LEASE`. The lease queue's timer beats
+    /// every `inputLeaseHeartbeatMs`; with `inputLeaseAutoHeartbeat` off, tests call this themselves.
     public func heartbeatInputLease() {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
         guard let engine else { return }
-        leaseTick(engine)
+        leaseOnEncodeQueue(watchdogAtUS: clock(), heartbeat: true, engine: engine)
     }
 
-    /// The heartbeat (engine queue). While this session holds a button or key and the Viewer has echoed nothing
-    /// fresh for the age limit, its own up cannot come in time: the generation expires, what this session held is
-    /// let go of here and now, and the new generation's lease goes in place of the heartbeat's.
-    private func leaseTick(_ engine: HostEngine) {
-        guard var gate = leaseGate else { return }
-        guard let expiry = gate.checkHeldInputDeadline(nowUS: clock()) else {
-            sendLease(engine)
-            return
+    /// The lease queue's heartbeat (`leaseTimer`), for `connection`. The held-input watchdog looks first, read-only:
+    /// input overdue at `nowUS` goes to the engine queue to be looked at again there at the same moment, once
+    /// whatever arrived before it has been handled (an echo held up behind a slow encode tick is no silence), and
+    /// acted on there. Then the lease: straight to the control stream once the engine queue has seen the engine past
+    /// its HELLO, issued and sent under the lease lock; otherwise through the engine queue, one at a time.
+    private func leaseQueueTick(connection: UInt64) {
+        let nowUS = clock()
+        var slowNote: String?
+        let (sent, watchdog, heartbeat) = leaseLock.withLockUnchecked { l -> (Bool, Bool, Bool) in
+            guard l.connection == connection, var gate = l.gate else { return (false, false, false) }
+            var watchdog = false
+            if !l.watchdogQueued, gate.isHeldInputOverdue(nowUS: nowUS) {
+                l.watchdogQueued = true
+                watchdog = true
+            }
+            if l.engineReady, let sendControl = l.sendControl {
+                Self.updateLinkEstimate(&gate, l.linkRTT)
+                slowNote = Self.tooSlowNote(&l, gate)
+                let message = DarkoExtMessage.inputLease(gate.issueLease(nowUS: nowUS))
+                l.gate = gate
+                if let bytes = ControlMessage.darkoExtension(sub: message.sub, body: message.encodePayload())
+                    .encodedForSend() {
+                    sendControl(Data(bytes))
+                    return (true, watchdog, false)
+                }
+                return (false, watchdog, false)
+            }
+            guard !l.heartbeatQueued else { return (false, watchdog, false) }
+            l.heartbeatQueued = true
+            return (false, watchdog, true)
         }
-        leaseGate = gate
+        if let slowNote { say(slowNote) }
+        if sent { shared.withLockUnchecked { $0.counters.inputLeasesSent += 1 } }
+        guard watchdog || heartbeat else { return }
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.engineConnection == connection, let engine = self.engine else {
+                self.leaseLock.withLockUnchecked { l in
+                    if watchdog { l.watchdogQueued = false }
+                    if heartbeat { l.heartbeatQueued = false }
+                }
+                return
+            }
+            self.leaseOnEncodeQueue(watchdogAtUS: watchdog ? nowUS : nil, heartbeat: heartbeat, engine: engine,
+                                    clearsQueued: true)
+        }
+    }
+
+    /// The heartbeat's engine-queue half. `watchdogAtUS`: the held-input watchdog at that moment (what arrived before
+    /// it has been handled by now): while this session holds a button or key and the Viewer has echoed nothing fresh
+    /// for the age limit, its own up cannot come in time: the generation expires, what this session held is let go
+    /// of here, and the new generation's lease goes at once. `heartbeat`: `INPUT_LEASE` (the new generation's, after
+    /// an expiry). `clearsQueued`: the lease queue's hop, whose flags this run clears.
+    private func leaseOnEncodeQueue(watchdogAtUS: UInt64?, heartbeat: Bool, engine: HostEngine,
+                                    clearsQueued: Bool = false) {
+        let ready = Self.isPastHello(engine), issuingUS = clock()
+        var slowNote: String?
+        let tick = leaseLock.withLockUnchecked { l -> (expired: [SyntheticRelease]?, gate: HostInputLeaseGate,
+                                                       sent: Bool)? in
+            if clearsQueued {
+                if watchdogAtUS != nil { l.watchdogQueued = false }
+                if heartbeat { l.heartbeatQueued = false }
+            }
+            guard var gate = l.gate else { return nil }
+            l.engineReady = ready
+            var expired: [SyntheticRelease]?
+            if let at = watchdogAtUS, gate.isHeldInputOverdue(nowUS: at) {
+                expired = gate.invalidateGeneration(reason: .blackoutExpired)
+            }
+            var sent = false
+            if ready, heartbeat || expired != nil {
+                Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: issuingUS, engine: engine)
+                slowNote = Self.tooSlowNote(&l, gate)
+                sent = true
+            }
+            l.gate = gate
+            return (expired, gate, sent)
+        }
+        if let slowNote { say(slowNote) }
+        guard let tick else { return }
         shared.withLockUnchecked { s in
-            s.counters.heldInputDeadlinesExpired += 1
-            s.counters.inputGenerationsInvalidated += 1
+            if tick.sent { s.counters.inputLeasesSent += 1 }
+            if tick.expired != nil {
+                s.counters.heldInputDeadlinesExpired += 1
+                s.counters.inputGenerationsInvalidated += 1
+            }
         }
-        inject(expiry.syntheticReleases, engine: engine)
-        say("darko: input generation \(gate.generation) (held input, Viewer silent past \(gate.maxAgeMs) ms)")
-        if engine.state == .helloSent || engine.state == .running { send(expiry.lease, engine: engine) }
-        publishLeaseStatus()
+        guard let releases = tick.expired else { return }
+        inject(releases, engine: engine)
+        say("darko: input generation \(tick.gate.generation) (held input, Viewer silent past \(tick.gate.maxAgeMs) ms)")
     }
 
     /// Every token outstanding stops counting (display or window switch, engine rebuild, wake, blackout): what this
@@ -983,55 +1217,90 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         encodeQueue.async { [weak self] in self?.invalidateOnEncodeQueue(reason, sendLease: true) }
     }
 
-    private func invalidateOnEncodeQueue(_ reason: HostInputLeaseGate.InvalidationReason, sendLease send: Bool) {
-        guard var gate = leaseGate else { return }
-        let releases = gate.invalidateGeneration(reason: reason)
-        leaseGate = gate
-        shared.withLockUnchecked { $0.counters.inputGenerationsInvalidated += 1 }
-        inject(releases, engine: engine)
-        say("darko: input generation \(gate.generation) (\(reason))")
-        if send, let engine { sendLease(engine) } else { publishLeaseStatus() }
+    private func invalidateOnEncodeQueue(_ reason: HostInputLeaseGate.InvalidationReason, sendLease: Bool) {
+        let engine = engine
+        let ready = engine.map(Self.isPastHello) ?? false, issuingUS = clock()
+        let done = leaseLock.withLockUnchecked { l -> (releases: [SyntheticRelease], generation: UInt16, sent: Bool)? in
+            guard var gate = l.gate else { return nil }
+            let releases = gate.invalidateGeneration(reason: reason)
+            var sent = false
+            if sendLease, ready, let engine {
+                Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: issuingUS, engine: engine)
+                sent = true
+            }
+            l.gate = gate
+            return (releases, gate.generation, sent)
+        }
+        guard let done else { return }
+        shared.withLockUnchecked { s in
+            s.counters.inputGenerationsInvalidated += 1
+            if done.sent { s.counters.inputLeasesSent += 1 }
+        }
+        inject(done.releases, engine: engine)
+        say("darko: input generation \(done.generation) (\(reason))")
     }
 
-    private func sendLease(_ engine: HostEngine) {
-        guard var gate = leaseGate, engine.state == .helloSent || engine.state == .running else { return }
+    /// The engine is past its HELLO: a `DARKO_EXT` may go (engine queue).
+    private static func isPastHello(_ engine: HostEngine) -> Bool {
+        engine.state == .helloSent || engine.state == .running
+    }
+
+    /// A change in whether the link is too slow for the lease even at the highest age limit (under the lease lock):
+    /// the line to log, once per change.
+    private static func tooSlowNote(_ l: inout LeaseState, _ gate: HostInputLeaseGate) -> String? {
+        guard gate.linkTooSlowForLease != l.linkTooSlowLogged else { return nil }
+        l.linkTooSlowLogged = gate.linkTooSlowForLease
+        return gate.linkTooSlowForLease
+            ? "darko: link too slow for remote input (age limit at its \(gate.maxAgeMs) ms ceiling)"
+            : "darko: link fast enough for remote input again (age limit \(gate.maxAgeMs) ms)"
+    }
+
+    /// The link's estimate, for the leases issued from now on (under the lease lock).
+    private static func updateLinkEstimate(_ gate: inout HostInputLeaseGate, _ linkRTT: LinkRTTLookup?) {
         if let link = linkRTT?() { gate.updateLinkEstimate(rttUS: link.rttUS, jitterUS: link.jitterUS) }
-        let lease = gate.issueLease(nowUS: clock())
-        leaseGate = gate
-        send(lease, engine: engine)
-        publishLeaseStatus()
     }
 
-    private func send(_ lease: DarkoInputLease, engine: HostEngine) {
+    /// The next lease, issued at `nowUS` and sent through `engine` (engine queue, under the lease lock: leases go in
+    /// the order they were issued, whichever queue sends them).
+    private static func issueAndSend(_ gate: inout HostInputLeaseGate, linkRTT: LinkRTTLookup?, nowUS: UInt64,
+                                     engine: HostEngine) {
+        updateLinkEstimate(&gate, linkRTT)
+        send(gate.issueLease(nowUS: nowUS), engine: engine)
+    }
+
+    private static func send(_ lease: DarkoInputLease, engine: HostEngine) {
         let message = DarkoExtMessage.inputLease(lease)
         engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload())
-        shared.withLockUnchecked { $0.counters.inputLeasesSent += 1 }
     }
 
+    /// The heartbeat's timer, on the lease queue (engine queue).
     private func startLeaseTimer() {
-        guard options.inputLeaseAutoHeartbeat, leaseTimer == nil, let gate = leaseGate else { return }
-        let ms = Int(gate.heartbeatMs)
-        let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
+        guard options.inputLeaseAutoHeartbeat, leaseTimer == nil,
+              let heartbeatMs = leaseLock.withLockUnchecked({ $0.gate?.heartbeatMs }) else { return }
+        let ms = Int(heartbeatMs)
+        let timer = DispatchSource.makeTimerSource(queue: leaseQueue)
         timer.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .milliseconds(5))
         let connection = engineConnection
-        timer.setEventHandler { [weak self] in
-            guard let self, self.engineConnection == connection, let engine = self.engine else { return }
-            self.leaseTick(engine)
-        }
+        timer.setEventHandler { [weak self] in self?.leaseQueueTick(connection: connection) }
         timer.resume()
         leaseTimer = timer
     }
 
-    /// The lease ends (session end, or a Viewer without it): with `releasing`, whatever this session holds is let go.
+    /// The lease ends (session end, a new connection, or a Viewer without it): with `releasing`, whatever this
+    /// session holds is let go (engine queue).
     private func stopInputLease(releasing: Bool) {
         leaseTimer?.cancel()
         leaseTimer = nil
-        if releasing, var gate = leaseGate { inject(gate.releaseAll(), engine: engine) }
-        leaseGate = nil
-        shared.withLockUnchecked { s in
-            s.leaseStatus = nil
-            s.leaseGate = nil
+        let releases = leaseLock.withLockUnchecked { l -> [SyntheticRelease] in
+            var releases: [SyntheticRelease] = []
+            if releasing, var gate = l.gate { releases = gate.releaseAll() }
+            l.gate = nil
+            l.logsFirstAdmission = false
+            l.heartbeatQueued = false
+            l.watchdogQueued = false
+            return releases
         }
+        inject(releases, engine: engine)
     }
 
     /// The releases, in order, as the Host would inject the Viewer's own (engine queue, synchronously).
@@ -1048,22 +1317,23 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
     }
 
-    /// The gate's status and a copy of it (engine queue), for readers off the engine queue: after every change to
-    /// what it admits (issue, invalidation, resync). An admitted or refused INPUT changes only what is held, so the
-    /// copy a menu press's stamp is checked against stays exact. Tagged with the connection it belongs to.
-    private func publishLeaseStatus() {
-        let gate = leaseGate
-        let status = gate.map(Self.status)
-        let connection = engineConnection
-        shared.withLockUnchecked { s in
-            s.leaseStatus = status
-            s.leaseGate = s.connection == connection ? gate : nil
-        }
+    /// The lease gate of `connection`, as it is now (any thread; nil without the lease, or for another connection).
+    private func leaseGate(for connection: UInt64) -> HostInputLeaseGate? {
+        leaseLock.withLockUnchecked { l in l.connection == connection ? l.gate : nil }
+    }
+
+    /// "; after N ms of Viewer silence" when the Viewer's last silence ended within a second of this resync.
+    private static func silenceNote(_ gate: HostInputLeaseGate) -> String {
+        let d = gate.diagnostics
+        guard let start = d.lastSilenceStartUS, let end = d.lastSilenceEndUS, let resync = d.lastResyncAtUS,
+              end <= resync, resync - end <= 1_000_000 else { return "" }
+        return "; after \((end - start) / 1000) ms of Viewer silence"
     }
 
     private static func status(_ gate: HostInputLeaseGate) -> InputLeaseStatus {
         InputLeaseStatus(generation: gate.generation, awaitingResync: gate.awaitingResync, maxAgeMs: gate.maxAgeMs,
-                         heldButtons: gate.heldButtons, heldKeys: gate.heldKeys)
+                         admissionLimitMs: gate.admissionLimitMs, heldButtons: gate.heldButtons,
+                         heldKeys: gate.heldKeys, diagnostics: gate.diagnostics)
     }
 
     // MARK: - Main actor
@@ -1090,7 +1360,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     @MainActor
     private func adoptedOnMain(connection: UInt64, peer: DarkoPeer) {
         guard shared.withLockUnchecked({ $0.connection }) == connection else { return }
+        cancelUnlocks()
         self.peer = peer
+        refreshInputViewOnly()
         sessionActive = true
         appliedCaptureScale = nil
         nativeScaleRequestedForSession = false
@@ -1133,6 +1405,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         sender?.close()
         pacer?.close()
         thumbnailerStorage?.reset()
+        cancelUnlocks()
         targetDebounce?.cancel()
         targetDebounce = nil
         targetPending = false
@@ -1180,6 +1453,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         guard new != target else { return }
         let old = target
         target = new
+        refreshInputViewOnly()
         if sessionActive {
             if new.windowID != old.windowID {
                 invalidateInputGeneration(reason: .windowSwitch)
@@ -1246,6 +1520,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     @MainActor
     private func viewerSaidHello(connection: UInt64) {
         guard sessionActive, shared.withLockUnchecked({ $0.connection }) == connection else { return }
+        refreshInputViewOnly()
         publishAudioState()
         lastLockState = nil
         publishLockState()
@@ -1516,12 +1791,16 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         lockPoll = nil
     }
 
-    /// One `UNLOCK_REQUEST` (main). Its password is wiped once answered, and never logged, nor its length.
+    /// One `UNLOCK_REQUEST` (main). Its password is wiped once answered, and never logged, nor its length. Never on
+    /// a relayed path (`unavailable`): a password is typed only for a Viewer reached directly. The attempt is
+    /// tracked: the session's end or replacement cancels it, and it types nothing once its session may no longer
+    /// unlock (`unlockStillAllowed`, asked through the typing gate's wait and right before typing).
     @MainActor
     private func unlockRequested(_ box: UnlockRequestBox, connection: UInt64) {
         guard isCurrent(connection) else { return box.wipe() }
         let id = box.request.requestID, requestEpoch = box.request.epoch
-        guard liveConnection(with: .autoUnlock) == connection, let service = unlockServiceStorage else {
+        guard liveConnection(with: .autoUnlock) == connection, !isRelayedNow(), let service = unlockServiceStorage
+        else {
             box.wipe()
             sendUnlockResult(DarkoUnlockResult(requestID: id, epoch: requestEpoch, result: .unavailable),
                              connection: connection)
@@ -1529,12 +1808,76 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
         say("darko: unlock request \(id) for lock \(requestEpoch)")
         let peer = peer
-        Task { @MainActor [weak self] in
-            await service.handle(box, peer: peer) { result in
+        unlockSerial &+= 1
+        let serial = unlockSerial
+        unlockTasks[serial] = Task { @MainActor [weak self] in
+            await service.handle(box, peer: peer, stillAllowed: { [weak self] in
+                self?.unlockStillAllowed(connection: connection, peer: peer) ?? false
+            }, report: { result in
                 self?.sendUnlockResult(result, connection: connection)
-            }
-            self?.publishLockState()
+            })
+            guard let self else { return }
+            self.unlockTasks[serial] = nil
+            self.publishLockState()
         }
+    }
+
+    /// An unlock for `connection` may still type (main): its session is the live one with Auto-Unlock in force, on
+    /// a direct path, for a peer that may unlock (not a view-only key, nor an agent).
+    @MainActor
+    private func unlockStillAllowed(connection: UInt64, peer: DarkoPeer) -> Bool {
+        guard isCurrent(connection), liveConnection(with: .autoUnlock) == connection, !isRelayedNow() else {
+            return false
+        }
+        return !isRestrictedPeer(peer)
+    }
+
+    /// The connection's packet path is relayed (TURN), as last sampled or as its stream says now (main).
+    @MainActor
+    private func isRelayedNow() -> Bool {
+        let (relayed, stream) = shared.withLockUnchecked { s in (s.relayed, s.stream) }
+        return relayed || stream?.pathInfo.route == .relayed
+    }
+
+    /// Main's View Only verdict for the session's peer, handed to the engine queue's input filter (main): its INPUT is
+    /// refused before the lease gate tracks a button or key. On a change to View Only, whatever this session still
+    /// held is let go of at once (the Host app can switch a key mid-press). Agents are not refused here: their input
+    /// carries the agent flag and never meets the gate.
+    @MainActor
+    private func refreshInputViewOnly() {
+        let viewOnly = peer.isViewOnly || (peerViewOnlyCheck?(peer) ?? false)
+        let now = clock()
+        let became = leaseLock.withLockUnchecked { l -> Bool in
+            let became = viewOnly && !l.inputViewOnly
+            l.inputViewOnly = viewOnly
+            l.viewOnlyCheckedUS = now
+            l.viewOnlyRefreshQueued = false
+            return became
+        }
+        guard became else { return }
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            let releases = self.leaseLock.withLockUnchecked { l -> [SyntheticRelease] in
+                guard l.inputViewOnly, var gate = l.gate else { return [] }
+                let releases = gate.releaseAll()
+                l.gate = gate
+                return releases
+            }
+            self.inject(releases, engine: self.engine)
+        }
+    }
+
+    /// A view-only key or an agent (main): never the Mac's lock screen, All Screens' snapshots or a window's Aa.
+    @MainActor
+    private func isRestrictedPeer(_ peer: DarkoPeer) -> Bool {
+        peer.isViewOnly || peer.isAgent || (peerViewOnlyCheck?(peer) ?? false)
+    }
+
+    /// Unlock attempts under way end (main): their session ended or was replaced.
+    @MainActor
+    private func cancelUnlocks() {
+        for task in unlockTasks.values { task.cancel() }
+        unlockTasks.removeAll()
     }
 
     @MainActor
@@ -1565,6 +1908,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         return t
     }
 
+    /// One `OVERVIEW_REQUEST` (main). Snapshots of every screen are only for a Viewer that may see them: a view-only
+    /// key, an agent, or a session sharing one window (or still choosing one) is `failed`, without capturing; the
+    /// same holds again when a capture is ready, before anything is queued.
     @MainActor
     private func overviewRequested(_ request: DarkoOverviewRequest, connection: UInt64) {
         guard isCurrent(connection) else { return }
@@ -1573,20 +1919,56 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                               connection: connection)
             return
         }
+        guard overviewAllowed() else {
+            shared.withLockUnchecked { $0.counters.overviewRequestsRefused += 1 }
+            sendOverviewState(DarkoOverviewState(seq: request.seq, displayID: request.displayID, status: .failed),
+                              connection: connection)
+            return
+        }
         thumbnailer.request(request) { [weak self] seq, displayID, status, chunks in
             guard let self, self.isCurrent(connection) else { return }
+            var status = status
+            if status == .sending, !self.overviewAllowed() {
+                // The peer or the shared target changed while the capture ran: never these snapshots.
+                self.shared.withLockUnchecked { $0.counters.overviewRequestsRefused += 1 }
+                status = .failed
+            }
+            if status == .sending {
+                // The chunks go on the bulk stream only, paced; never on the audio's darko stream. Queued before
+                // `sending` is said: a pacer at its caps (Fable 1.6) answers `busy`, and a newer snapshot of the same
+                // screen replaces one still waiting.
+                let pacer = self.shared.withLockUnchecked { s in s.connection == connection ? s.pacer : nil }
+                switch pacer?.enqueue(chunks, coalesceKey: Self.overviewCoalesceKey(displayID)) {
+                case .queued?, .coalesced?, .empty?: break
+                case .busy?:
+                    self.shared.withLockUnchecked { $0.counters.overviewRequestsBusy += 1 }
+                    status = .busy
+                case .closed?, nil: status = .failed
+                }
+            }
             self.sendOverviewState(DarkoOverviewState(seq: seq, displayID: displayID, status: status,
                                                       totalBytes: status == .sending ? chunks.first?.totalBytes ?? 0
                                                           : 0), connection: connection)
-            // The chunks go on the bulk stream only, paced; never on the audio's darko stream.
-            if status == .sending { self.shared.withLockUnchecked { $0.pacer }?.enqueue(chunks) }
         }
     }
 
+    /// The pacer's coalescing key for one screen's snapshot: a newer one replaces an older one still waiting.
+    static func overviewCoalesceKey(_ displayID: UInt32) -> String { "overview:\(displayID)" }
+
+    /// All Screens may show this session's peer every screen (main): not a view-only key or an agent, and not a
+    /// session sharing one window (nor one still choosing it).
+    @MainActor
+    private func overviewAllowed() -> Bool {
+        !isRestrictedPeer(peer) && target.windowID == 0 && !target.awaitingWindowSelection
+    }
+
+    /// `OVERVIEW_CANCEL` (main): the round stops, and whatever of it the pacer still holds goes too (the engine
+    /// queue cancelled it at receipt; a capture that finished on main since may have queued more).
     @MainActor
     private func overviewCancelled(_ cancel: DarkoOverviewCancel, connection: UInt64) {
         guard isCurrent(connection) else { return }
         thumbnailerStorage?.cancel(seq: cancel.seq)
+        shared.withLockUnchecked { s in s.connection == connection ? s.pacer : nil }?.cancel(seq: cancel.seq)
     }
 
     @MainActor
@@ -1630,6 +2012,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         sendExtension(.windowAaCaps(caps), connection: connection)
     }
 
+    /// One `WINDOW_AA_SET` (main): a view-only key or an agent never resizes a window (`refused`); a window that
+    /// isn't the one shared is `notShared`; otherwise the Host app's resizer answers.
     @MainActor
     private func windowAaRequested(_ set: DarkoWindowAaSet, connection: UInt64) {
         guard isCurrent(connection), liveConnection(with: .windowAa) == connection else { return }
@@ -1638,6 +2022,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                                                  appliedAaX100: 0, actualWidth: 0, actualHeight: 0),
                               connection: connection)
         }
+        guard !isRestrictedPeer(peer) else { return answer(.refused) }
         guard target.windowID != 0, set.windowID == target.windowID else { return answer(.notShared) }
         guard let handler = windowAaHandler else { return answer(.refused) }
         Task { @MainActor [weak self] in
@@ -1663,7 +2048,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     @MainActor
     public var isPeerViewOnly: (@MainActor (DarkoPeer) -> Bool)? {
         get { peerViewOnlyCheck }
-        set { peerViewOnlyCheck = newValue }
+        set {
+            peerViewOnlyCheck = newValue
+            refreshInputViewOnly()
+        }
     }
 
     /// The Host app's menu mirror (`SillMenuMirror`, behind the app's glue): one `MENUBAR_REQUEST` in (the top level,
@@ -1697,15 +2085,15 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// - `notOffered`, `notAllowed`, `locked`: the menu bar no longer in force, a view-only key or an agent, the Mac
     ///   locked;
     /// - `changed`: the Mac locked or unlocked since the press arrived;
-    /// - `late`: with the input lease in force, its stamp (`leaseGeneration`, `leaseToken`, taken where the person
-    ///   chose the item) is not fresh by the Host's gate now: missing, past its age limit from issue on the Host's
-    ///   clock, of an invalidated generation, or before the Viewer's resync. A press chosen before a blackout is never
-    ///   made after it;
+    /// - `late`: with the input lease in force, its stamp's generation (`leaseGeneration`, taken where the person
+    ///   chose the item; the stamp itself was fresh at its arrival) is no longer the gate's, or awaits the Viewer's
+    ///   resync, or the link went silent: no echo from the Viewer within the age limit. The Host's own walk to the
+    ///   item ages nothing on a live link, but a press chosen before a blackout is never made after it;
     /// - `changed`: its version or app is not the last tree shown.
     @MainActor
     public func canCommitMenuInvoke(_ invoke: DarkoMenuBarInvoke) -> DarkoMenuOutcome? {
         guard let pending = pendingMenuInvokes[invoke.token], pending.invoke == invoke else { return .late }
-        return menuInvokeRefusal(invoke, connection: pending.connection, epoch: pending.epoch)
+        return menuInvokeRefusal(invoke, connection: pending.connection, epoch: pending.epoch, lease: .commit)
     }
 
     /// The top level changed (a new target app, a new version): sent unasked, token 0, to a Viewer with the menu bar
@@ -1749,7 +2137,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     @MainActor
     private func menuBarRefusal(connection: UInt64, handled: Bool) -> MenuBarRefusal? {
         guard liveConnection(with: .menuBar) == connection, handled else { return .notOffered }
-        if peer.isViewOnly || peer.isAgent || (peerViewOnlyCheck?(peer) ?? false) { return .notAllowed }
+        if isRestrictedPeer(peer) { return .notAllowed }
         if screenLocked { return .locked }
         return nil
     }
@@ -1766,17 +2154,24 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         return menuEpoch == epoch ? nil : .changed
     }
 
+    /// A press's lease check: at receipt, its stamp fresh at its arrival (`atUS`, on the lease's clock); right
+    /// before the press, its generation still the gate's and the link live.
+    private enum MenuLeaseCheck {
+        case receipt(atUS: UInt64)
+        case commit
+    }
+
     /// Every check on a press, at receipt (`epoch` now) and right before it is made (`canCommitMenuInvoke`), in
     /// that method's order (main). Nil: it may be made.
     @MainActor
-    private func menuInvokeRefusal(_ invoke: DarkoMenuBarInvoke, connection: UInt64,
-                                   epoch: UInt64) -> DarkoMenuOutcome? {
+    private func menuInvokeRefusal(_ invoke: DarkoMenuBarInvoke, connection: UInt64, epoch: UInt64,
+                                   lease check: MenuLeaseCheck) -> DarkoMenuOutcome? {
         guard isCurrent(connection) else { return .late }
         if let refusal = menuBarRefusal(connection: connection, handled: menuBarInvokeHandler != nil) {
             return refusal.outcome
         }
         if menuEpoch != epoch { return .changed }
-        guard menuInvokeLeaseIsFresh(invoke) else {
+        guard menuInvokeLeaseHolds(invoke, connection: connection, check: check) else {
             shared.withLockUnchecked { $0.counters.menuBarInvokesStale += 1 }
             return .late
         }
@@ -1787,15 +2182,21 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         return nil
     }
 
-    /// The press's lease stamp against the Host's gate as last left on the engine queue (main). Always true without
-    /// the lease in force; with it, false for a stamp the gate would refuse for an INPUT now, and while there is no
-    /// gate for this connection yet.
+    /// The press's lease stamp against the Host's gate as it is now (main). Always true without the lease in force;
+    /// with it, false while there is no gate for this connection, and otherwise `check`'s: at receipt, a stamp the
+    /// gate would admit for an INPUT that arrived with it (`isLeaseFresh` at the arrival); right before the press, a
+    /// generation still in force on a live link (`isLeaseLive` now).
     @MainActor
-    private func menuInvokeLeaseIsFresh(_ invoke: DarkoMenuBarInvoke) -> Bool {
-        let (inForce, gate) = shared.withLockUnchecked { s in (s.activeFeatures.contains(.inputLease), s.leaseGate) }
-        guard inForce else { return true }
-        guard let gate else { return false }
-        return gate.isLeaseFresh(generation: invoke.leaseGeneration, token: invoke.leaseToken, nowUS: clock())
+    private func menuInvokeLeaseHolds(_ invoke: DarkoMenuBarInvoke, connection: UInt64,
+                                      check: MenuLeaseCheck) -> Bool {
+        guard shared.withLockUnchecked({ $0.activeFeatures.contains(.inputLease) }) else { return true }
+        guard let gate = leaseGate(for: connection) else { return false }
+        switch check {
+        case .receipt(let atUS):
+            return gate.isLeaseFresh(generation: invoke.leaseGeneration, token: invoke.leaseToken, nowUS: atUS)
+        case .commit:
+            return gate.isLeaseLive(generation: invoke.leaseGeneration, nowUS: clock())
+        }
     }
 
     @MainActor
@@ -1828,12 +2229,14 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
     }
 
+    /// One `MENUBAR_INVOKE` (main), which arrived at `receivedUS` (the lease's clock).
     @MainActor
-    private func menuBarInvoked(_ invoke: DarkoMenuBarInvoke, connection: UInt64) {
+    private func menuBarInvoked(_ invoke: DarkoMenuBarInvoke, connection: UInt64, receivedUS: UInt64) {
         guard isCurrent(connection) else { return }
         shared.withLockUnchecked { $0.counters.menuBarInvokesReceived += 1 }
         let epoch = menuEpoch
-        if let outcome = menuInvokeRefusal(invoke, connection: connection, epoch: epoch) {
+        if let outcome = menuInvokeRefusal(invoke, connection: connection, epoch: epoch,
+                                           lease: .receipt(atUS: receivedUS)) {
             shared.withLockUnchecked { $0.counters.menuBarRefusals += 1 }
             sendMenuBarResult(DarkoMenuBarResult(answering: invoke, outcome: outcome), connection: connection)
             return
@@ -1878,9 +2281,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             return false
         }
         let epoch = menuEpoch
-        if tree.status == .ok { menuShown = (tree.version, tree.appPID, epoch) }
         switch route {
         case .control(let payload):
+            if tree.status == .ok { menuShown = (tree.version, tree.appPID, epoch) }
             encodeQueue.async { [weak self] in
                 guard let self, self.engineConnection == connection, let engine = self.engine,
                       self.menuTreeMayBeWritten(epoch: epoch, counting: \.menuBarTreesInline) else { return }
@@ -1889,10 +2292,21 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             return true
         case .bulk(let tlv):
             let pacer = shared.withLockUnchecked { s in s.connection == connection ? s.pacer : nil }
-            pacer?.sendNow(tlv, unless: { [weak self] in
+            // A newer top level supersedes one still on its way (the Viewer takes only the newest); a menu answers
+            // one request's token, so it never replaces another.
+            let outcome = pacer?.sendNow(tlv, coalesceKey: tree.kind == .top ? "menu:top" : nil, unless: { [weak self] in
                 !(self?.menuTreeMayBeWritten(epoch: epoch, counting: \.menuBarTreesBulk) ?? false)
             })
-            return pacer != nil
+            if outcome?.accepted == true, tree.status == .ok { menuShown = (tree.version, tree.appPID, epoch) }
+            guard outcome == .busy else { return outcome?.accepted ?? false }
+            // The bulk stream's backlog is at its caps (Fable 1.6): an answer the Viewer waits for says so, inline.
+            shared.withLockUnchecked { $0.counters.menuBarTreesBusy += 1 }
+            if tree.token != 0, let busy = DarkoMenuBarTree(token: tree.token, version: tree.version,
+                                                            appPID: tree.appPID, status: .failed, path: tree.path,
+                                                            note: "busy") {
+                return sendMenuBarTree(busy, connection: connection)
+            }
+            return false
         }
     }
 

@@ -9,6 +9,12 @@
 // and start time), the window still listed and matched to exactly one Accessibility window, less than
 // seven days old, and Sill's own "untouched since" rule (WindowRestore.decide). Window titles are never
 // stored, only a hash.
+//
+// One Host owns the file at a time: an exclusive advisory lock (`flock` on `window-ledger.json.lock`), taken at
+// launch recovery or the first write and held for the process's life (the kernel lets go of it when the process
+// ends, a crash included). A second Host (a second copy, `open -n`, a debug build) never "recovers" the windows a
+// live Host holds, and moves none of its own (its writes fail, so `begin` says no). Each write is flushed to the
+// disk itself (`F_FULLFSYNC`), the directory too, before it counts.
 
 #if os(macOS)
 public import CoreGraphics
@@ -185,7 +191,8 @@ public enum WindowLedgerRecoveryRule {
 
 /// The ledger file and its write-ahead protocol: `begin` (before any Accessibility write), `willAsk`
 /// (before a re-fit's write), `fitted` (after the write, with what the app took), `remove` (once the
-/// restore went through). Every change is written at once, atomically, mode 0600.
+/// restore went through). Every change is written at once, atomically, mode 0600, and flushed to the disk;
+/// a write that fails (or a ledger another live Host holds) answers false, and the caller moves nothing.
 @MainActor
 public final class WindowLedgerStore {
     public static let fileName = "window-ledger.json"
@@ -207,7 +214,11 @@ public final class WindowLedgerStore {
     }
 
     public let url: URL
+    /// The advisory lock's file beside the ledger: whoever holds `flock(LOCK_EX)` on it owns the ledger.
+    public var lockURL: URL { url.appendingPathExtension("lock") }
     public private(set) var entries: [CGWindowID: WindowLedgerEntry] = [:]
+    /// Held from launch recovery or the first write until the process ends (`releaseLock`).
+    private var fileLock: LedgerFileLock?
     /// The last write's error, nil after a write that went through.
     public private(set) var lastWriteError: String?
     /// Called after each write with what was written (tests: write-ahead ordering).
@@ -247,21 +258,34 @@ public final class WindowLedgerStore {
                           bootSessionUUID: system.bootSessionUUID() ?? "", savedAt: clock())
     }
 
-    /// Before the first Accessibility write to a window: its entry (replacing any), written at once.
+    /// Before the first Accessibility write to a window: its entry (replacing any), written at once. False
+    /// when it is not on disk (the write failed, or another live Host holds the ledger): the entry is as it
+    /// was, and the caller must not move the window (a crash would strand it with no way back).
     @discardableResult
     public func begin(_ entry: WindowLedgerEntry) -> Bool {
+        let previous = entries[entry.windowID]
         entries[entry.windowID] = entry
-        return persist()
+        guard persist() else {
+            entries[entry.windowID] = previous
+            return false
+        }
+        return true
     }
 
-    /// Before a later write to a window already in the ledger: the size about to be asked.
+    /// Before a later write to a window already in the ledger: the size about to be asked. False as for
+    /// `begin` (the entry as it was; the caller asks nothing).
     @discardableResult
     public func willAsk(_ windowID: CGWindowID, size: CGSize) -> Bool {
-        guard var e = entries[windowID] else { return false }
+        guard let previous = entries[windowID] else { return false }
+        var e = previous
         e.pendingAsked = size
         e.savedAt = clock()
         entries[windowID] = e
-        return persist()
+        guard persist() else {
+            entries[windowID] = previous
+            return false
+        }
+        return true
     }
 
     /// After a fit: the record as WindowRestore keeps it; nothing pending.
@@ -298,10 +322,15 @@ public final class WindowLedgerStore {
 
     // MARK: Recovery
 
-    /// First thing at launch, before any window is shared: every entry checked against the safety
-    /// gates, then put back as Sill's rules say, or discarded. Returns what became of each, in window
-    /// ID order.
+    /// First thing at launch, before any window is shared: the ledger's lock taken (held from now on),
+    /// then every entry checked against the safety gates and put back as Sill's rules say, or discarded.
+    /// Returns what became of each, in window ID order. Nothing when another live Host holds the lock:
+    /// those windows are its own, still sized for its Viewer.
     public func recoverAtLaunch<S: WindowAaSystem>(on system: S) -> [WindowLedgerRecovery] {
+        guard acquireLock() else {
+            log("Window ledger: another Darko Host is running and holds \(url.lastPathComponent); the windows it sized are left to it.")
+            return []
+        }
         guard !entries.isEmpty else { return [] }
         let boot = system.bootSessionUUID()
         let trusted = system.isTrusted()
@@ -378,10 +407,30 @@ public final class WindowLedgerStore {
         }
     }
 
+    // MARK: The lock
+
+    /// This store holds the ledger's lock now.
+    public var holdsLock: Bool { fileLock != nil }
+
+    /// Takes the ledger's lock (exclusive, non-blocking; the directory made 0700 when missing): true when
+    /// this store holds it, false when another live Host does (or the lock file can't be made).
+    @discardableResult
+    public func acquireLock() -> Bool {
+        if fileLock != nil { return true }
+        fileLock = LedgerFileLock(url: lockURL)
+        return fileLock != nil
+    }
+
+    /// Lets the lock go. The kernel does at the process's end, a crash included; tests stand in for a
+    /// Host that ended with this.
+    public func releaseLock() {
+        fileLock = nil
+    }
+
     // MARK: The file
 
     /// Writes every entry (newest `maxEntries`) atomically with mode 0600, or removes the file when
-    /// there are none.
+    /// there are none. Only while this store holds the ledger's lock.
     @discardableResult
     private func persist() -> Bool {
         if entries.count > Self.maxEntries {
@@ -390,6 +439,13 @@ public final class WindowLedgerStore {
             }
         }
         let file = WindowLedgerFile(entries: entries.values.sorted { $0.windowID < $1.windowID })
+        guard acquireLock() else {
+            let why = "another Darko Host holds \(lockURL.lastPathComponent)"
+            if lastWriteError != why { log("Window ledger: could not write \(url.path): \(why).") }
+            lastWriteError = why
+            onPersist?(file)
+            return false
+        }
         do {
             if file.entries.isEmpty {
                 if unlink(url.path) != 0, errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -407,9 +463,10 @@ public final class WindowLedgerStore {
         }
     }
 
-    /// Writes `data` to a new file beside `url` created with mode 0600, flushes it, then renames it over
-    /// `url`: a reader sees the old ledger or the new one, never part of one, and never a moment of
-    /// wider permissions. The directory is made 0700 when missing.
+    /// Writes `data` to a new file beside `url` created with mode 0600, flushes it to the disk itself
+    /// (`F_FULLFSYNC`: `fsync` alone leaves it in the drive's cache, which a power loss empties), then
+    /// renames it over `url` and flushes the directory: a reader sees the old ledger or the new one, never
+    /// part of one, and never a moment of wider permissions. The directory is made 0700 when missing.
     public nonisolated static func atomicWrite(_ data: Data, to url: URL) throws {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -431,7 +488,10 @@ public final class WindowLedgerStore {
                     offset += n
                 }
             }
-            guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            // A file system without F_FULLFSYNC (some network volumes) takes fsync.
+            if fcntl(fd, F_FULLFSYNC) != 0 {
+                guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
         } catch {
             close(fd)
             throw error
@@ -439,6 +499,37 @@ public final class WindowLedgerStore {
         close(fd)
         guard rename(tmp.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         renamed = true
+        // The rename itself, on disk.
+        let dfd = open(dir.path, O_RDONLY | O_CLOEXEC)
+        if dfd >= 0 {
+            if fcntl(dfd, F_FULLFSYNC) != 0 { _ = fsync(dfd) }
+            close(dfd)
+        }
+    }
+}
+
+/// An exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`) on one file, held while this lives: the
+/// descriptor's close lets it go, and the kernel does at the process's end. Locks taken through two
+/// opens of the same file conflict even within one process, so a second store stands for a second Host.
+final class LedgerFileLock {
+    private let fd: Int32
+
+    /// Nil when another holder has it, or the file can't be made.
+    init?(url: URL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        self.fd = fd
+    }
+
+    deinit {
+        _ = flock(fd, LOCK_UN)
+        close(fd)
     }
 }
 #endif

@@ -14,6 +14,9 @@
 // - Titles: the mirror's are at most 255 UTF-8 bytes (`MenuFormat.titleBytes`, cut on a character boundary), the
 //   wire's cap (`DarkoMenuWire.maxTitleBytes`), so `DarkoMenuBarItem` never cuts one further: the title a Viewer
 //   sends back with a fetch or a press is byte for byte the one the mirror compares it with.
+// - View Only: the session refuses a view-only peer's requests and pushes (`DarkoHostSession.isPeerViewOnly`); a peer
+//   demoted mid-session (`peerDemotedToViewOnly`) loses its subscription, what was read for it and its presses in
+//   flight at once, and an answer that was being read when it was demoted unsubscribes instead of going out.
 
 import AppKit
 import ApplicationServices
@@ -48,6 +51,8 @@ final class HostMenuBar {
     private var observers: [any NSObjectProtocol] = []
     private var log: @MainActor (String) -> Void = { _ in }
     private let ownPID = ProcessInfo.processInfo.processIdentifier
+    /// The connected peer may use the menus now (not View Only), as Glass Act's `agentAccess` says; fails closed.
+    private var peerMayUseMenus: @MainActor () -> Bool = { false }
 
     private struct InFlightPress {
         var id: UInt64
@@ -57,11 +62,14 @@ final class HostMenuBar {
     }
 
     /// Wires the mirror to the session and the Host. Main, once (`DarkoHostExtension.hostDidLaunch`).
+    /// `peerMayUseMenus`: the connected peer isn't View Only now (Glass Act's live verdict).
     func start(controls: any HostControls, darko: DarkoHostSession, locked: Bool,
+               peerMayUseMenus: @escaping @MainActor () -> Bool,
                log: @escaping @MainActor (String) -> Void) {
         self.controls = controls
         self.darko = darko
         self.locked = locked
+        self.peerMayUseMenus = peerMayUseMenus
         self.log = log
 
         mirror.log = { [weak self] line in self?.log(line) }
@@ -125,6 +133,23 @@ final class HostMenuBar {
         mirror.screenLockChanged(locked)
     }
 
+    /// The connected peer was demoted to View Only mid-session: no press of it is made from now on (the one being
+    /// served is refused at its commit), the subscription goes (no more reads, polls or pushes; the next one, if
+    /// it is ever allowed one again, reads afresh in a new version), and every kept read with it. Idempotent.
+    func peerDemotedToViewOnly() {
+        if mirror.subscribed || !inFlight.isEmpty {
+            log("Menu bar: the viewer is now view only; this Mac’s menus are no longer mirrored to it")
+        }
+        stopServing()
+    }
+
+    /// No press made from now on, the subscription gone, every kept read dropped.
+    private func stopServing() {
+        inFlight.removeAll()
+        mirror.unsubscribe()
+        mirror.invalidateCache()
+    }
+
     // MARK: Requests (DarkoHostSession)
 
     /// One `MENUBAR_REQUEST`: the top level (subscribing, or unsubscribing) or one menu's items.
@@ -141,6 +166,11 @@ final class HostMenuBar {
         } else {
             menu = await mirror.fetch(path: request.path.map(Int.init), shownTitle: request.title,
                                       version: request.version)
+        }
+        // Demoted to View Only while it was read: a subscription it made goes again, and nothing read goes out.
+        guard peerMayUseMenus() else {
+            stopServing()
+            return .answer(to: request, status: .notAllowed)
         }
         return Self.tree(menu, token: request.token)
             ?? .answer(to: request, status: Self.wireStatus(menu.status), appPID: menu.appPID, note: menu.note)
@@ -166,8 +196,12 @@ final class HostMenuBar {
         return Self.refusal(outcome, waited: MenuClock.now() - press.arrived)
     }
 
-    /// A changed top level, unasked (token 0).
+    /// A changed top level, unasked (token 0). Never to a View Only peer (the session refuses it too).
     private func push(_ top: MirroredMenu) {
+        guard peerMayUseMenus() else {
+            stopServing()
+            return
+        }
         guard let darko, let tree = Self.tree(top, token: 0) else { return }
         darko.pushMenuBarTop(tree)
     }

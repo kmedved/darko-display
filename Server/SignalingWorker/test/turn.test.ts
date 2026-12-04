@@ -49,6 +49,107 @@ describe("ICE URL filter", () => {
     }
   });
 
+  it("keeps RFC 7064 / 7065 default-port URIs (stun:/turn: → 3478, turns: → 5349), spelled out", () => {
+    for (const [url, canonical] of [
+      ["stun:stun.cloudflare.com", "stun:stun.cloudflare.com:3478"],
+      ["turn:turn.cloudflare.com", "turn:turn.cloudflare.com:3478?transport=udp"],
+      ["turn:turn.cloudflare.com?transport=udp", "turn:turn.cloudflare.com:3478?transport=udp"],
+      ["turn:turn.cloudflare.com?transport=tcp", "turn:turn.cloudflare.com:3478?transport=tcp"],
+      ["turns:turn.cloudflare.com", "turns:turn.cloudflare.com:5349?transport=tcp"],
+      ["turns:turn.cloudflare.com?transport=tcp", "turns:turn.cloudflare.com:5349?transport=tcp"],
+      ["turn:203.0.113.7", "turn:203.0.113.7:3478?transport=udp"],
+    ] as const) {
+      expect(keepIceUrl(url), url).toBe(true);
+      expect(canonicalIceUrl(url), url).toBe(canonical);
+    }
+    for (const u of [
+      "turns:turn.cloudflare.com?transport=udp", // DTLS: not one of DarkoICE's endpoints
+      "stun:stun.cloudflare.com?transport=udp",
+      "turn:turn.cloudflare.com:", // an empty port isn't the default
+      "turn:turn.cloudflare.com:?transport=udp",
+      "stuns:stun.cloudflare.com",
+    ]) {
+      expect(keepIceUrl(u), u).toBe(false);
+    }
+  });
+
+  it("keeps bracketed IPv6 literals, with or without a port or transport", () => {
+    for (const [url, canonical] of [
+      ["turn:[2001:db8::1]:3478?transport=udp", "turn:[2001:db8::1]:3478?transport=udp"],
+      ["turn:[2001:db8::1]:3478?transport=tcp", "turn:[2001:db8::1]:3478?transport=tcp"],
+      ["turn:[2001:db8::1]:3478", "turn:[2001:db8::1]:3478?transport=udp"],
+      ["turn:[2001:db8::1]", "turn:[2001:db8::1]:3478?transport=udp"],
+      ["turn:[2001:db8::1]?transport=tcp", "turn:[2001:db8::1]:3478?transport=tcp"],
+      ["turns:[2001:db8::1]?transport=tcp", "turns:[2001:db8::1]:5349?transport=tcp"],
+      ["turns:[2001:db8::1]", "turns:[2001:db8::1]:5349?transport=tcp"],
+      ["turns:[2001:DB8::1]:443?transport=tcp", "turns:[2001:DB8::1]:443?transport=tcp"],
+      ["turns:[2001:db8::1]:443", "turns:[2001:db8::1]:443?transport=tcp"],
+      ["stun:[2001:db8::1]", "stun:[2001:db8::1]:3478"],
+      ["stun:[::1]:3478", "stun:[::1]:3478"],
+      ["turn:[::ffff:192.0.2.1]", "turn:[::ffff:192.0.2.1]:3478?transport=udp"],
+    ] as const) {
+      expect(keepIceUrl(url), url).toBe(true);
+      expect(canonicalIceUrl(url), url).toBe(canonical);
+    }
+    for (const u of [
+      "turn:[2001:db8::1]:53?transport=udp",
+      "turn:[2001:db8::1]:53",
+      "turn:[2001:db8::1]:80?transport=tcp",
+      "stun:[2001:db8::1]:53",
+      "turns:[2001:db8::1]:3478",
+      "turn:2001:db8::1:3478", // unbracketed IPv6: the port would be ambiguous
+      "turn:2001:db8::1",
+      "turn:[2001:db8::1:3478",
+      "turn:[2001:db8::1]3478",
+      "turn:[192.0.2.1]:3478", // brackets are for IPv6 only
+      "turn:[]:3478",
+    ]) {
+      expect(keepIceUrl(u), u).toBe(false);
+    }
+  });
+
+  it("still drops the :53 / :80 alternates when the port is explicit", () => {
+    for (const u of [
+      "stun:stun.cloudflare.com:53",
+      "turn:turn.cloudflare.com:53",
+      "turn:turn.cloudflare.com:53?transport=udp",
+      "turn:turn.cloudflare.com:53?transport=tcp",
+      "turn:turn.cloudflare.com:80",
+      "turn:turn.cloudflare.com:80?transport=tcp",
+      "turns:turn.cloudflare.com:53?transport=tcp",
+      "turns:turn.cloudflare.com:80?transport=tcp",
+    ]) {
+      expect(canonicalIceUrl(u), u).toBeNull();
+    }
+  });
+
+  it("dedupes default-port URIs against their explicit spelling", () => {
+    const out = normalizeIceServers({
+      iceServers: [
+        {
+          urls: [
+            "stun:stun.cloudflare.com",
+            "stun:stun.cloudflare.com:3478",
+            "turn:turn.cloudflare.com",
+            "turn:turn.cloudflare.com:3478?transport=udp",
+            "turn:turn.cloudflare.com?transport=tcp",
+            "turns:turn.cloudflare.com",
+            "turns:turn.cloudflare.com:5349?transport=tcp",
+            "turn:turn.cloudflare.com:53?transport=udp",
+            "turn:turn.cloudflare.com:80?transport=tcp",
+            "turns:turn.cloudflare.com:443",
+            "turns:[2001:db8::1]?transport=tcp",
+          ],
+          username: "u",
+          credential: "c",
+        },
+      ],
+    });
+    expect(out.iceServers).toEqual([
+      { urls: [...KEPT, "turns:[2001:db8::1]:5349?transport=tcp"], username: "u", credential: "c" },
+    ]);
+  });
+
   it("normalizes default-transport URIs and dedupes them against their explicit spelling", () => {
     const out = normalizeIceServers({
       iceServers: [

@@ -97,4 +97,17 @@ public final class UnlockRateLimiter {
     public func observedUnlock() {
         defaults.removeObject(forKey: Self.consecutiveWrongKey)
     }
+
+    /// `key`'s last `wrongPassword` was no miss after all: the Mac unlocked moments after the Host gave up on it (a
+    /// slow but correct unlock). Its cooldown ends, and it leaves the global run (when still counted there). The
+    /// epoch's one attempt stays used.
+    public func retractWrong(key: String) {
+        cooldownUntil[HostFingerprint.canonical(key)] = nil
+        let run = consecutiveWrong
+        if run > 1 {
+            defaults.set(run - 1, forKey: Self.consecutiveWrongKey)
+        } else {
+            defaults.removeObject(forKey: Self.consecutiveWrongKey)
+        }
+    }
 }

@@ -2,7 +2,8 @@
 // injected renderer side in place of the PiP layer's. The copy is the canvas's pixels exactly, tagged sRGB and shown
 // at once, on a strictly increasing clock; its pool stays at three buffers; the Mac's cursor lands where it is; a
 // renderer that isn't taking frames gets none; a new grid starts afresh; and App Lock's gate holds synchronously —
-// past the lease's deadline every push is refused and the PiP window erased, once.
+// past the lease's deadline every push is refused and the PiP window erased, once. The `async` erase returns only once
+// the renderer's removing flush has finished (a gated flush in place of the renderer's).
 import CoreMedia
 import CoreVideo
 @testable import DarkoDisplay
@@ -10,6 +11,7 @@ import DarkoCore
 import Foundation
 import GlassActCore
 import IOSurface
+import os
 import Testing
 
 @Suite("Picture in Picture frames")
@@ -214,6 +216,64 @@ struct PiPFrameFeederTests {
         #expect(feeder.push(surface) == .enqueued)
     }
 
+    @Test("The async erase returns only once the renderer has taken the image away")
+    func asyncEraseWaitsForTheRenderer() async {
+        let sink = FeederSink()
+        let gate = RemovalGate()
+        sink.removals = gate
+        let feeder = sink.feeder()
+        #expect(feeder.push(Self.solid(width: 16, height: 16)) == .enqueued)
+        feeder.setLocked(true)
+
+        let erasing = Task {
+            await feeder.flushAndRemoveImage()
+            gate.log.record("returned")
+        }
+        // The flush reached the renderer (under the feeder's lock) and the erase waits on it.
+        await gate.waitUntilIssued(1)
+        #expect(sink.flushes == [true])
+        for _ in 0..<20 { await Task.yield() }
+        #expect(gate.log.events.isEmpty, "returned while the renderer still shows the image")
+        #expect(feeder.push(Self.solid(width: 16, height: 16)) == .refused)
+
+        gate.open()
+        await erasing.value
+        #expect(gate.log.events == ["removed 1", "returned"])
+        #expect(sink.samples.count == 1, "nothing landed after the erase")
+    }
+
+    @Test("The plain erase doesn't wait: it flushes under the lock and leaves the renderer to it")
+    func syncEraseDoesNotWait() async {
+        let sink = FeederSink()
+        let gate = RemovalGate()
+        sink.removals = gate
+        let feeder = sink.feeder()
+        let erase: (PiPFrameFeeder) -> Void = { $0.flushAndRemoveImage() } // the sync form, as App Lock's lock calls it
+        erase(feeder)
+        #expect(sink.flushes == [true])
+        #expect(gate.issued == 1)
+        #expect(gate.log.events.isEmpty, "the renderer is still at it")
+        gate.open()
+        await gate.waitUntilRemoved(1)
+        #expect(gate.log.events == ["removed 1"])
+    }
+
+    @Test("PiP background pump timer runs on its background queue without tripping Swift 6 MainActor isolation")
+    @MainActor
+    func backgroundPumpTimerRunsOffMainThread() async {
+        let queue = DispatchQueue(label: "darko.tests.pip.pump")
+        let signal = TestSignal()
+        let onMain = OSAllocatedUnfairLock(initialState: true)
+        let timer = PiPQueueBox.makeBackgroundPumpTimer(queue: queue, fps: 120) {
+            onMain.withLock { $0 = Thread.isMainThread }
+            signal.fire()
+        }
+        timer.resume()
+        await signal.wait()
+        timer.cancel()
+        #expect(!onMain.withLock { $0 })
+    }
+
     // MARK: Helpers
 
     /// A BGRA surface, each pixel from `pixel(x, y)` as (B, G, R, A).
@@ -272,6 +332,8 @@ final class FeederSink: @unchecked Sendable {
     var result = PiPEnqueueResult.enqueued
     /// How many of the latest samples the "renderer" holds on to.
     var keep = Int.max
+    /// Set: each removing flush is still taking the image away until the test opens the gate. Nil: done at once.
+    var removals: RemovalGate?
     private(set) var samples: [CMSampleBuffer] = []
     private(set) var times: [CMTime] = []
     private(set) var surfaceIDs = Set<IOSurfaceID>()
@@ -279,7 +341,12 @@ final class FeederSink: @unchecked Sendable {
 
     func feeder(now: @escaping () -> Date = Date.init) -> PiPFrameFeeder {
         PiPFrameFeeder(enqueue: { [self] in enqueue($0) }, isReady: { [self] in ready },
-                       flush: { [self] in flushes.append($0) }, now: now)
+                       flush: { [self] in flush(removingImage: $0) }, now: now)
+    }
+
+    private func flush(removingImage: Bool) -> Task<Void, Never>? {
+        flushes.append(removingImage)
+        return removingImage ? removals?.issue() : nil
     }
 
     private func enqueue(_ sample: sending CMSampleBuffer) -> PiPEnqueueResult {
@@ -299,4 +366,91 @@ final class FeederSink: @unchecked Sendable {
 final class TestClock: @unchecked Sendable {
     var now = Date(timeIntervalSinceReferenceDate: 800_000_000)
     func advance(_ seconds: TimeInterval) { now = now.addingTimeInterval(seconds) }
+}
+
+/// What happened, in order, from any thread.
+final class EventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [String] = []
+
+    var events: [String] { lock.withLock { list } }
+
+    func record(_ event: String) { lock.withLock { list.append(event) } }
+}
+
+/// A one-shot signal a test waits on, fired from any thread; a wait after the fire returns at once.
+final class TestSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    var hasFired: Bool { lock.withLock { fired } }
+
+    func fire() {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            fired = true
+            defer { self.waiting = [] }
+            return self.waiting
+        }
+        for c in waiting { c.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let now = lock.withLock { () -> Bool in
+                if fired { return true }
+                waiting.append(c)
+                return false
+            }
+            if now { c.resume() }
+        }
+    }
+}
+
+/// The renderer's removing flushes, held: each one issued is still taking the image away until the test opens the
+/// gate, then logs "removed n" (n counting from 1) as it finishes. A test can wait for the n-th to be issued or done.
+final class RemovalGate: @unchecked Sendable {
+    let log: EventLog
+    private let opened = TestSignal()
+    private let lock = NSLock()
+    private var count = 0
+    private var issuedSignals: [Int: TestSignal] = [:]
+    private var removedSignals: [Int: TestSignal] = [:]
+
+    init(log: EventLog = EventLog()) { self.log = log }
+
+    /// How many removing flushes were issued.
+    var issued: Int { lock.withLock { count } }
+
+    /// The sink's side: one removing flush; the task ends once the gate is open and it has logged.
+    func issue() -> Task<Void, Never> {
+        let (n, issuedNow, removed) = lock.withLock { () -> (Int, TestSignal, TestSignal) in
+            count += 1
+            return (count, Self.signal(count, in: &issuedSignals), Self.signal(count, in: &removedSignals))
+        }
+        issuedNow.fire()
+        return Task { [opened, log] in
+            await opened.wait()
+            log.record("removed \(n)")
+            removed.fire()
+        }
+    }
+
+    /// Every removing flush held finishes, and any issued later finishes at once.
+    func open() { opened.fire() }
+
+    func waitUntilIssued(_ n: Int) async {
+        await lock.withLock { Self.signal(n, in: &issuedSignals) }.wait()
+    }
+
+    func waitUntilRemoved(_ n: Int) async {
+        await lock.withLock { Self.signal(n, in: &removedSignals) }.wait()
+    }
+
+    private static func signal(_ n: Int, in signals: inout [Int: TestSignal]) -> TestSignal {
+        if let s = signals[n] { return s }
+        let s = TestSignal()
+        signals[n] = s
+        return s
+    }
 }

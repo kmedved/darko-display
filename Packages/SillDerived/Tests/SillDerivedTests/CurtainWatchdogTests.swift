@@ -19,6 +19,10 @@ final class WatchdogRecorder: @unchecked Sendable {
     private var _launches: [[String]] = []
     private var _lines: [String] = []
     private var _flushes = 0
+    private var _locks: [Double] = []
+    /// Every call, in order: "lock", "log", "exit", for the lock-before-exit order.
+    private var _calls: [String] = []
+    var lockShows = true
 
     var now: Double {
         get { lock.withLock { _now } }
@@ -32,6 +36,8 @@ final class WatchdogRecorder: @unchecked Sendable {
     var launches: [[String]] { lock.withLock { _launches } }
     var lines: [String] { lock.withLock { _lines } }
     var flushes: Int { lock.withLock { _flushes } }
+    var locks: [Double] { lock.withLock { _locks } }
+    var calls: [String] { lock.withLock { _calls } }
 
     let recordURL: URL = FileManager.default.temporaryDirectory
         .appendingPathComponent("darko-curtain-watchdog-\(UUID().uuidString)", isDirectory: true)
@@ -40,12 +46,14 @@ final class WatchdogRecorder: @unchecked Sendable {
     func hooks(backupExitDelay: Double = 3600) -> CurtainWatchdog.Hooks {
         CurtainWatchdog.Hooks(now: { [self] in now },
                               wallClock: { [self] in wall },
-                              hardExit: { [self] code in lock.withLock { _exits.append(code) } },
+                              hardExit: { [self] code in lock.withLock { _exits.append(code); _calls.append("exit") } },
                               launch: { [self] command in lock.withLock { _launches.append(command) } },
                               recordURL: recordURL,
                               backupExitDelay: backupExitDelay,
-                              log: { [self] line in lock.withLock { _lines.append(line) } },
-                              flush: { [self] in lock.withLock { _flushes += 1 } })
+                              log: { [self] line in lock.withLock { _lines.append(line); _calls.append("log") } },
+                              flush: { [self] in lock.withLock { _flushes += 1 } },
+                              // A stand-in: this Mac is never locked by a test.
+                              lock: { [self] wait in lock.withLock { _locks.append(wait); _calls.append("lock") }; return lockShows })
     }
 
     func cleanUp() {
@@ -77,6 +85,50 @@ struct CurtainWatchdogTests {
         #expect(r.flushes == 1)
         #expect(r.launches == [["/usr/bin/open", "-n", "-g", bundle]])
         #expect(CurtainWatchdog.lastReopen(at: r.recordURL) == r.wall)
+    }
+
+    @Test("Lock This Mac When the Curtain Lifts: the end locks first, then exits (F3/F4: never an unlocked Mac)")
+    func locksBeforeExit() {
+        let r = WatchdogRecorder()
+        defer { r.cleanUp() }
+        let dog = CurtainWatchdog(mode: .real(bundlePath: bundle), hooks: r.hooks(backupExitDelay: 2))
+        dog.arm(timer: false, locksOnEnd: true)
+        #expect(dog.locksOnEnd)
+        r.now += 10
+        #expect(dog.check())
+        #expect(r.locks == [0.9], "waited at most lockWait (under half the backup exit)")
+        #expect(r.calls.first == "lock" && r.calls.last == "exit")
+        #expect(r.lines == [CurtainPolicy.Words.watchdog, CurtainPolicy.Words.watchdogLocked])
+        #expect(r.exits.first == 70)
+
+        // Not shown in time: said so, and the end comes all the same.
+        let notShown = WatchdogRecorder()
+        defer { notShown.cleanUp() }
+        notShown.lockShows = false
+        let late = CurtainWatchdog(mode: .real(bundlePath: bundle), hooks: notShown.hooks())
+        late.arm(timer: false, locksOnEnd: true)
+        notShown.now += 10
+        #expect(late.check())
+        #expect(notShown.lines.last == CurtainPolicy.Words.watchdogLockFailed && notShown.exits == [70])
+
+        // The setting off (or turned off while up): no lock.
+        let off = WatchdogRecorder()
+        defer { off.cleanUp() }
+        let plain = CurtainWatchdog(mode: .real(bundlePath: bundle), hooks: off.hooks())
+        plain.arm(timer: false, locksOnEnd: true)
+        plain.setLocksOnEnd(false)
+        off.now += 10
+        #expect(plain.check())
+        #expect(off.locks.isEmpty && off.exits == [70] && off.lines == [CurtainPolicy.Words.watchdog])
+
+        // A dry run never locks.
+        let dry = WatchdogRecorder()
+        defer { dry.cleanUp() }
+        let dryDog = CurtainWatchdog(mode: .dry, hooks: dry.hooks())
+        dryDog.arm(timer: false, locksOnEnd: true)
+        dry.now += 10
+        #expect(dryDog.check())
+        #expect(dry.locks.isEmpty && dry.exits.isEmpty)
     }
 
     @Test("Reopens at most once in 600 s; the end still comes")

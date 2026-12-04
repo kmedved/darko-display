@@ -94,8 +94,11 @@ public enum SignalingMessage: Equatable, Sendable {
         public var ts: Int64
         /// Base64 X9.62 DER signature.
         public var sig: String
-        /// ≤ 64 characters; what the Host's list calls the device.
+        /// ≤ 64 UTF-8 bytes (`maxDeviceBytes`); what the Host's list calls the device.
         public var dev: String
+
+        /// The Worker's `hello.dev` limit, in UTF-8 bytes (src/core.ts `LIMITS.maxDev`).
+        public static let maxDeviceBytes = 64
 
         public init(role: RelayRole, nonce: String, pub: String, ts: Int64, sig: String, dev: String) {
             self.role = role
@@ -106,13 +109,26 @@ public enum SignalingMessage: Equatable, Sendable {
             self.dev = dev
         }
 
-        /// Signs a hello for `room` with `signer` (`dev` is cut to the Worker's 64 characters).
+        /// Signs a hello for `room` with `signer` (`dev` is cut to the Worker's 64 bytes: `deviceField`).
         public static func signed(role: RelayRole, room: String, nonce: String, timestampMS: Int64,
                                   signer: any RelaySigning, deviceName: String) throws -> Hello {
             let der = try signer.sign(RelayAuthMessage.payload(role: role, room: room, nonce: nonce,
                                                                timestampMS: timestampMS))
             return Hello(role: role, nonce: nonce, pub: signer.publicKeyX963.base64EncodedString(), ts: timestampMS,
-                         sig: der.base64EncodedString(), dev: String(deviceName.prefix(64)))
+                         sig: der.base64EncodedString(), dev: deviceField(deviceName))
+        }
+
+        /// `name` cut to whole Characters within `maxDeviceBytes` of UTF-8, as the Worker counts it: a name of
+        /// emoji or accented letters that is 64 Characters long can be several times that many bytes.
+        public static func deviceField(_ name: String) -> String {
+            var field = ""
+            var bytes = 0
+            for character in name {
+                bytes += character.utf8.count
+                guard bytes <= maxDeviceBytes else { break }
+                field.append(character)
+            }
+            return field
         }
     }
 

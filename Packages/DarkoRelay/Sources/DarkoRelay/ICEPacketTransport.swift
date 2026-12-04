@@ -6,8 +6,13 @@
 // can never deadlock, and it is never called from inside a callback. ICE negotiation events (`onLocalCandidate`,
 // `onStateChange`) fire on `eventQueue`; the packet path's callbacks fire on the queue passed to `start(on:)`.
 //
+// The packet path's four callbacks live under `lock`: the owner sets them around `start(on:)` and `cancel()` clears
+// them, from any thread, while the packet queue reads them. A setter releases the closure it replaces only after
+// unlocking (it may hold the last reference to an owner whose deinit calls back in here).
+//
 // Hot path: the receive ring is drained in batches into 64 preallocated 1500-byte slots — no allocation, ARC
-// traffic or locking per packet. `send` copies into DarkoICE's 128-slot drop-oldest transmit ring and never blocks.
+// traffic or locking per packet (the callbacks are read once per drain). `send` copies into DarkoICE's 128-slot
+// drop-oldest transmit ring and never blocks.
 import DarkoICEC
 public import Dispatch
 import Foundation
@@ -111,10 +116,22 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     public let maxPacket: Int
     public var pathInfo: PacketPathInfo { lock.withLock { pathInfoValue } }
     public var peerDescription: String { lock.withLock { peerDescriptionValue } }
-    public var onPacket: ((_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int, _ nowUS: UInt64) -> Void)?
-    public var onDrainComplete: ((_ nowUS: UInt64) -> Void)?
-    public var onPathChange: ((PacketPathInfo) -> Void)?
-    public var onFailure: ((_ reason: String) -> Void)?
+    public var onPacket: ((_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int, _ nowUS: UInt64) -> Void)? {
+        get { lock.withLock { packetCallbacks.packet } }
+        set { replacePacketCallbacks { $0.packet = newValue } }
+    }
+    public var onDrainComplete: ((_ nowUS: UInt64) -> Void)? {
+        get { lock.withLock { packetCallbacks.drainComplete } }
+        set { replacePacketCallbacks { $0.drainComplete = newValue } }
+    }
+    public var onPathChange: ((PacketPathInfo) -> Void)? {
+        get { lock.withLock { packetCallbacks.pathChange } }
+        set { replacePacketCallbacks { $0.pathChange = newValue } }
+    }
+    public var onFailure: ((_ reason: String) -> Void)? {
+        get { lock.withLock { packetCallbacks.failure } }
+        set { replacePacketCallbacks { $0.failure = newValue } }
+    }
 
     // MARK: ICE negotiation (on `eventQueue`)
 
@@ -142,7 +159,16 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     private let rxLengths: UnsafeMutablePointer<UInt16>
     private let closed = DispatchGroup()
 
+    /// The `PacketTransport` callbacks (under `lock`).
+    private struct PacketCallbacks {
+        var packet: ((_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int, _ nowUS: UInt64) -> Void)?
+        var drainComplete: ((_ nowUS: UInt64) -> Void)?
+        var pathChange: ((PacketPathInfo) -> Void)?
+        var failure: ((_ reason: String) -> Void)?
+    }
+
     private let lock = NSLock()
+    private var packetCallbacks = PacketCallbacks()
     /// `cancelled`, readable per packet for the cost of an unfair lock: a cancel from inside `onPacket` stops the
     /// rest of that batch.
     private let cancelFlag = OSAllocatedUnfairLock(initialState: false)
@@ -305,10 +331,16 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     }
 
     private func releasePacketCallbacks() {
-        onPacket = nil
-        onDrainComplete = nil
-        onPathChange = nil
-        onFailure = nil
+        replacePacketCallbacks { $0 = PacketCallbacks() }
+    }
+
+    /// Changes the callbacks under `lock`; the closures replaced are released only once it is unlocked.
+    private func replacePacketCallbacks(_ change: (inout PacketCallbacks) -> Void) {
+        _ = lock.withLock { () -> PacketCallbacks in
+            let replaced = packetCallbacks
+            change(&packetCallbacks)
+            return replaced
+        }
     }
 
     private static func close(handle: darko_ice_t, bridge: Bridge, group: DispatchGroup, linger: Double) {
@@ -324,6 +356,8 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     /// Moves every queued datagram to `onPacket`, one batch of up to 64 at a time, until the ring is empty (which
     /// re-arms `on_readable`).
     private func drain() {
+        // Read once per drain, not per packet. A cancel mid-drain is caught by `cancelFlag`: nothing fires after it.
+        let callbacks = lock.withLock { packetCallbacks }
         while !cancelFlag.withLock({ $0 }) {
             let n = darko_ice_recv_batch(handle, rxBuffer, Self.batchSlots * Self.slotBytes, rxLengths, Self.batchSlots)
             if n == 0 { return }
@@ -332,10 +366,11 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
             for i in 0..<n {
                 guard !cancelFlag.withLock({ $0 }) else { return } // cancelled from inside onPacket
                 let count = Int(rxLengths[i])
-                onPacket?(rxBuffer + offset, count, nowUS)
+                callbacks.packet?(rxBuffer + offset, count, nowUS)
                 offset += count
             }
-            onDrainComplete?(nowUS)
+            guard !cancelFlag.withLock({ $0 }) else { return } // cancelled from inside the batch's last onPacket
+            callbacks.drainComplete?(nowUS)
         }
     }
 

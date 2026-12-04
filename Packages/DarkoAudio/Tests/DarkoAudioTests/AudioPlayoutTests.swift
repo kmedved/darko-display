@@ -14,6 +14,10 @@
 // - Sill's numbers are checked with `PictureLead.arrival` (Sill's frames were timed at arrival). New
 //   checks cover the default `PictureLead.presented` (frames timed when Glass Act presented them: half a
 //   refresh), by hand and on the simulated clock with presented frame times.
+// - Rule 3's window is trusted from 5 frames, followed at once from 30, and its lag held within 0–600 ms
+//   (AudioPlayout's header): the hand check's late frames are 30, the lead's live model takes 5 frames,
+//   a picture a second late is followed to the 600 ms bound (one half a second late is followed all the
+//   way), and the clock stepped back a second drops the second in one jump or two.
 //
 // The original's summary: a Host makes the sound's packets (stamps on its own clock, which can drift and
 // step; pauses that start a new segment; packets it skips; a new epoch) and the picture's frames; a link
@@ -605,9 +609,9 @@ struct AudioPlayoutHandTests {
         let lag = pic.pictureLag(now: 10.5) ?? .nan
         check(abs(lag - (0.030 - 0.020 + 1.5 / 60 + 0.004)) < 1e-9, "the picture's lag: median 30 − floor 20 + 25 + 4 = \(ms(lag))")
         check(abs(pic.delay(now: 10.5, lag: lag) - pic.need(now: 10.5)) < 1e-12, "the need decides while it is the larger")
-        for k in 0..<5 { let a = 12.1 + Double(k) * 0.1; pic.frame(stamp: a - 0.300, arrival: a) }
+        for k in 0..<AudioPlayout.pictureDense { let a = 12.1 + Double(k) * 0.4 / Double(AudioPlayout.pictureDense - 1); pic.frame(stamp: a - 0.300, arrival: a) }
         let late = pic.pictureLag(now: 12.5) ?? .nan
-        check(abs(late - (0.300 - 0.020 + 1.5 / 60 + 0.004)) < 1e-9, "frames 300 ms late: the median follows them: \(ms(late))")
+        check(abs(late - (0.300 - 0.020 + 1.5 / 60 + 0.004)) < 1e-9, "a full window of frames 300 ms late: the median follows them at once: \(ms(late))")
         check(abs(pic.delay(now: 12.5, lag: late) - (late + 1.0 / 60)) < 1e-12, "the guard decides: the picture's lag + one frame")
         let still = pic.pictureLag(now: 20.0) ?? .nan
         check(abs(still - late) < 1e-9, "no frame for 9 s (a still window): the lag keeps its last value")
@@ -776,7 +780,10 @@ struct AudioPlayoutScenarioTests {
             if by > 0 {
                 check(r.jumpsMade.first?.cause == .step && abs(r.jumpsMade.first?.by ?? 1) < 0.005, "…forward: a clock step's jump of nothing (\(reported))")
             } else {
-                check((r.jumpsMade.first?.by ?? 0) < -0.5 && r.jumpsMade.contains { $0.cause == .step }, "…back: the second dropped, then the clock step (\(reported))")
+                // The frames' lag reads a second more until rule 13 restarts the windows, and the guard holds it
+                // at its 600 ms bound: the clock step's jump can fall within the drop's, one jump for both.
+                check((r.jumpsMade.first?.by ?? 0) < -0.5 && r.jumpsMade.allSatisfy { $0.cause == .error || $0.cause == .step },
+                      "…back: the second dropped, with the clock step (\(reported))")
             }
         }
     }
@@ -922,15 +929,25 @@ struct AudioPlayoutScenarioTests {
         check(Set(lags.map { Int(($0 * 1e6).rounded()) }).count == 1, "…the lag keeps its last value")
     }
 
-    @Test("A picture a second late: the guard decides, and the sound never leads it.")
+    @Test("A picture a second late: the guard follows it to its 600 ms bound; half a second late, all the way. The sound never leads the picture as the model holds it.")
     func scenario882() {
         var w = World()
         w.videoTransit = { _ in 1.0 }
         let r = simulate(w)
         noViolations(r, "a picture a second late")
         let d = r.seconds.last!.s
-        check(d.delay > 1.0 && (d.lag ?? 0) > 0.9, "…the delay follows the picture (\(ms(d.delay)))")
+        let bound = AudioPlayout.pictureBounds.upperBound
+        check(abs((d.lag ?? 0) - bound) < 1e-12 && abs(d.delay - (bound + 1.0 / 60)) < 1e-9,
+              "…the delay follows the picture to the bound: lag \(ms(d.lag ?? 0)), delay \(ms(d.delay))")
         check(r.packets.suffix(100).allSatisfy { $0.decision.ear - $0.decision.picture >= 1.0 / 60 - 0.0002 },
+              "…the sound a frame behind it")
+        var half = World()
+        half.videoTransit = { _ in 0.5 }
+        let rh = simulate(half)
+        noViolations(rh, "a picture half a second late")
+        let dh = rh.seconds.last!.s
+        check(dh.delay > 0.5 && (dh.lag ?? 0) > 0.45 && (dh.lag ?? 1) < bound, "…within the bound the delay follows the picture (\(ms(dh.delay)))")
+        check(rh.packets.suffix(100).allSatisfy { $0.decision.ear - $0.decision.picture >= 1.0 / 60 - 0.0002 },
               "…the sound a frame behind it")
     }
 
@@ -1266,7 +1283,7 @@ struct AudioPlayoutLeadTests {
         _ = live.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         live.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
         _ = live.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)
-        live.frame(stamp: 10.0 - 0.030, arrival: 10.0)
+        for k in 0..<AudioPlayout.pictureMinFrames { let a = 10.0 + Double(k) * 0.01; live.frame(stamp: a - 0.030, arrival: a) }
         let before = live.pictureLag(now: 10.1) ?? .nan
         live.pictureLead = .arrival
         let after = live.pictureLag(now: 10.1) ?? .nan
@@ -1317,7 +1334,8 @@ struct AudioPlayoutLeadTests {
         let r = simulate(w)
         noViolations(r, "presented frames a second late")
         let d = r.seconds.last?.s
-        check((d?.delay ?? 0) > 1.0, "…the delay follows the picture (\(ms(d?.delay ?? 0)))")
+        let bound = AudioPlayout.pictureBounds.upperBound
+        check(abs((d?.delay ?? 0) - (bound + 1.0 / 60)) < 1e-9, "…the delay follows the picture to its bound (\(ms(d?.delay ?? 0)))")
         check(r.packets.suffix(100).allSatisfy { $0.decision.ear - $0.decision.picture >= 1.0 / 60 - 0.0002 }, "…the sound a frame behind it")
     }
 }

@@ -54,6 +54,16 @@ final class LeaseSim {
     var heartbeating = true
     /// The Viewer echoes every lease it receives (`INPUT_LEASE_ACK`).
     var echoLeases = true
+    /// The session's static-desktop checkpoint: closed, the second lease since the pause with nothing waiting to be
+    /// presented counts as a presented surface (`DarkoViewerSession.leaseArrived`).
+    var checkpointOnSecondLease = false
+    /// Extra one-way delay for what is sent while set (a jitter spike); FIFO still holds.
+    var extraToViewerUS: UInt64 = 0
+    var extraToHostUS: UInt64 = 0
+    /// What the Viewer received in one tick is one delivery.
+    private(set) var deliveries: [(at: UInt64, leases: Int)] = []
+    private var leasesSinceClose = 0
+    private var resyncDue = false
 
     private var toViewer: [(at: UInt64, msg: ToViewer)] = []
     private var toHost: [(at: UInt64, msg: ToHost)] = []
@@ -84,13 +94,19 @@ final class LeaseSim {
     var macInputs: [MacInput] { injected.map(\.input) }
     var resumes: Int { resumedAt.count }
 
-    init(startMs: Int64 = -1000, rttUS: UInt64 = 20_000) {
+    /// `deferResync`: the session's way, the resync goes out once the tick's delivery has all been applied
+    /// (`onResyncReady`, `sendReadyResync`); otherwise the moment it is due.
+    init(startMs: Int64 = -1000, rttUS: UInt64 = 20_000, jitterUS: UInt64 = 0, deferResync: Bool = false) {
         nowUS = ms(startMs)
         oneWayUS = rttUS / 2
         nextHeartbeatUS = ms(startMs)
         host = HostInputLeaseGate()
-        host.updateLinkEstimate(rttUS: rttUS, jitterUS: 0)
-        viewer.onPaused = { [unowned self] in self.pauses.append($0) }
+        host.updateLinkEstimate(rttUS: rttUS, jitterUS: jitterUS)
+        viewer.onPaused = { [unowned self] in
+            self.pauses.append($0)
+            self.leasesSinceClose = 0
+        }
+        if deferResync { viewer.onResyncReady = { [unowned self] in self.resyncDue = true } }
         viewer.onResumed = { [unowned self] in self.resumedAt.append(self.nowUS) }
         viewer.onNeedsResync = { [unowned self] in
             self.resyncsSent.append($0)
@@ -151,12 +167,20 @@ final class LeaseSim {
         while nowUS < target {
             nowUS += 1000
             if heartbeating, nowUS >= nextHeartbeatUS { heartbeat() }
+            var leasesDelivered = 0
             while let first = toViewer.first, first.at <= nowUS {
                 toViewer.removeFirst()
                 switch first.msg {
                 case let .lease(lease):
+                    leasesDelivered += 1
                     if echoLeases { sendToHost(.leaseAck(DarkoInputLeaseAck(echoing: lease))) }
                     viewer.receiveLease(lease, nowUS: nowUS)
+                    if checkpointOnSecondLease, !viewer.isOpen, viewer.awaitingHostConfirmation == nil {
+                        leasesSinceClose += 1
+                        if leasesSinceClose >= 2, presents.isEmpty {
+                            viewer.noteSurfacePresented(seq: max(viewer.lastPresentedSeq, 1), nowUS: nowUS)
+                        }
+                    }
                 case let .surface(seq): presents.append((nowUS + presentDelayUS, seq))
                 case let .resyncAck(ack): viewer.receiveResyncAck(ack, nowUS: nowUS)
                 }
@@ -178,9 +202,15 @@ final class LeaseSim {
                     if host.noteLeaseAck(ack, nowUS: nowUS) { leaseAcksValid += 1 }
                 }
             }
+            if leasesDelivered > 0 { deliveries.append((nowUS, leasesDelivered)) }
             while let first = presents.first, first.at <= nowUS {
                 presents.removeFirst()
                 viewer.noteSurfacePresented(seq: first.seq, nowUS: nowUS)
+            }
+            // The end of this tick's delivery (the session's engine-queue → main barrier).
+            if resyncDue {
+                resyncDue = false
+                viewer.sendReadyResync(nowUS: nowUS)
             }
             viewer.pollExpiry(nowUS: nowUS)
         }
@@ -226,11 +256,13 @@ final class LeaseSim {
     }
 
     private func sendToViewer(_ msg: ToViewer) {
-        toViewer.append((arrival(sentAt: nowUS, blackout: blackoutToViewer, after: toViewer.last?.at), msg))
+        let at = arrival(sentAt: nowUS, blackout: blackoutToViewer, after: toViewer.last?.at)
+        toViewer.append((max(at, nowUS + oneWayUS + extraToViewerUS), msg))
     }
 
     private func sendToHost(_ msg: ToHost) {
-        toHost.append((arrival(sentAt: nowUS, blackout: blackoutToHost, after: toHost.last?.at), msg))
+        let at = arrival(sentAt: nowUS, blackout: blackoutToHost, after: toHost.last?.at)
+        toHost.append((max(at, nowUS + oneWayUS + extraToHostUS), msg))
     }
 }
 
@@ -358,29 +390,45 @@ struct InputLeaseTests {
         #expect(HostInputLeaseGate.maxAgeMs(rttUS: 20_000, jitterUS: 5_000, heartbeatMs: 125) == 350) // 345
         #expect(HostInputLeaseGate.maxAgeMs(rttUS: 100_000, jitterUS: 10_000, heartbeatMs: 125) == 510)
         #expect(HostInputLeaseGate.maxAgeMs(rttUS: 100_001, jitterUS: 0, heartbeatMs: 125) == 501) // rounded up
-        #expect(HostInputLeaseGate.maxAgeMs(rttUS: 300_000, jitterUS: 0, heartbeatMs: 125) == 800)
-        #expect(HostInputLeaseGate.maxAgeMs(rttUS: .max, jitterUS: .max, heartbeatMs: 1000) == 800)
+        // A link whose own (base) round trip needs more than 800 ms raises the ceiling, up to the wire's 2000 ms.
+        #expect(HostInputLeaseGate.maxAgeMs(rttUS: 300_000, jitterUS: 0, heartbeatMs: 125) == 900)
+        #expect(HostInputLeaseGate.maxAgeMs(rttUS: 900_000, jitterUS: 0, heartbeatMs: 125) == 2000) // 2100
+        #expect(HostInputLeaseGate.maxAgeCeilingMs(rttUS: 300_000, jitterUS: 0, heartbeatMs: 125) == 900)
+        #expect(HostInputLeaseGate.maxAgeCeilingMs(rttUS: 0, jitterUS: 0, heartbeatMs: 125) == 800)
+        // Jitter (the smoothed RTT's excess over the minimum: a blackout's, a spike's) never raises the ceiling.
+        #expect(HostInputLeaseGate.maxAgeMs(rttUS: 400_000, jitterUS: 380_000, heartbeatMs: 125) == 800)
+        #expect(HostInputLeaseGate.maxAgeCeilingMs(rttUS: 400_000, jitterUS: 380_000, heartbeatMs: 125) == 800)
+        #expect(!HostInputLeaseGate.linkExceedsMaxAgeCeiling(rttUS: 900_000, jitterUS: 0, heartbeatMs: 125))
+        #expect(!HostInputLeaseGate.linkExceedsMaxAgeCeiling(rttUS: 1_800_000, jitterUS: 0, heartbeatMs: 125))
+        #expect(HostInputLeaseGate.linkExceedsMaxAgeCeiling(rttUS: 1_900_000, jitterUS: 0, heartbeatMs: 125))
+        #expect(!HostInputLeaseGate.linkExceedsMaxAgeCeiling(rttUS: 1_900_000, jitterUS: 1_890_000, heartbeatMs: 125))
+        // A bad estimate: the base is unknown (jitter as large as the RTT), so only the heartbeat sets the ceiling.
+        #expect(HostInputLeaseGate.maxAgeMs(rttUS: .max, jitterUS: .max, heartbeatMs: 125) == 800)
+        #expect(HostInputLeaseGate.maxAgeMs(rttUS: .max, jitterUS: .max, heartbeatMs: 1000) == 2000)
+        #expect(HostInputLeaseGate.highLatencyMaxAgeCeilingMs == DarkoInputLease.maxAgeRange.upperBound)
         #expect(HostInputLeaseGate(heartbeatMs: 10).heartbeatMs == 50)
 
-        // Each token keeps the limit it was issued with.
+        // Each token keeps the limit it was issued with; a stamp is admitted for that plus the transit headroom.
+        #expect(HostInputLeaseGate.transitHeadroomMs == 250)
         var gate = HostInputLeaseGate()
         let t0 = ms(0)
         let short = gate.issueLease(nowUS: t0)
-        #expect(short.maxAgeMs == 350 && short.heartbeatMs == 125)
-        gate.updateLinkEstimate(rttUS: 400_000, jitterUS: 0)
+        #expect(short.maxAgeMs == 350 && short.heartbeatMs == 125 && gate.admissionLimitMs == 600)
+        gate.updateLinkEstimate(rttUS: 400_000, jitterUS: 380_000)
         let long = gate.issueLease(nowUS: t0)
-        #expect(long.maxAgeMs == 800 && gate.maxAgeMs == 800)
+        #expect(long.maxAgeMs == 800 && gate.maxAgeMs == 800 && gate.admissionLimitMs == 1050)
+        #expect(!gate.linkTooSlowForLease)
         #expect(gate.acceptResync(DarkoInputResync(generation: 1, token: long.token, surfacePresentedSeq: 1),
                                   nowUS: t0).isAccepted)
         gate.stageStamp(DarkoInputStamp(generation: 1, token: short.token))
-        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 500_000).dropReason == .expired)
+        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 600_001).dropReason == .expired)
         gate.stageStamp(DarkoInputStamp(generation: 1, token: long.token))
-        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 500_000) == .allow)
-        // Exactly at the limit is still young; a microsecond past it is not.
+        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 600_001) == .allow)
+        // Exactly at the admission limit is still young; a microsecond past it is not.
         gate.stageStamp(DarkoInputStamp(generation: 1, token: long.token))
-        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 800_000) == .allow)
+        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 1_050_000) == .allow)
         gate.stageStamp(DarkoInputStamp(generation: 1, token: long.token))
-        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 800_001).dropReason == .expired)
+        #expect(gate.evaluateInput(kind: 1, x: 0, y: 0, a: 0, b: 0, nowUS: t0 + 1_050_001).dropReason == .expired)
     }
 
     // MARK: Astra's 3-second blackout
@@ -730,8 +778,9 @@ struct InputLeaseTests {
     // MARK: Menu press freshness (MENUBAR_INVOKE's stamp)
 
     /// `isLeaseFresh` is the INPUT gate's own token rule, read-only: not before the first resync, only the current
-    /// generation (u32 on the menu wire; past u16 or 0 never), a token still remembered, within its age limit from
-    /// issue by the Host's clock. It changes nothing: no echo noted, nothing released.
+    /// generation (u32 on the menu wire; past u16 or 0 never), a token still remembered, within its admission limit
+    /// (age limit + transit headroom) from issue by the Host's clock. It changes nothing: no echo noted, nothing
+    /// released.
     @Test func leaseFreshnessForMenuPresses() throws {
         var gate = HostInputLeaseGate(heartbeatMs: 125)
         let t0 = ms(0)
@@ -744,8 +793,10 @@ struct InputLeaseTests {
 
         #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + 1000))
         #expect(gate.isLeaseFresh(generation: 1, token: first.token, nowUS: t0 + 1000), "an older, still-young token")
-        #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + l.maxAgeUS), "the age limit itself")
-        #expect(!gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + l.maxAgeUS + 1), "aged out")
+        let limitUS = l.maxAgeUS + UInt64(HostInputLeaseGate.transitHeadroomMs) * 1000
+        #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + l.maxAgeUS), "past the age limit: in transit")
+        #expect(gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + limitUS), "the admission limit itself")
+        #expect(!gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + limitUS + 1), "aged out")
         #expect(!gate.isLeaseFresh(generation: 1, token: 999, nowUS: t0 + 1000), "never issued")
         #expect(!gate.isLeaseFresh(generation: 2, token: l.token, nowUS: t0 + 1000), "another generation")
         #expect(!gate.isLeaseFresh(generation: 0, token: 0, nowUS: t0 + 1000), "unstamped")
@@ -764,6 +815,70 @@ struct InputLeaseTests {
         #expect(!gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + 3000))
         let next = gate.issueLease(nowUS: t0 + 3000)
         #expect(!gate.isLeaseFresh(generation: 2, token: next.token, nowUS: t0 + 3000), "awaiting resync")
+    }
+
+    /// A Host whose engine queue handles what arrived later than it arrived (a slow encode tick): the watchdog's look
+    /// is read-only, an echo judged at an earlier arrival never moves the last echo back, a resync is judged at its
+    /// arrival and answered with a lease issued when it is sent, and a press admitted at receipt may still be made
+    /// after the Host's own walk while the generation stands and the echoes keep coming.
+    @Test func arrivalJudgementAndLiveGeneration() throws {
+        var gate = HostInputLeaseGate(heartbeatMs: 125)
+        let t0 = ms(0)
+        let first = gate.issueLease(nowUS: t0)
+        #expect(!gate.isLeaseLive(generation: 1, nowUS: t0), "awaiting the first resync")
+        let accepted = gate.acceptResync(DarkoInputResync(generation: 1, token: first.token, surfacePresentedSeq: 1),
+                                         nowUS: t0)
+        let l = try #require(accepted.lease)
+        let maxAgeUS = UInt64(gate.maxAgeMs) * 1000
+        #expect(!gate.isHeldInputOverdue(nowUS: t0 + 10 * maxAgeUS), "nothing held")
+
+        gate.stageStamp(DarkoInputStamp(generation: 1, token: l.token))
+        let down = gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 5, y: 5, a: 1, b: 0, nowUS: t0 + 10)
+        #expect(down == .allow)
+        #expect(!gate.isHeldInputOverdue(nowUS: t0 + 10 + maxAgeUS))
+        #expect(gate.isHeldInputOverdue(nowUS: t0 + 10 + maxAgeUS + 1))
+        #expect(gate.heldButtons == [0] && gate.generation == 1 && !gate.awaitingResync, "the look changes nothing")
+
+        // Echoes: one judged at a later arrival, then one at an earlier arrival (handled after it) changes nothing.
+        let ack = DarkoInputLeaseAck(echoing: l)
+        let later = gate.noteLeaseAck(ack, nowUS: t0 + 200)
+        let earlier = gate.noteLeaseAck(ack, nowUS: t0 + 150)
+        #expect(later && earlier)
+        #expect(gate.lastViewerEchoUS == t0 + 200, "never moves back")
+
+        // Live: the generation and the echoes, whatever the stamp's own age.
+        #expect(gate.isLeaseLive(generation: 1, nowUS: t0 + 200 + maxAgeUS))
+        #expect(!gate.isLeaseLive(generation: 1, nowUS: t0 + 200 + maxAgeUS + 1), "the link went silent")
+        #expect(!gate.isLeaseLive(generation: 2, nowUS: t0 + 300), "another generation")
+        #expect(!gate.isLeaseLive(generation: 0x1_0001, nowUS: t0 + 300), "past u16: not truncated")
+        #expect(!gate.isLeaseFresh(generation: 1, token: l.token, nowUS: t0 + 200 + maxAgeUS + 300_000))
+        #expect(gate.isLeaseLive(generation: 1, nowUS: t0 + 200 + maxAgeUS), "aged stamp, live link")
+
+        // A resync that arrived young but is handled 700 ms later (past the 600 ms admission limit): judged at its
+        // arrival, answered with a lease issued at the handling. Judged at the handling, it would restart.
+        _ = gate.invalidateGeneration(reason: .displaySwitch)
+        #expect(!gate.isLeaseLive(generation: 2, nowUS: t0 + 300), "awaiting resync")
+        let g2 = gate.issueLease(nowUS: t0 + 1_000)
+        let resync = DarkoInputResync(generation: 2, token: g2.token, surfacePresentedSeq: 2)
+        let handledUS = t0 + 1_000 + 700_000
+        var late = gate
+        let judgedLate = late.acceptResync(resync, nowUS: handledUS)
+        #expect(!judgedLate.isAccepted)
+        let outcome = gate.acceptResync(resync, nowUS: t0 + 1_100, issuingAtUS: handledUS)
+        let answer = try #require(outcome.lease)
+        #expect(outcome.isAccepted && gate.lastViewerEchoUS == t0 + 1_100)
+        let admissionUS = answer.maxAgeUS + UInt64(HostInputLeaseGate.transitHeadroomMs) * 1000
+        #expect(gate.isLeaseFresh(generation: 2, token: answer.token, nowUS: handledUS + admissionUS),
+                "issued when sent")
+        #expect(!gate.isLeaseFresh(generation: 2, token: answer.token, nowUS: handledUS + admissionUS + 1))
+        // An issue time before the arrival is never used.
+        var early = gate
+        _ = early.invalidateGeneration(reason: .wake)
+        let g3 = early.issueLease(nowUS: handledUS)
+        let back = early.acceptResync(DarkoInputResync(generation: 3, token: g3.token, surfacePresentedSeq: 3),
+                                      nowUS: handledUS + 10, issuingAtUS: t0)
+        let backLease = try #require(back.lease)
+        #expect(early.isLeaseFresh(generation: 3, token: backLease.token, nowUS: handledUS + 10 + admissionUS))
     }
 
     /// The Viewer stamps a menu press with `freshLease`: the newest lease while the gate is open; nil while closed,
@@ -940,9 +1055,9 @@ struct InputLeaseTests {
         let sim = LeaseSim()
         sim.start()
         #expect(sim.viewer.isOpen && sim.resumes == 1)
-        // A 3 s blackout both ways; the outbound direction (Viewer → Host) stays slow 400 ms longer.
+        // A 3 s blackout both ways; the outbound direction (Viewer → Host) stays slow 700 ms longer.
         sim.blackoutToViewer = ms(0) ..< ms(3000)
-        sim.blackoutToHost = ms(0) ..< ms(3400)
+        sim.blackoutToHost = ms(0) ..< ms(3700)
         sim.run(toMs: 400)
         #expect(sim.viewer.isPaused && sim.pauses == [.leaseExpired])
         sim.run(toMs: 3000)
@@ -962,13 +1077,14 @@ struct InputLeaseTests {
         #expect(sim.viewerDrops == [.down(11, 22)])
 
         // Leases keep reaching the Viewer (it stays fresh and waits, sending nothing more).
-        sim.run(toMs: 3400)
+        sim.run(toMs: 3700)
         #expect(!sim.viewer.isOpen && sim.viewer.awaitingHostConfirmation == first)
         #expect(sim.resyncsSent.count == 2 && sim.resumes == 1 && sim.pauses == [.leaseExpired])
 
-        // 3410: the resync lands 410 ms after its token was issued, past the 350 ms age limit. The Host moves to
-        // generation 2 and sends its lease, with no INPUT_RESYNC_ACK.
-        sim.run(toMs: 3410)
+        // 3710: the resync lands 710 ms after its token was issued, past the 600 ms admission limit (350 ms age
+        // limit + 250 ms transit headroom). The Host moves to generation 2 and sends its lease, with no
+        // INPUT_RESYNC_ACK.
+        sim.run(toMs: 3710)
         let restarted = try #require(sim.resyncOutcomes.last)
         guard case .restarted = restarted else {
             Issue.record("expected restarted, got \(restarted)")
@@ -976,8 +1092,8 @@ struct InputLeaseTests {
         }
         #expect(sim.host.generation == 2 && sim.host.awaitingResync && sim.resyncAcksSent.count == 1)
 
-        // 3420: generation 2's lease ends the wait, still closed ("Connection paused" stays up).
-        sim.run(toMs: 3420)
+        // 3720: generation 2's lease ends the wait, still closed ("Connection paused" stays up).
+        sim.run(toMs: 3720)
         #expect(sim.viewer.lease?.generation == 2 && sim.viewer.awaitingHostConfirmation == nil)
         #expect(!sim.viewer.isOpen && sim.viewer.isPaused && sim.resumes == 1)
         // A late ack for the first resync would change nothing either.
@@ -985,23 +1101,23 @@ struct InputLeaseTests {
 
         // The unchanged desktop's checkpoint (the engine's second lease after the pause): resync on generation 2.
         sim.paint()
-        sim.run(toMs: 3438)
+        sim.run(toMs: 3738)
         let second = try #require(sim.resyncsSent.last)
         #expect(sim.resyncsSent.count == 3 && second.generation == 2 && !sim.viewer.isOpen)
 
-        // 3448: accepted; a fresh lease and the correlated INPUT_RESYNC_ACK reach the Viewer at 3458.
-        sim.run(toMs: 3458)
+        // 3748: accepted; a fresh lease and the correlated INPUT_RESYNC_ACK reach the Viewer at 3758.
+        sim.run(toMs: 3758)
         #expect(sim.resyncOutcomes.last?.isAccepted == true)
         #expect(sim.resyncAcksSent.last == DarkoInputResyncAck(generation: 2, echoedToken: second.token,
                                                                surfacePresentedSeq: second.surfacePresentedSeq))
         let resumedAt = try #require(sim.resumedAt.last)
-        #expect(sim.viewer.isOpen && sim.resumes == 2 && resumedAt == ms(3458))
+        #expect(sim.viewer.isOpen && sim.resumes == 2 && resumedAt == ms(3758))
 
         // A click 5 ms after onResumed: stamped in generation 2, admitted exactly once.
         sim.run(toUS: resumedAt + 5000)
         sim.tap(300, 400)
         #expect(sim.stamped.suffix(2).allSatisfy { $0.stamp.generation == 2 })
-        sim.run(toMs: 3500)
+        sim.run(toMs: 3800)
         #expect(sim.macInputs == [.down(300, 400), .up(300, 400)])
         #expect(sim.hostDrops.isEmpty, "no staleGeneration (nor any other refusal)")
         #expect(sim.pauses == [.leaseExpired])
@@ -1206,5 +1322,178 @@ struct InputLeaseTests {
         silent.run(toMs: 6000)
         #expect(silent.watchdogFirings.count == 1 && silent.watchdogFirings.first?.releases == [.up(40, 50)])
         #expect((silent.watchdogFirings.first?.at ?? .max) <= ms(50 + 500 + 125))
+    }
+
+    // MARK: Astra's slow reopen (the blackout's backlog)
+
+    /// Astra, 5 of 5 outage runs (`stale_resyncs = 1` each): after a blackout the reliable control stream hands the
+    /// Viewer its whole backlog of leases at once. The session's static-desktop checkpoint fired on the backlog's
+    /// second lease, and the resync went out on that lease's token, issued during the blackout: the Host, measuring
+    /// from issue, found it expired, moved to a new generation, and reopening took one more round trip (~200 ms on
+    /// the 150 ms-delay runs). Resyncing at the end of the delivery, on its newest token, the first resync is accepted
+    /// and the gate reopens one round trip after the link comes back.
+    @Test @MainActor func astraBlackoutBacklogResyncsOnItsNewestToken() throws {
+        func outage(deferResync: Bool) -> LeaseSim {
+            let sim = LeaseSim(deferResync: deferResync)
+            sim.checkpointOnSecondLease = true
+            sim.start()
+            sim.blackoutToViewer = ms(0) ..< ms(3000)
+            sim.blackoutToHost = ms(0) ..< ms(3000)
+            sim.run(toMs: 3100)
+            return sim
+        }
+
+        // Before: the resync carried the token issued at 125 ms, 2.9 s old at the Host. A new generation, a second
+        // resync, one more round trip.
+        let before = outage(deferResync: false)
+        let backlogSecond = try #require(before.issued.first { $0.at == ms(125) })
+        #expect(before.deliveries.contains { $0.at == ms(3010) && $0.leases == 25 }, "the backlog, all at once")
+        #expect(before.resyncsSent.count == 3 && before.resyncsSent[1].token == backlogSecond.lease.token)
+        guard case .restarted = before.resyncOutcomes[1] else {
+            Issue.record("expected the backlog's resync to restart the generation, got \(before.resyncOutcomes[1])")
+            return
+        }
+        #expect(before.host.generation == 2 && before.resumedAt.last == ms(3050))
+        #expect(before.viewer.recovery?.resyncsSent == 2)
+
+        // After: one resync, on the token issued at 3000 ms (20 ms old at the Host), accepted; no new generation.
+        let after = outage(deferResync: true)
+        let newest = try #require(after.issued.first { $0.at == ms(3000) })
+        #expect(after.deliveries.contains { $0.at == ms(3010) && $0.leases == 25 })
+        #expect(after.resyncsSent.count == 2 && after.resyncsSent[1].token == newest.lease.token)
+        #expect(after.resyncOutcomes.count == 2 && after.resyncOutcomes.allSatisfy(\.isAccepted))
+        #expect(after.host.generation == 1 && after.host.lastInvalidation == nil)
+        #expect(after.viewer.isOpen && after.resumes == 2 && after.resumedAt.last == ms(3030))
+        #expect(after.pauses == [.leaseExpired])
+
+        // The recovery's timings, both sides.
+        let recovery = try #require(after.viewer.recovery)
+        #expect(recovery.reason == .leaseExpired && recovery.pausedAtUS == ms(236))
+        #expect(recovery.firstLeaseAtUS == ms(3010) && recovery.firstSurfaceAtUS == ms(3010))
+        #expect(recovery.resyncSentAtUS == ms(3010) && recovery.resyncsSent == 1)
+        #expect(recovery.resumedAtUS == ms(3030) && recovery.durationUS == 2_794_000)
+        #expect(recovery.leasesReceived == 26, "the backlog and the lease sent with the ack")
+        let diagnostics = after.host.diagnostics
+        #expect(diagnostics.lastResyncAtUS == ms(3020) && diagnostics.lastResyncTokenAgeUS == 20_000)
+        #expect(diagnostics.lastResyncAccepted)
+        #expect(diagnostics.lastSilenceStartUS == ms(-105) && diagnostics.lastSilenceEndUS == ms(3020))
+
+        // And the first click after onResumed is admitted once.
+        after.tap(300, 400)
+        after.run(toMs: 3200)
+        #expect(after.macInputs == [.down(300, 400), .up(300, 400)] && after.hostDrops.count == 0)
+    }
+
+    /// A resync announced (`onResyncReady`) and not yet sent goes out only if still due: not on an aged-out lease,
+    /// not across a generation change without a surface since, and only once.
+    @Test @MainActor func deferredResyncIsSentOnceAndOnlyWhileDue() throws {
+        let v = ViewerInputLeaseState()
+        var ready = 0
+        var resyncs: [DarkoInputResync] = []
+        v.onResyncReady = { ready += 1 }
+        v.onNeedsResync = { resyncs.append($0) }
+        let t0 = ms(0)
+        #expect(v.sendReadyResync(nowUS: t0) == nil, "nothing announced")
+
+        v.receiveLease(lease(1, 10), nowUS: t0)
+        v.noteSurfacePresented(seq: 1, nowUS: t0)
+        v.noteSurfacePresented(seq: 2, nowUS: t0)
+        #expect(ready == 1 && resyncs.isEmpty && v.awaitingHostConfirmation == nil, "announced once, not sent")
+        v.receiveLease(lease(1, 11), nowUS: t0 + 1000)
+        let sent = v.sendReadyResync(nowUS: t0 + 1000)
+        #expect(sent == DarkoInputResync(generation: 1, token: 11, surfacePresentedSeq: 2) && resyncs == [sent!])
+        #expect(v.awaitingHostConfirmation == sent && v.sendReadyResync(nowUS: t0 + 1000) == nil, "only once")
+
+        // A generation change before the flush: no surface since its lease, so nothing goes out.
+        let w = ViewerInputLeaseState()
+        var wResyncs: [DarkoInputResync] = []
+        w.onResyncReady = {}
+        w.onNeedsResync = { wResyncs.append($0) }
+        w.receiveLease(lease(1, 10), nowUS: t0)
+        w.noteSurfacePresented(seq: 1, nowUS: t0)
+        w.receiveLease(lease(2, 20), nowUS: t0)
+        #expect(w.sendReadyResync(nowUS: t0) == nil && wResyncs.isEmpty)
+
+        // The lease aged out before the flush: nothing goes out; "Connection paused".
+        let x = ViewerInputLeaseState()
+        var xResyncs: [DarkoInputResync] = []
+        x.onResyncReady = {}
+        x.onNeedsResync = { xResyncs.append($0) }
+        x.receiveLease(lease(1, 10), nowUS: t0)
+        x.noteSurfacePresented(seq: 1, nowUS: t0)
+        #expect(x.sendReadyResync(nowUS: t0 + 351_000) == nil && xResyncs.isEmpty && x.isPaused)
+    }
+
+    // MARK: Jitter headroom
+
+    /// Astra's jittery session (8.5 ms RTT, 354 ms age limit): a tap stamped on a lease held ~165 ms, whose trip to
+    /// the Host took a 185–220 ms spike, is 354–390 ms old there. Admitted now (within 354 + 250 ms), exactly once.
+    /// What the headroom must not let through still isn't: a click stamped at the very edge of the Viewer's window
+    /// and held in a blackout (3 s, or only 0.6 s), and a young token of a generation the Host has left.
+    @Test @MainActor func jitterSpikesAreAdmittedButBlackoutsAndStaleGenerationsAreNot() throws {
+        for spikeMs in [185, 200, 220] as [UInt64] {
+            let sim = LeaseSim(rttUS: 8_500, jitterUS: 37_000, deferResync: true)
+            sim.start()
+            #expect(sim.host.maxAgeMs == 354 && sim.host.admissionLimitMs == 604)
+            sim.run(toMs: -1)
+            let held = try #require(sim.issued.last { $0.at == ms(-125) })
+            sim.extraToViewerUS = 40_000 // the lease issued at 0 is late: at 40 ms the Viewer still holds -125's
+            sim.run(toMs: 40)
+            sim.extraToViewerUS = 0
+            #expect(sim.viewer.isOpen && sim.viewer.lease == held.lease)
+            sim.extraToHostUS = spikeMs * 1000
+            sim.tap(10, 20)
+            sim.extraToHostUS = 0
+            sim.run(toMs: 700)
+            #expect(sim.macInputs == [.down(10, 20), .up(10, 20)] && sim.hostDrops.isEmpty, "spike \(spikeMs) ms")
+            let age = sim.host.diagnostics.lastAdmittedTokenAgeUS
+            #expect(age == (165 + spikeMs + 5) * 1000, "issued at -125, stamped at 40, here after 4.25 ms + spike")
+            #expect(age > UInt64(sim.host.maxAgeMs) * 1000, "past the age limit alone: refused before the headroom")
+            #expect(sim.host.diagnostics.admittedWithinHeadroom == 2 && sim.pauses.isEmpty)
+        }
+
+        // A click stamped 5 ms before the Viewer's gate would close, then held in a blackout.
+        for blackoutMs in [3000, 600] as [Int64] {
+            let sim = LeaseSim(rttUS: 8_500, jitterUS: 37_000, deferResync: true)
+            sim.start()
+            sim.blackoutToViewer = ms(0) ..< ms(blackoutMs)
+            sim.blackoutToHost = ms(0) ..< ms(blackoutMs)
+            sim.run(toMs: 229) // the -125 lease arrived at -120: 349 ms old by receipt
+            #expect(sim.viewer.isOpen)
+            sim.tap(10, 20)
+            sim.run(toMs: 235)
+            #expect(sim.viewer.isPaused)
+            sim.run(toMs: blackoutMs + 100)
+            #expect(sim.macInputs.isEmpty, "blackout \(blackoutMs) ms")
+            #expect(sim.hostDrops.map(\.reason) == [.expired, .expired])
+        }
+
+        // A young token of a generation the Host has left.
+        let sim = LeaseSim(rttUS: 8_500, jitterUS: 37_000, deferResync: true)
+        sim.start()
+        sim.run(toMs: 10)
+        #expect(sim.invalidate(.displaySwitch).isEmpty)
+        sim.tap(10, 20) // the Viewer hasn't seen generation 2's lease yet: stamped with a 10 ms-old token
+        sim.run(toMs: 15)
+        #expect(sim.macInputs.isEmpty && sim.hostDrops.map(\.reason) == [.staleGeneration, .staleGeneration])
+    }
+
+    /// The headroom leaves silence alone: with a button held, a total blackout still has the Host let go of it at
+    /// the first heartbeat past the 354 ms age limit since the Viewer's last word (375 ms after the cut), not past
+    /// the 604 ms admission limit.
+    @Test @MainActor func heldInputWatchdogStillUsesTheAgeLimit() throws {
+        let sim = LeaseSim(rttUS: 8_500, jitterUS: 37_000, deferResync: true)
+        sim.start()
+        sim.run(toMs: -50)
+        sim.send(.down(40, 50)) // reaches the Host at -45: its last word before the cut
+        sim.run(toMs: -1)
+        #expect(sim.host.heldButtons == [0] && sim.macInputs == [.down(40, 50)])
+        sim.blackoutToViewer = ms(0) ..< ms(3000)
+        sim.blackoutToHost = ms(0) ..< ms(3000)
+        sim.run(toMs: 3000)
+        let firing = try #require(sim.watchdogFirings.first)
+        #expect(sim.watchdogFirings.count == 1 && firing.releases == [.up(40, 50)])
+        #expect(firing.at == ms(375) && firing.at <= ms(500))
+        #expect(sim.host.heldButtons.isEmpty && sim.host.generation == 2)
     }
 }

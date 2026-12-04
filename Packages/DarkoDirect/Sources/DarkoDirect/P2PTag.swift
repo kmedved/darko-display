@@ -1,7 +1,8 @@
 // darko-display (MIT). The Direct Wireless advertisement's privacy tag (M3 blueprint §3.3).
 //
 // `t = base64url(nonce8 ‖ HMAC-SHA256(key: SHA256("darko-display.p2p.v1|" + fp64hex), nonce8)[0..<8])`, 22 characters,
-// unpadded. The nonce is fresh on every registration and the instance name is random, so a passive listener can't
+// unpadded. The nonce is fresh on every registration (at least every 15 minutes while idle:
+// `DirectWirelessHostCore.idleRotationInterval`) and the instance name is random, so a passive listener can't
 // follow a Mac from place to place; a Viewer that saved the Host's fingerprint recognises it. Limitation: anyone who
 // once completed a TLS handshake with the Host knows the fingerprint and can recognise the tag too.
 import CryptoKit

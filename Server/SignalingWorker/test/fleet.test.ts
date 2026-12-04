@@ -110,10 +110,10 @@ describe("RoomCore enforces the Host policy", () => {
       expectRefused(h, id);
       expect(h.logs).toEqual([`host not enrolled, refused: ${hostKey.fp} (ALLOWED_HOST_FPS is empty)`]);
 
-      // So no viewer can ever get TURN here.
+      // So no viewer can ever get TURN here (no host ever stored an allowlist).
       const v = await h.viewer(alice);
-      expect(h.last(v)).toEqual({ t: "host-offline" });
-      expect(h.closed.get(v)?.code).toBe(CloseCode.hostOffline);
+      expect(h.last(v)).toEqual({ t: "error", code: "not-allowed" });
+      expect(h.closed.get(v)?.code).toBe(CloseCode.forbidden);
       expect(h.store.size).toBe(0);
       expect(h.cf.calls).toEqual([]);
     }
@@ -133,7 +133,7 @@ describe("RoomCore enforces the Host policy", () => {
     expectRefused(hm, m);
     expect(hm.logs).toEqual([`host not enrolled, refused: ${mallory.fp} (not in ALLOWED_HOST_FPS)`]);
     const v = await hm.viewer(alice);
-    expect(hm.last(v)).toEqual({ t: "host-offline" });
+    expect(hm.last(v)).toEqual({ t: "error", code: "not-allowed" });
     expect(hm.cf.calls).toEqual([]);
   });
 

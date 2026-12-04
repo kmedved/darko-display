@@ -32,6 +32,47 @@ struct PictureInPictureHeardTests {
         #expect(PictureInPictureAudio.heard(appForeground: true, sceneForeground: true, pipActive: true, pipPaused: true))
     }
 
+    @Test("App Lock locked: never heard, in front or in Picture in Picture playing (all 16 rows); open: as before")
+    func appLockedSilences() {
+        for app in [false, true] {
+            for scene in [false, true] {
+                for active in [false, true] {
+                    for paused in [false, true] {
+                        #expect(!PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene, pipActive: active,
+                                                             pipPaused: paused, appLocked: true),
+                                "app \(app) scene \(scene) active \(active) paused \(paused)")
+                        #expect(PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene, pipActive: active,
+                                                            pipPaused: paused, appLocked: false)
+                                == PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene, pipActive: active,
+                                                               pipPaused: paused))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("AudioOutput under App Lock: silent at once in front and with Picture in Picture playing; heard again when it opens")
+    func outputAppLocked() {
+        let output = AudioOutput()
+        #expect(output.isHeard)
+        output.setAppLocked(true)                                       // Lock Now, in front
+        #expect(!output.isHeard)
+        output.setSceneForeground(false)
+        output.setPictureInPicture(active: true, paused: false)         // a lock or lease while PiP plays
+        #expect(!output.isHeard)
+        output.setAppLocked(true)                                       // again: nothing new
+        #expect(!output.isHeard)
+        output.setAppLocked(false)
+        #expect(output.isHeard, "open again: Picture in Picture playing is heard")
+        output.setPictureInPicture(active: false, paused: false)
+        #expect(!output.isHeard)
+        output.setSceneForeground(true)
+        #expect(output.isHeard)
+        output.setAppLocked(true)
+        output.setMuted(false)                                          // unmuting under the lock hears nothing
+        #expect(!output.isHeard)
+    }
+
     @Test("AudioOutput follows it: the scene away, Picture in Picture playing, then paused")
     func outputFollows() {
         let output = AudioOutput()
@@ -195,6 +236,38 @@ struct PictureInPictureSessionHoldTests {
             hold.set(true)
         }
         #expect(session.calls == [true, false])
+    }
+
+    @Test("A media services reset: a held session is given back and taken again; one not held is left alone")
+    func mediaServicesReset() {
+        let session = SessionStandIn()
+        let hold = PictureInPictureSessionHold(hold: { session.hold($0) })
+        #expect(!hold.retake())
+        #expect(session.calls.isEmpty, "not held: nothing to take again")
+        hold.set(true)
+        #expect(hold.retake() && hold.isHeld)
+        #expect(session.calls == [true, false, true])
+        // Queued in order with the requests.
+        hold.request(false)
+        hold.mediaServicesWereReset()
+        hold.request(true)
+        hold.mediaServicesWereReset()
+        hold.flush()
+        #expect(session.calls == [true, false, true, false, true, false, true])
+        #expect(hold.isHeld)
+    }
+
+    @Test("A take refused after a reset holds nothing: no give follows, the next ask tries again")
+    func resetTakeRefused() {
+        let session = SessionStandIn()
+        let hold = PictureInPictureSessionHold(hold: { session.hold($0) })
+        hold.set(true)
+        session.refuseTakes(true)
+        #expect(!hold.retake() && !hold.isHeld)
+        #expect(!hold.set(false))
+        #expect(session.calls == [true, false, true])
+        session.refuseTakes(false)
+        #expect(hold.set(true))
     }
 
     @Test("The rule drives the hold: offered, away, PiP, stopped")

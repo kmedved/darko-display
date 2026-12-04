@@ -17,13 +17,19 @@ import type { IceServer, Turn, TurnCredential } from "./turn";
 export const LIMITS = {
   challengeMs: 30_000,
   skewMs: 30_000,
-  authDeadlineMs: 10_000,
+  /** A socket must authenticate this soon after accept: a real client answers its challenge in one round trip. */
+  authDeadlineMs: 3_000,
+  /** Unauthenticated sockets per room; a newcomer past this evicts the oldest silent one. */
   maxPending: 8,
   maxSessions: 2,
+  /** Every frame, except an authenticated Host's `allow`. */
   maxMessageBytes: 4096,
+  /** An authenticated Host's `allow`: 256 key IDs are about 17.2 KB of JSON. */
+  maxAllowBytes: 24_576,
   messagesPerMinute: 200,
   mintsPerHour: 30,
   maxAllow: 256,
+  /** `hello.dev`, in UTF-8 bytes (what the Swift client cuts it to). */
   maxDev: 64,
   /** Detached sessions remembered for allowlist revocation; past this the oldest are revoked. */
   maxDetached: 64,
@@ -31,14 +37,14 @@ export const LIMITS = {
 
 export const CloseCode = {
   normal: 1000, //          bye / peer-gone
-  tooBig: 1009, //          message over 4 KB
+  tooBig: 1009, //          message over 4 KB (a host's allow: 24 KB)
   internal: 1011, //        TURN mint failed
-  tryAgain: 1013, //        8 sockets already pending auth
+  tryAgain: 1013, //        evicted: the oldest of 8 sockets pending auth, to admit a newer one
   badRequest: 4400, //      malformed or out-of-order message
   authFailed: 4401, //      nonce, challenge age, clock skew, signature
   forbidden: 4403, //       host key not enrolled or for another room, viewer not allowlisted, viewer sent allow
   hostOffline: 4404,
-  authTimeout: 4408, //     no valid hello within 10 s
+  authTimeout: 4408, //     no valid hello within 3 s
   replaced: 4409, //        a newer host socket took over
   rateLimited: 4429, //     200 msgs/min, or 30 mints/h per fingerprint
   busy: 4503, //            room already has 2 sessions
@@ -51,7 +57,7 @@ export type SigKind = (typeof SIG_KINDS)[number];
 export interface Attachment {
   id: string;
   room: string;
-  /** Accept time (ms): the 10 s auth deadline counts from here. */
+  /** Accept time (ms): the auth deadline counts from here. */
   at: number;
   /** Challenge nonce; removed by the first `hello` (single use). */
   nonce?: string;
@@ -125,11 +131,12 @@ const utf8 = new TextEncoder();
 type Msg = Record<string, unknown>;
 const isObj = (x: unknown): x is Msg => typeof x === "object" && x !== null && !Array.isArray(x);
 
-function tooBig(data: string | ArrayBuffer): boolean {
-  if (typeof data !== "string") return data.byteLength > LIMITS.maxMessageBytes;
-  if (data.length > LIMITS.maxMessageBytes) return true; // UTF-8 never shorter than UTF-16
-  if (data.length * 3 <= LIMITS.maxMessageBytes) return false;
-  return utf8.encode(data).length > LIMITS.maxMessageBytes;
+/** Over `limit` bytes of UTF-8 (or binary). */
+function tooBig(data: string | ArrayBuffer, limit: number): boolean {
+  if (typeof data !== "string") return data.byteLength > limit;
+  if (data.length > limit) return true; // UTF-8 never shorter than UTF-16
+  if (data.length * 3 <= limit) return false;
+  return utf8.encode(data).length > limit;
 }
 
 export class RoomCore {
@@ -161,14 +168,6 @@ export class RoomCore {
     return n;
   }
 
-  /** True if one more unauthenticated socket fits (expired ones don't count). */
-  hasCapacity(): boolean {
-    const now = this.ports.clock();
-    let n = 0;
-    for (const a of this.conns.values()) if (!a.role && now < a.at + LIMITS.authDeadlineMs) n++;
-    return n < LIMITS.maxPending;
-  }
-
   hostId(): string | undefined {
     for (const a of this.conns.values()) if (a.role === "host") return a.id;
     return undefined;
@@ -182,13 +181,15 @@ export class RoomCore {
 
   // ---- socket events -------------------------------------------------------------------
 
-  /** A socket was accepted: challenge it, or refuse it with 1013 if 8 are already pending. */
-  accept(id: string): boolean {
+  /**
+   * A socket was accepted: challenge it. A newcomer is never refused: with 8 already pending,
+   * the oldest silent one is closed with 1013 to make room. Refusing newcomers instead would let
+   * 8 sockets that never speak, reopened every few seconds, lock the room's own Host and
+   * Viewers out for good; this way a squatter has to outpace a real client's one round trip.
+   */
+  accept(id: string): void {
     const next = this.sweep();
-    if (this.pendingCount() >= LIMITS.maxPending) {
-      this.ports.close(id, CloseCode.tryAgain, "too-many-pending");
-      return false;
-    }
+    this.evictPending(LIMITS.maxPending - 1);
     const now = this.ports.clock();
     const att: Attachment = {
       id,
@@ -203,13 +204,29 @@ export class RoomCore {
     this.ports.persist(id, att);
     this.ports.send(id, { t: "challenge", nonce: att.nonce!, exp: att.exp! });
     this.ports.schedule(next ?? now + LIMITS.authDeadlineMs); // the earliest pending deadline
-    return true;
+  }
+
+  /**
+   * Closes pending sockets (1013) until at most `keep` remain: silent ones (challenge still
+   * unanswered) before any whose hello is being verified, oldest first.
+   */
+  private evictPending(keep: number): void {
+    const pending = [...this.conns.values()].filter((a) => !a.role);
+    if (pending.length <= keep) return;
+    const silentFirst = (a: Attachment) => (a.nonce === undefined ? 1 : 0);
+    pending.sort((a, b) => silentFirst(a) - silentFirst(b) || a.at - b.at);
+    for (const a of pending.slice(0, pending.length - keep)) {
+      this.ports.send(a.id, { t: "error", code: "too-many-pending" });
+      this.teardown(a.id, [CloseCode.tryAgain, "too-many-pending"]);
+    }
   }
 
   async onMessage(id: string, data: string | ArrayBuffer): Promise<void> {
     const att = this.conns.get(id);
     if (!att) return;
-    if (tooBig(data)) return this.fail(id, CloseCode.tooBig, "too-big");
+    // 4 KB for every frame but an authenticated Host's `allow`, which may carry 256 key IDs.
+    const cap = att.role === "host" ? LIMITS.maxAllowBytes : LIMITS.maxMessageBytes;
+    if (tooBig(data, cap)) return this.fail(id, CloseCode.tooBig, "too-big");
     if (typeof data !== "string") return this.fail(id, CloseCode.badRequest, "bad-request");
     let msg: unknown;
     try {
@@ -218,6 +235,9 @@ export class RoomCore {
       return this.fail(id, CloseCode.badRequest, "bad-request");
     }
     if (!isObj(msg) || typeof msg.t !== "string") return this.fail(id, CloseCode.badRequest, "bad-request");
+    if (msg.t !== "allow" && cap > LIMITS.maxMessageBytes && tooBig(data, LIMITS.maxMessageBytes)) {
+      return this.fail(id, CloseCode.tooBig, "too-big");
+    }
 
     if (!att.role) {
       // Unauthenticated: exactly one message, and it is `hello`.
@@ -258,7 +278,7 @@ export class RoomCore {
     await this.detach(this.teardown(id, null));
   }
 
-  /** Closes sockets still unauthenticated 10 s after accept; re-arms the alarm (Room.alarm). */
+  /** Closes sockets still unauthenticated `authDeadlineMs` after accept; re-arms the alarm (Room.alarm). */
   sweepExpired(): void {
     const next = this.sweep();
     if (next !== null) this.ports.schedule(next);
@@ -289,8 +309,10 @@ export class RoomCore {
   async reconcile(): Promise<void> {
     // A host outside the policy is cut off, and its sessions' TURN revoked rather than detached.
     const refused: Ended[] = [];
+    let retired = false;
     for (const a of [...this.conns.values()]) {
       if (a.role !== "host" || hostAllowed(this.hosts, a.fp ?? "")) continue;
+      retired = true;
       this.ports.send(a.id, { t: "error", code: "not-allowed" });
       refused.push(...this.teardown(a.id, [CloseCode.forbidden, "not-allowed"]));
     }
@@ -312,6 +334,14 @@ export class RoomCore {
       }
     }
     this.sweepExpired();
+    if (retired) {
+      // The room's key left ALLOWED_HOST_FPS: every credential the room still answers for is
+      // revoked, including those of sessions that had already detached.
+      const detached = await this.loadDetached();
+      if (detached.length > 0) await this.ports.storage.put(DETACHED_KEY, []);
+      await this.end([...refused, ...ended, ...detached]);
+      return;
+    }
     await this.end(refused);
     await this.detach(ended);
   }
@@ -332,7 +362,8 @@ export class RoomCore {
       !sig ||
       sig.length > 72 ||
       typeof dev !== "string" ||
-      dev.length > LIMITS.maxDev
+      dev.length > LIMITS.maxDev || // UTF-8 is never shorter than UTF-16
+      utf8.encode(dev).length > LIMITS.maxDev
     ) {
       return this.fail(att.id, CloseCode.badRequest, "bad-request");
     }
@@ -385,11 +416,12 @@ export class RoomCore {
   private async joinViewer(att: Attachment, fp: string, dev: string): Promise<void> {
     const id = att.id;
     this.authenticate(att, "viewer", fp, dev);
-    if (!this.hostId()) return this.hostOffline(id);
-
+    // The allowlist before presence: a key the Host never approved learns nothing, not even
+    // whether the Host is online.
     const allow = await this.loadAllow();
     if (!this.conns.has(id)) return;
     if (!allow.fps.includes(fp)) return this.fail(id, CloseCode.forbidden, "not-allowed");
+    if (!this.hostId()) return this.hostOffline(id);
     if (this.sessionCount() >= LIMITS.maxSessions) return this.fail(id, CloseCode.busy, "busy");
 
     this.joining.add(id); // holds the session slot across the awaits below

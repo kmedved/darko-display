@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/VirtualStage.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); no ScreenCaptureKit, StreamProtocol, SillDisplays, WindowCatalog, Stats or DisplayMakeGuard: the display comes from an injected StageDisplayProviding (the app's glue over Glass Act's MIT VirtualDisplay, never mirrored), the windows, displays, cursor and clock from an injected WindowAaSystem, so the class is generic over the system's window handle; prepare keeps steps 2–7 without the content filter, the crop, the full-screen capture (a full-screen window is refused instead) or ScreenCaptureKit's listing wait, refuses while Glass Act's own virtual display exists, makes the display at the home display's backing scale, and writes the WindowLedgerStore entry before the first move (write-ahead) and the sizes after; releaseWindow, release and releaseHome report the window they sent home and remove its ledger entry once it is back; evictForeignWindows, the cursorBefore warp, StageRelease's wait and the look after removal are kept; print is replaced by an injected log; EmergencySnapshot is WindowAaEmergency (WindowAaShutdown.swift), armed through the system, and releaseWindow disarms it before its own put (not after), so a put that hangs in a wedged app past the shutdown watchdog never meets the atexit restore's writes into the same app.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/VirtualStage.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); no ScreenCaptureKit, StreamProtocol, SillDisplays, WindowCatalog, Stats or DisplayMakeGuard: the display comes from an injected StageDisplayProviding (the app's glue over Glass Act's MIT VirtualDisplay, never mirrored), the windows, displays, cursor and clock from an injected WindowAaSystem, so the class is generic over the system's window handle; prepare keeps steps 2–7 without the content filter, the crop, the full-screen capture (a full-screen window is refused instead) or ScreenCaptureKit's listing wait, refuses while Glass Act's own virtual display exists, makes the display at the home display's backing scale, and writes the WindowLedgerStore entry before the first move (write-ahead) and the sizes after; releaseWindow, release and releaseHome report the window they sent home and remove its ledger entry once it is back; evictForeignWindows, the cursorBefore warp, StageRelease's wait and the look after removal are kept; print is replaced by an injected log; EmergencySnapshot is WindowAaEmergency (WindowAaShutdown.swift), armed through the system, and releaseWindow disarms it before its own put (not after), so a put that hangs in a wedged app past the shutdown watchdog never meets the atexit restore's writes into the same app; a window prepare sends home itself (a failure undone, the display made again) whose put did not go through (a busy app) is kept for the orchestrator (`takeUnsettled`) instead of forgotten, a window not staged takes the ledger's staged home over its frame as found (never the stage's coordinates), and a ledger entry that cannot be written stops the staging before the first move (`ledgerUnwritable`).
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -71,6 +71,8 @@ public final class WindowStage<S: WindowAaSystem> {
         case windowMissing
         /// This Mac read locked as the display was about to be made: no display is made while locked.
         case locked
+        /// The window's way back could not be written to the ledger (WindowLedgerStore): nothing moved.
+        case ledgerUnwritable
 
         public var description: String {
             switch self {
@@ -86,6 +88,7 @@ public final class WindowStage<S: WindowAaSystem> {
             case .notOnDisplay(let r): return "notOnDisplay (the window stayed at \(WindowRestore.text(r)))"
             case .windowMissing: return "windowMissing (the window vanished while being staged)"
             case .locked: return "locked (this Mac is locked: no virtual display is made)"
+            case .ledgerUnwritable: return "ledgerUnwritable (the window's way back couldn't be written to the window ledger)"
             }
         }
     }
@@ -154,6 +157,10 @@ public final class WindowStage<S: WindowAaSystem> {
     /// display only once the window server shows the window off it (StageRelease).
     private var homeward: (placement: Staged, from: CGDirectDisplayID?)?
     private var afterLook: Task<Void, Never>?
+    /// Windows `prepare` sent home itself (a failure undone, the display made again) whose put did not go
+    /// through (a busy app's AX timeout): the orchestrator takes them (`takeUnsettled`) and tries again,
+    /// so their way home is never lost.
+    private var unsettled: [Released] = []
 
     /// Called just before the stage warps the cursor home (`releaseWindow`): that motion is the
     /// Host's, not the Mac's user taking over the pointer.
@@ -178,6 +185,21 @@ public final class WindowStage<S: WindowAaSystem> {
     public var stagedWindowID: CGWindowID? { placement?.windowID }
     public var stagedHandle: S.W? { placement?.handle }
     public var displayID: CGDirectDisplayID? { display?.displayID }
+
+    /// The windows `prepare` sent home whose put did not go through, handed over once (the orchestrator
+    /// keeps them pending).
+    public func takeUnsettled() -> [Released] {
+        defer { unsettled = [] }
+        return unsettled
+    }
+
+    /// `releaseWindow` from inside `prepare`, whose caller cannot see the result: a put that did not go
+    /// through is kept (`unsettled`).
+    private func releaseKeepingUnsettled() {
+        guard let released = releaseWindow(), !released.done else { return }
+        unsettled.removeAll { $0.windowID == released.windowID }
+        unsettled.append(released)
+    }
 
     /// The staged window's handle when it is `windowID`.
     public func handle(of windowID: CGWindowID) -> S.W? {
@@ -235,11 +257,14 @@ public final class WindowStage<S: WindowAaSystem> {
         } else {
             guard let listed = system.listedWindow(windowID) else { throw .windowMissing }
             let found = a.frame(handle) ?? listed.bounds
-            p = Staged(windowID: windowID, pid: listed.pid, handle: handle, originalFrame: home ?? found, name: a.name(handle))
+            // A way home the stage could not finish (a busy app timed out its put) is still in the ledger: that,
+            // never the frame the window was left at (the stage's coordinates, or wherever macOS dumped it).
+            let stored = store?.entry(windowID).flatMap { $0.staged ? $0.original : nil }
+            p = Staged(windowID: windowID, pid: listed.pid, handle: handle, originalFrame: home ?? stored ?? found, name: a.name(handle))
         }
 
         // (3) A→B: A goes home first; the display stays for B.
-        if let other = placement, other.windowID != windowID { releaseWindow() }
+        if let other = placement, other.windowID != windowID { releaseKeepingUnsettled() }
 
         // (4) The display, at the home display's backing scale.
         try await ensureDisplay(atLeast: envelope, scale: Self.scale(system.backingScale(around: p.originalFrame)))
@@ -260,15 +285,15 @@ public final class WindowStage<S: WindowAaSystem> {
         // (5) From here on the Host owns the window. Record that *before* the first move, on disk too
         // (write-ahead): the settle loop and the grow path below suspend, and a teardown that runs there
         // (Quit, a signal, the display lost) only restores what `placement` names; a crash leaves the
-        // ledger entry for the next launch.
-        record(p, wanted: wanted)
+        // ledger entry for the next launch. Not on disk: not moved.
+        guard record(p, wanted: wanted) else { throw .ledgerUnwritable }
 
         // (5c) A window between Spaces (leaving full screen) is off every list for up to a second:
         // wait for it rather than call it gone.
         if system.listedWindow(p.windowID) == nil {
             let deadline = system.now() + 1.5
             while system.now() < deadline, system.listedWindow(p.windowID) == nil { await system.sleep(seconds: 0.1) }
-            guard system.listedWindow(p.windowID) != nil else { releaseWindow(); throw .windowMissing }
+            guard system.listedWindow(p.windowID) != nil else { releaseKeepingUnsettled(); throw .windowMissing }
         }
 
         // (6) Place the window; grow the display once if the app enforces a larger minimum.
@@ -277,7 +302,7 @@ public final class WindowStage<S: WindowAaSystem> {
         var dest = CGRect.zero
         var grew = false
         for attempt in 0..<2 {
-            guard let d = display, provider.isAlive(d) else { releaseWindow(); throw .neverOnline }
+            guard let d = display, provider.isAlive(d) else { releaseKeepingUnsettled(); throw .neverOnline }
             displayBounds = system.displayBounds(d.displayID)
             let usable = system.usableArea(ofDisplay: d.displayID) ?? displayBounds.divided(atDistance: menuInset, from: .minYEdge).remainder
             dest = CGRect(origin: usable.origin,
@@ -298,7 +323,8 @@ public final class WindowStage<S: WindowAaSystem> {
                 let t0 = system.now()
                 let moved = system.move(p.handle, to: dest)
                 guard moved == .done else {
-                    releaseWindow()
+                    // A busy app (an AX timeout) may not take the way home either: kept, its original frame with it.
+                    releaseKeepingUnsettled()
                     throw .moveRefused(moved)
                 }
                 // Wait for the window server to show the move, no blind sleep: until the frame is at
@@ -327,7 +353,7 @@ public final class WindowStage<S: WindowAaSystem> {
                     await system.sleep(seconds: 0.02)
                 }
                 guard let placed = last ?? system.listedWindow(p.windowID)?.bounds else {
-                    releaseWindow()
+                    releaseKeepingUnsettled()
                     throw .windowMissing
                 }
                 live = placed
@@ -342,18 +368,18 @@ public final class WindowStage<S: WindowAaSystem> {
                 do {
                     try await ensureDisplay(atLeast: live.size, scale: displayScale)
                 } catch {
-                    releaseWindow()
+                    releaseKeepingUnsettled()
                     throw error
                 }
                 // ensureDisplay sent the window home and forgot it while the display was replaced:
                 // record it again before the second placement.
-                record(p, wanted: wanted)
+                guard record(p, wanted: wanted) else { throw .ledgerUnwritable }
                 grew = true
                 continue
             }
             let inside = Self.fraction(of: live, inside: displayBounds)
             guard inside >= (oversized ? 0.5 : 0.9) else {
-                releaseWindow()
+                releaseKeepingUnsettled()
                 throw .notOnDisplay(live)
             }
             break
@@ -365,25 +391,37 @@ public final class WindowStage<S: WindowAaSystem> {
         askedDest = dest
         store?.fitted(p.windowID, record: WindowRestore.Record(original: p.originalFrame, set: live, asked: dest.size, moved: false))
         guard let d = display, provider.isAlive(d) else {
-            releaseWindow()
+            releaseKeepingUnsettled()
             throw .neverOnline
         }
         return Placed(windowID: p.windowID, displayID: d.displayID, frame: live, dest: dest, wanted: wanted, grew: grew)
     }
 
     /// The stage owns `p`: its placement, the exit-time snapshot and its write-ahead ledger entry (a
-    /// new one for a window not staged before, else the size about to be asked).
-    private func record(_ p: Staged, wanted: CGSize) {
+    /// new one for a window not staged before, else the size about to be asked). False when the entry
+    /// could not be written: a new window is not taken (nothing moved yet), one already staged stays as
+    /// it was, and the caller moves nothing.
+    private func record(_ p: Staged, wanted: CGSize) -> Bool {
         let isNew = store?.entry(p.windowID)?.staged != true
-        placement = p
-        system.armEmergencyRestore(p.handle, to: p.originalFrame)
-        guard let store else { return }
+        guard let store else {
+            placement = p
+            system.armEmergencyRestore(p.handle, to: p.originalFrame)
+            return true
+        }
+        let written: Bool
         if isNew {
             let r = WindowRestore.Record(original: p.originalFrame, set: p.originalFrame, asked: p.originalFrame.size, moved: false)
-            store.begin(store.makeEntry(windowID: p.windowID, handle: p.handle, record: r, pendingAsked: wanted, staged: true, on: system))
+            written = store.begin(store.makeEntry(windowID: p.windowID, handle: p.handle, record: r, pendingAsked: wanted, staged: true, on: system))
         } else {
-            store.willAsk(p.windowID, size: wanted)
+            written = store.willAsk(p.windowID, size: wanted)
         }
+        guard written else {
+            log("\(p.name) is not moved: its way back couldn't be written to the window ledger (\(store.lastWriteError ?? "unknown error")).")
+            return false
+        }
+        placement = p
+        system.armEmergencyRestore(p.handle, to: p.originalFrame)
+        return true
     }
 
     private static func scale(_ backing: CGFloat) -> Int { backing >= 1.5 ? 2 : 1 }
@@ -404,7 +442,7 @@ public final class WindowStage<S: WindowAaSystem> {
         }
         // Making it again under a staged window would let the window server dump it anywhere on a real
         // display until the new one is up: send it home first. prepare records the placement again.
-        if placement != nil { releaseWindow() }
+        if placement != nil { releaseKeepingUnsettled() }
         let mayMake = mayMakeDisplay?() ?? !system.isScreenLocked()
         destroyDisplay()
         if !mayMake { throw .locked }

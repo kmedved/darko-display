@@ -11,6 +11,8 @@
 // M3: Nearby's "Wired" badge (a Mac listed on the USB cable, dialed over it), Direct Wireless rows (`DirectLinks`: a
 // saved Mac whose tag verifies, or one with its pairing window open) and "Search Nearby"; the settings sheet's Picture
 // in Picture section (off by default; unavailable while the app lock relocks Immediately).
+// Carbon Tiers 1, 3: the settings sheet never shows over the app lock (nor does ⌘, or Return act behind it); the
+// settings sheet lists the bundled Acknowledgements (`AcknowledgementsView`).
 import DarkoCore
 import DarkoDirect
 import DarkoRelay
@@ -55,13 +57,19 @@ struct ConnectScreen: View {
             .background(Backdrop())
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Settings", systemImage: "gearshape") { showingSettings = true }
+                    Button("Settings", systemImage: "gearshape") { if !lock.locked { showingSettings = true } }
                         .keyboardShortcut(",", modifiers: .command)
+                        .disabled(lock.locked)
                         .accessibilityIdentifier("darko.settingsButton")
                 }
             }
-            .sheet(isPresented: $showingSettings) { SettingsSheet(model: model, lock: lock) }
+            // Never over the app lock: it goes as the lock comes up, and doesn't open behind it (⌘, included).
+            .sheet(isPresented: Binding(get: { showingSettings && !lock.locked },
+                                        set: { showingSettings = $0 && !lock.locked })) {
+                SettingsSheet(model: model, lock: lock)
+            }
         }
+        .onChange(of: lock.locked) { _, locked in if locked { showingSettings = false } }
         .accessibilityHidden(model.phase.isBusy) // the card is modal
         .overlay {
             if model.phase.isBusy {
@@ -201,13 +209,25 @@ struct ConnectScreen: View {
                                 Label(address, systemImage: "clock.arrow.circlepath")
                                     .lineLimit(1)
                                     .frame(minHeight: 44)
+                                    // What the glass button style gave the chip: its inset and tinted label.
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6)
+                                    .foregroundStyle(.tint)
+                                    // Not `.buttonStyle(.glass)` (interactive glass) nor `.interactive()`: on iOS 27.2
+                                    // interactive glass's touch-down animation races `.contextMenu` as it opens and
+                                    // UIKit aborts ("UICollectionView dataSource is not set"). Keep `.glassEffect`
+                                    // inside the plain button's label so `.contextMenu` attaches directly to the button.
+                                    .glassEffect(.regular, in: .capsule)
+                                    .contentShape(.capsule)
                             }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.plain)
+                            .contentShape(.contextMenuPreview, .capsule)
                             .contextMenu {
                                 Button("Remove from Recents", systemImage: "trash", role: .destructive) {
                                     withAnimation { model.forgetRecent(address) }
                                 }
                             }
+                            .accessibilityIdentifier("darko.recent.\(address)")
                         }
                     }
                     .padding(.vertical, 2)
@@ -240,7 +260,7 @@ struct ConnectScreen: View {
                         .buttonStyle(.glassProminent)
                         .disabled(model.trimmedHost.isEmpty)
                         // Return belongs to the card while one is up (Sign In).
-                        .keyboardShortcut(model.phase.isBusy ? nil : .defaultAction)
+                        .keyboardShortcut(model.phase.isBusy || lock.locked ? nil : .defaultAction)
                         .accessibilityIdentifier("darko.connectButton")
                 }
                 .padding(.horizontal, 18)
@@ -580,6 +600,8 @@ struct SettingsSheet: View {
                 }
                 Section {
                     LabeledContent("Version", value: Bundle.main.versionDescription)
+                    NavigationLink("Acknowledgements") { AcknowledgementsView() }
+                        .accessibilityIdentifier("darko.acknowledgements")
                 }
             }
             .navigationTitle("Settings")
@@ -753,5 +775,46 @@ extension Bundle {
         let build = infoDictionary?["CFBundleVersion"] as? String ?? "?"
         let commit = (infoDictionary?["GlassActCommit"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return "\(version) (\(build)\(commit.map { ", \($0)" } ?? ""))"
+    }
+}
+
+/// Every license and notice the app carries (`Acknowledgements.txt`, which scripts/xcode/bundle-notices.sh merges
+/// into the bundle from Glass Act's and darko-display's own), readable and selectable.
+struct AcknowledgementsView: View {
+    @State private var paragraphs: [String] = []
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                    Text(paragraph)
+                        .font(.footnote.monospaced())
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .textSelection(.enabled)
+            .padding()
+        }
+        .navigationTitle("Acknowledgements")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("darko.acknowledgementsText")
+        .task { paragraphs = Self.paragraphs(Self.bundledText()) }
+    }
+
+    /// The bundled file's text; a line saying it is missing otherwise (a build without the notices phase).
+    static func bundledText(_ bundle: Bundle = .main) -> String {
+        guard let url = bundle.url(forResource: "Acknowledgements", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "The acknowledgements aren’t in this build. They are at github.com/kmedved/darko-display."
+        }
+        return text
+    }
+
+    /// The text in paragraphs (blank lines between), so a long file scrolls lazily.
+    static func paragraphs(_ text: String) -> [String] {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .newlines) }
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 }

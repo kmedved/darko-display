@@ -245,6 +245,86 @@ struct TrackpadEngineTests {
         #expect(sink.kinds == [InputKind.move])
     }
 
+    /// A latched modifier held from the press to the last up (`modifierHold`): every move of a drag carries it, as a
+    /// Mac's ⌥-drag does, from a click button and from tap-and-hold alike; one hold for a click button and a drag
+    /// together; ups held back by a screen switch go before it lifts; `releaseAll` lifts it.
+    @Test func modifierHoldSpansTheDrag() {
+        var holds = 0
+        var lifts = 0
+        let option = Int(MacModifier.option.eventFlags)
+        pad.modifierHold = { [sink] in
+            holds += 1
+            sink.sendInput(kind: InputKind.keyDown, x: 58, y: 0, a: option, b: 0)
+            return {
+                lifts += 1
+                sink.sendInput(kind: InputKind.keyUp, x: 58, y: 0, a: 0, b: 0)
+            }
+        }
+        pad.modifierWrap = { _ in Issue.record("no press is wrapped while a hold is set") }
+
+        // A click button: ⌥ down before the button, through the drag's moves, up after the button's up.
+        pad.pressButton(0, time: 1)
+        pad.move(dx: 10, dy: 0, dt: 1)
+        pad.move(dx: 5, dy: 0, dt: 1)
+        #expect(sink.kinds == [InputKind.keyDown, InputKind.move, InputKind.buttonDown, InputKind.move, InputKind.move])
+        #expect(lifts == 0, "held while the drag moves")
+        pad.releaseButton(0)
+        #expect(sink.kinds.suffix(2) == [InputKind.buttonUp, InputKind.keyUp])
+        #expect(holds == 1 && lifts == 1)
+
+        // Tap and hold, then drag (`beginDrag`): the same.
+        sink.clear()
+        pad.beginDrag()
+        pad.move(dx: 3, dy: 0, dt: 1)
+        pad.endDrag()
+        #expect(sink.kinds == [InputKind.keyDown, InputKind.buttonDown, InputKind.move, InputKind.buttonUp,
+                               InputKind.keyUp])
+        #expect(holds == 2 && lifts == 2)
+
+        // A drag and the Right click button together: one hold, lifted after the last up.
+        sink.clear()
+        pad.beginDrag()
+        pad.pressButton(1, time: 20)
+        pad.endDrag()
+        #expect(lifts == 2, "the Right button is still down")
+        pad.releaseButton(1)
+        #expect(sink.kinds.first == InputKind.keyDown && sink.kinds.last == InputKind.keyUp)
+        #expect(sink.kinds.filter { $0 == InputKind.keyDown }.count == 1 && holds == 3 && lifts == 3)
+
+        // An up held back by a screen switch goes first, then ⌥.
+        sink.clear()
+        pad.onPushPastEdge = { _, _, _, _ in true }
+        pad.pressButton(0, time: 30)
+        pad.move(dx: 5_000, dy: 0, dt: 0.01)
+        #expect(pad.switching)
+        pad.releaseButton(0)
+        #expect(lifts == 3, "the up waits for the switch, and so does ⌥")
+        pad.switchEnded(at: (x: 10, y: 10, width: 1920, height: 1080))
+        #expect(sink.kinds.suffix(2) == [InputKind.buttonUp, InputKind.keyUp] && lifts == 4)
+
+        // Let go of everything: ⌥ goes up last.
+        sink.clear()
+        pad.onPushPastEdge = nil
+        pad.pressButton(0, time: 40)
+        pad.releaseAll()
+        #expect(sink.kinds.suffix(2) == [InputKind.buttonUp, InputKind.keyUp] && holds == 5 && lifts == 5)
+    }
+
+    /// Without a hold, a tap-and-hold drag's press is wrapped like a click button's (the modifiers lift before the
+    /// moves, as before `modifierHold`).
+    @Test func dragPressWrappedWithoutHold() {
+        pad.modifierWrap = { [sink] body in
+            sink.sendInput(kind: InputKind.keyDown, x: 55, y: 0, a: Int(MacModifier.command.eventFlags), b: 0)
+            body()
+            sink.sendInput(kind: InputKind.keyUp, x: 55, y: 0, a: 0, b: 0)
+        }
+        pad.beginDrag()
+        pad.move(dx: 1, dy: 0, dt: 1)
+        pad.endDrag()
+        #expect(sink.kinds == [InputKind.keyDown, InputKind.buttonDown, InputKind.keyUp, InputKind.move,
+                               InputKind.buttonUp])
+    }
+
     @Test func clickButtonsCountAndDrag() {
         pad.pressButton(0, time: 1)
         pad.releaseButton(0)

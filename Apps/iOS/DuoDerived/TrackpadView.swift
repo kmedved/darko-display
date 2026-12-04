@@ -6,6 +6,7 @@
 // of Duo's `KeyFeedback`; accessibility identifier `darko.trackpad` and direct interaction for VoiceOver; the click
 // column lays out Right click, Scroll and a two-unit Left click in any height, each at least 44 × 44 pt, with
 // identifiers `darko.click.left` / `.right` / `.scroll`; the glass and clear horizontal-view looks are not ported.
+// Carbon Tier 3: a click button's touch is `@GestureState`, so a touch the system cancels lets the button go.
 import DuoDerived
 import QuartzCore
 import SwiftUI
@@ -294,14 +295,18 @@ struct ClickColumn: View {
 struct ClickButton: View {
     let pad: TrackpadEngine
     let button: BandButton
+    /// A finger is on the button (reset by SwiftUI when the touch ends or is cancelled: `onEnded` never comes then).
+    @GestureState private var touching = false
+    /// The button is down on the Mac (or Scroll is held).
     @State private var pressed = false
 
     var body: some View {
         KeyFace(content: .symbol(button.symbol), pressed: pressed)
             .frame(minWidth: KeyLook.minTouch, minHeight: KeyLook.minTouch)
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !pressed { down() } }
-                .onEnded { _ in up() })
+            .gesture(DragGesture(minimumDistance: 0).updating($touching) { _, state, _ in state = true })
+            .onChange(of: touching) { _, now in
+                if now, !pressed { down() } else if !now, pressed { up() }
+            }
             .sensoryFeedback(.impact(weight: .light), trigger: pressed) { _, new in new }
             .onDisappear { if pressed { up() } }
             .accessibilityElement()

@@ -186,30 +186,26 @@ describe("Room (Durable Object glue)", () => {
     expect(viewer.att).toBeNull();
   });
 
-  it("the alarm sweeps unauthenticated sockets past 10 s", async () => {
+  it("the alarm sweeps unauthenticated sockets past 3 s", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const t0 = Date.now();
     const ctx = new FakeCtx(ROOM);
-    const p = ctx.add("p", att({ id: "p", at: t0 - 4_000, nonce: "n", exp: t0 + 26_000 }));
+    const p = ctx.add("p", att({ id: "p", at: t0 - 1_000, nonce: "n", exp: t0 + 29_000 }));
     const room = await make(ctx);
-    expect(ctx.alarm).toBe(t0 + 6_000);
+    expect(ctx.alarm).toBe(t0 + 2_000);
     expect(p.closed).toBeUndefined();
-    vi.setSystemTime(t0 + 6_000);
+    vi.setSystemTime(t0 + 2_000);
     await room.alarm();
     expect(p.closed).toEqual({ code: 4408, reason: "auth-timeout" });
   });
 
-  it("fetch refuses a mismatched room, a missing upgrade, and a full pending queue", async () => {
+  it("fetch refuses a mismatched room and a missing upgrade (a full pending queue evicts instead: core.test)", async () => {
     const ctx = new FakeCtx(ROOM);
-    for (let i = 0; i < 8; i++) ctx.add(`p${i}`, att({ id: `p${i}`, nonce: "n", exp: Date.now() + 30_000 }));
     const room = await make(ctx);
     const req = (room: string, headers: Record<string, string> = { Upgrade: "websocket" }) =>
       new Request(`https://relay.example/v1/rooms/${room}/ws`, { headers });
     expect((await room.fetch(req("b".repeat(64)))).status).toBe(400);
     expect((await room.fetch(req(ROOM, {}))).status).toBe(426);
-    const full = await room.fetch(req(ROOM));
-    expect(full.status).toBe(429);
-    expect(full.headers.get("Retry-After")).toBe("10");
   });
 });
 
@@ -278,22 +274,31 @@ describe("Room fleet enrollment (env → RoomCore)", () => {
 
 describe("edge router (index.ts)", () => {
   const forwarded: Request[] = [];
-  const routedEnv = {
-    ROOMS: {
-      idFromName: (name: string) => ({ name }),
-      get: (id: { name: string }) => ({
-        fetch: async (r: Request) => {
-          forwarded.push(r);
-          return new Response(`room ${id.name}`);
-        },
-      }),
-    },
-  } as unknown as Env;
+  let enrolledKey: Key;
+  let routedEnv: Env;
+  const routed = (vars: Partial<Env>) =>
+    ({
+      ROOMS: {
+        idFromName: (name: string) => ({ name }),
+        get: (id: { name: string }) => ({
+          fetch: async (r: Request) => {
+            forwarded.push(r);
+            return new Response(`room ${id.name}`);
+          },
+        }),
+      },
+      ...vars,
+    }) as unknown as Env;
   type Incoming = Parameters<typeof worker.fetch>[0];
-  const call = (path: string, init: RequestInit = {}) =>
-    worker.fetch(new Request(`https://relay.example${path}`, init) as Incoming, routedEnv);
+  const call = (path: string, init: RequestInit = {}, e: Env = routedEnv) =>
+    worker.fetch(new Request(`https://relay.example${path}`, init) as Incoming, e);
+  const ws = { headers: { Upgrade: "websocket" } };
 
-  beforeEach(() => void forwarded.splice(0));
+  beforeEach(async () => {
+    forwarded.splice(0);
+    enrolledKey = await newKey();
+    routedEnv = routed({ ALLOWED_HOST_FPS: ` ${"e".repeat(64)}, ${enrolledKey.fp.toUpperCase()}` });
+  });
 
   it("GET /health → 200 ok", async () => {
     const res = await call("/health");
@@ -302,14 +307,32 @@ describe("edge router (index.ts)", () => {
     expect((await call("/health", { method: "POST" })).status).toBe(405);
   });
 
-  it("routes a valid upgrade to idFromName(room)", async () => {
-    const res = await call(`/v1/rooms/${ROOM}/ws`, { headers: { Upgrade: "WebSocket" } });
-    expect(await res.text()).toBe(`room ${ROOM}`);
+  it("routes a valid upgrade for an enrolled Host's room to idFromName(room)", async () => {
+    const res = await call(`/v1/rooms/${enrolledKey.room}/ws`, { headers: { Upgrade: "WebSocket" } });
+    expect(await res.text()).toBe(`room ${enrolledKey.room}`);
     expect(forwarded).toHaveLength(1);
   });
 
+  it("refuses a room no enrolled Host owns with 404, before any Durable Object", async () => {
+    const res = await call(`/v1/rooms/${ROOM}/ws`, ws);
+    expect(res.status).toBe(404);
+    expect(forwarded).toHaveLength(0);
+    // Fail closed: with no valid ALLOWED_HOST_FPS no room is reachable, even a key's own.
+    for (const vars of [{}, { ALLOWED_HOST_FPS: "" }, { ALLOWED_HOST_FPS: "junk" }]) {
+      expect((await call(`/v1/rooms/${enrolledKey.room}/ws`, ws, routed(vars))).status).toBe(404);
+    }
+    // An enrolled list wins over a stray ALLOW_ANY_HOST.
+    const both = routed({ ALLOWED_HOST_FPS: enrolledKey.fp, ALLOW_ANY_HOST: "1" });
+    expect((await call(`/v1/rooms/${ROOM}/ws`, ws, both)).status).toBe(404);
+    expect(forwarded).toHaveLength(0);
+  });
+
+  it("ALLOW_ANY_HOST=1 with no list (local development) routes any room", async () => {
+    const res = await call(`/v1/rooms/${ROOM}/ws`, ws, routed({ ALLOW_ANY_HOST: "1" }));
+    expect(await res.text()).toBe(`room ${ROOM}`);
+  });
+
   it("rejects bad rooms, methods, missing upgrades and unknown paths without touching a room", async () => {
-    const ws = { headers: { Upgrade: "websocket" } };
     expect((await call(`/v1/rooms/${ROOM.slice(1)}/ws`, ws)).status).toBe(400);
     expect((await call(`/v1/rooms/${ROOM.toUpperCase()}/ws`, ws)).status).toBe(400);
     expect((await call(`/v1/rooms/${ROOM}g/ws`, ws)).status).toBe(400);

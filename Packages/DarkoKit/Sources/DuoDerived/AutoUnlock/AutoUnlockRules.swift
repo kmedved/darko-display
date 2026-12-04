@@ -5,7 +5,7 @@
 // reasons not to send, `.relayPath` (until the relayed path is fixed, `allowOnRelay = false`) and `.pinMismatch` (the
 // password goes only to the exact key it was saved for); one request per lock epoch; `stopAfter` tightened from 2 to
 // 1 and counting only a confirmed `wrongPassword` (a timeout or "not ready" typed nothing, or proves nothing);
-// `unlockWait` 8 s (longer than the Host's own 6 s check); darko's local keys; pure notice texts.
+// `unlockWait` 14 s (longer than the Host's own 12 s check, Fable review §2); darko's local keys; pure notice texts.
 import DarkoCore
 import Foundation
 
@@ -17,8 +17,9 @@ public enum AutoUnlockRules {
     /// From sending to the Host's `typed` (it first waits up to 10 s for the lock screen to be ready). If no `typed`
     /// comes in this long, the wait for the outcome starts anyway.
     public static let typedWait: TimeInterval = 12
-    /// From `typed` to `unlocked` / `wrongPassword`: longer than the Host's own 6 s check.
-    public static let unlockWait: TimeInterval = 8
+    /// From `typed` to `unlocked` / `wrongPassword`: longer than the Host's own 12 s check
+    /// (`HostUnlockService.checkMarks`), so a slow but correct unlock is never cut short here.
+    public static let unlockWait: TimeInterval = 14
     /// Auto-unlock over a relayed path stays off until the relayed path's fix lands (blueprint §2.1).
     public static let allowOnRelay = false
 

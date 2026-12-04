@@ -465,7 +465,7 @@ extension DarkoEngineTests {
     /// lease and no `INPUT_RESYNC_ACK`; the Viewer resyncs on generation 2 (the unchanged desktop's checkpoint),
     /// reopens on the correlated ack, and a click 5 ms after `onInputLeaseResumed` is admitted exactly once.
     @Test func m2_inputLease_expiredResyncWaitsForCorrelatedAck() async throws {
-        let rig = M2Rig("resyncAck", linkRTT: { (rttUS: 100_000, jitterUS: 20_000) }, holdableViewerSends: true)
+        let rig = M2Rig("resyncAck", linkRTT: { (rttUS: 100_000, jitterUS: 20_000) })
         let host = rig.host
         var resumedOn: [DarkoHostSession.InputLeaseStatus?] = []
         rig.viewer.onInputLeaseResumed = { resumedOn.append(host.inputLeaseStatus) }
@@ -490,14 +490,15 @@ extension DarkoEngineTests {
         let recovery = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 4 }
         #expect(recovery)
         rig.viewer.picturePresented(captureTimestampsUS: [], presentedUS: 0) // INPUT_RESYNC, held up on its way
-        #expect(rig.viewer.inputLeaseCounters.resyncsSent == 2)
+        let resyncSent = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.resyncsSent == 2 }
+        #expect(resyncSent)
         #expect(!rig.viewer.inputLeaseOpen && rig.viewer.inputLeasePaused && resumedOn.count == 1,
                 "closed until the Host confirms the resync")
         // The click 5 ms later is dropped right here instead of going out to be refused.
         rig.clock.advance(ms: 5)
         #expect(!rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 5, y: 5, a: 1, b: 0))
-        // Fresh leases keep arriving for 625 ms while the resync waits; the Viewer waits with it.
-        for i in 1 ... 5 {
+        // Fresh leases keep arriving for 875 ms while the resync waits; the Viewer waits with it.
+        for i in 1 ... 7 {
             rig.clock.advance(ms: 125)
             rig.heartbeat()
             let arrived = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 4 + i }
@@ -506,9 +507,16 @@ extension DarkoEngineTests {
         #expect(!rig.viewer.inputLeaseOpen && rig.viewer.inputLeasePaused && resumedOn.count == 1)
         #expect(rig.viewer.inputLeaseCounters.resyncsSent == 2 && rig.host.counters.inputResyncsAccepted == 1)
 
-        // The way out recovers: the resync reaches the Host 630 ms after its token was issued (limit 520 ms). A new
-        // generation and its lease, no ack; the Viewer resyncs on it and opens on that resync's ack.
+        // The way out recovers: the resync reaches the Host 880 ms after its token was issued (admission limit
+        // 520 + 250 ms). A new generation and its lease, no ack. One lease of the new generation is no checkpoint;
+        // the next finds nothing new to present, so the Viewer resyncs on generation 2 and opens on that resync's ack.
         rig.releaseViewerSends()
+        let restarted = await waitUntil(rig.pair) {
+            rig.host.counters.inputResyncsRestarted == 1 && rig.viewer.inputLeaseCounters.leasesReceived == 12
+        }
+        #expect(restarted)
+        #expect(!rig.viewer.inputLeaseOpen && resumedOn.count == 1 && rig.viewer.inputLeaseCounters.resyncsSent == 2)
+        rig.heartbeat()
         let resumed = await waitUntil(rig.pair) { resumedOn.count == 2 }
         #expect(resumed)
         #expect(rig.host.counters.inputResyncsRestarted == 1 && rig.host.counters.inputResyncsAccepted == 2)
@@ -527,6 +535,102 @@ extension DarkoEngineTests {
         #expect(rig.inputs.real.map(\.kind) == [Int(DarkoInputKind.buttonDown), Int(DarkoInputKind.buttonUp)])
         #expect(rig.host.inputDropReasons[.staleGeneration] == nil && rig.host.counters.inputsRefused == 0)
         #expect(rig.inputs.synthetic.isEmpty)
+        rig.end()
+    }
+
+    /// Astra's slow reopen, end to end: a 3 s blackout during which the Host's heartbeat keeps issuing leases into
+    /// the stalled stream; when the link comes back the whole backlog reaches the Viewer in one read. The unchanged
+    /// desktop's checkpoint falls due on the backlog's second lease (a token 2.9 s old by then), but the resync goes
+    /// once the read has been applied, on its newest token: accepted the first time (no new generation, no second
+    /// round trip), the gate reopens on its ack, and the first click is admitted once.
+    @Test func m2_inputLease_blackoutBacklogResyncsOnItsNewestToken() async throws {
+        let rig = M2Rig("backlog", linkRTT: { (rttUS: 100_000, jitterUS: 20_000) })
+        rig.start()
+        let firstLease = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 1 }
+        #expect(firstLease)
+        rig.heartbeat()
+        let open = await waitUntil(rig.pair) {
+            rig.viewer.inputLeaseOpen && rig.host.counters.inputLeaseAcksValid == 3
+        }
+        #expect(open && rig.host.inputLeaseStatus?.admissionLimitMs == 770)
+
+        // The blackout: both directions stall; 24 heartbeats' leases queue on the link.
+        rig.holdHostSends()
+        rig.holdViewerSends()
+        for _ in 1 ... 24 {
+            rig.clock.advance(ms: 125)
+            rig.heartbeat()
+        }
+        let paused = await waitUntil(rig.pair) { rig.viewer.inputLeasePaused }
+        #expect(paused && rig.viewer.inputLeaseCounters.leasesReceived == 3)
+
+        // The link is back: the backlog in one read.
+        rig.releaseViewerSends()
+        rig.releaseHostSends()
+        let resumed = await waitUntil(rig.pair) { rig.viewer.inputLeaseOpen }
+        #expect(resumed)
+        #expect(rig.viewer.inputLeaseCounters.leasesReceived == 3 + 24 + 1, "the backlog, then the resync's lease")
+        #expect(rig.viewer.inputLeaseCounters.resyncsSent == 2 && rig.viewer.inputLeaseCounters.resyncAcksAccepted == 2)
+        #expect(rig.host.counters.inputResyncsRestarted == 0 && rig.host.counters.inputResyncsAccepted == 2)
+        #expect(rig.host.counters.inputGenerationsInvalidated == 0)
+        let status = try #require(rig.host.inputLeaseStatus)
+        #expect(status.generation == 1 && !status.awaitingResync)
+        #expect(status.diagnostics.lastResyncAccepted && status.diagnostics.lastResyncTokenAgeUS == 0,
+                "the backlog's newest token, issued as the link came back")
+        let silenceStart = try #require(status.diagnostics.lastSilenceStartUS)
+        #expect(status.diagnostics.lastSilenceEndUS == silenceStart + 3_000_000)
+        #expect(rig.hostLog.lines.contains(
+            "darko: input resync accepted (token 0 ms old, limit 770 ms; after 3000 ms of Viewer silence)"))
+        let recovery = try #require(rig.viewer.inputLeaseRecovery)
+        #expect(recovery.isComplete && recovery.reason == .leaseExpired)
+        #expect(recovery.resyncsSent == 1 && recovery.leasesReceived == 25)
+        #expect(rig.viewerLog.lines.contains { $0.hasPrefix("darko: input recovery ") && $0.contains("×1") })
+
+        // The first click after onInputLeaseResumed: admitted, exactly once.
+        rig.clock.advance(ms: 5)
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 300, y: 400, a: 1, b: 0))
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonUp, x: 300, y: 400, a: 1, b: 0))
+        let clicked = await waitUntil(rig.pair) { rig.inputs.real.count == 2 }
+        #expect(clicked && rig.host.counters.inputsRefused == 0 && rig.inputs.synthetic.isEmpty)
+        #expect(rig.hostLog.lines.contains("darko: first input after resync admitted (token 5 ms old, limit 770 ms)"))
+        rig.end()
+    }
+
+    /// A jitter spike on the way out, end to end: a click stamped on a lease held 125 ms spends 450 ms getting to
+    /// the Host (575 ms old there: past the 520 ms age limit, within the 770 ms admission limit) while the heartbeat's
+    /// leases keep reaching the Viewer. Admitted once; no pause, no new generation.
+    @Test func m2_inputLease_jitterSpikeClickIsAdmitted() async throws {
+        let rig = M2Rig("jitter", linkRTT: { (rttUS: 100_000, jitterUS: 20_000) })
+        rig.start()
+        let firstLease = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 1 }
+        #expect(firstLease)
+        rig.heartbeat()
+        let open = await waitUntil(rig.pair) { rig.viewer.inputLeaseOpen }
+        #expect(open)
+        rig.heartbeat() // the lease the click is stamped with
+        let leased = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 4 }
+        #expect(leased)
+
+        rig.clock.advance(ms: 125)
+        rig.holdViewerSends()
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 10, y: 20, a: 1, b: 0))
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonUp, x: 10, y: 20, a: 1, b: 0))
+        for i in 1 ... 3 {
+            rig.clock.advance(ms: 125)
+            rig.heartbeat()
+            let arrived = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 4 + i }
+            #expect(arrived)
+        }
+        rig.clock.advance(ms: 75)
+        rig.releaseViewerSends()
+        let clicked = await waitUntil(rig.pair) { rig.inputs.real.count == 2 }
+        #expect(clicked)
+        #expect(rig.inputs.real.map(\.kind) == [Int(DarkoInputKind.buttonDown), Int(DarkoInputKind.buttonUp)])
+        #expect(rig.host.inputDropReasons.isEmpty && rig.inputs.synthetic.isEmpty)
+        let status = try #require(rig.host.inputLeaseStatus)
+        #expect(status.maxAgeMs == 520 && status.admissionLimitMs == 770)
+        #expect(status.diagnostics.lastAdmittedTokenAgeUS == 575_000 && status.diagnostics.admittedWithinHeadroom == 2)
+        #expect(status.generation == 1 && rig.viewer.inputLeaseOpen && !rig.viewer.inputLeasePaused)
         rig.end()
     }
 
@@ -651,6 +755,220 @@ extension DarkoEngineTests {
         let refused = await waitUntil(rig.pair) { rig.host.inputDropReasons[.missingStamp] == 1 }
         #expect(refused)
         #expect(rig.inputs.real.count == 1)
+        rig.end()
+    }
+
+    /// Carbon's encode stall: a click whose token was 250 ms old when the Host's transport took it in, handled 400 ms
+    /// later behind a slow encode tick (650 ms after issue, past the 600 ms admission limit), is judged at its
+    /// arrival and admitted. The same click judged when the engine queue gets to it (a clock the engine's arrivals
+    /// aren't on) is refused as expired.
+    @Test func m2_inputLease_arrivalOutlivesEncodeStall() async throws {
+        for judgedAtArrival in [true, false] {
+            let rig = M2Rig("stall-\(judgedAtArrival)", arrivalsOnClock: judgedAtArrival)
+            rig.start()
+            let first = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 1 }
+            #expect(first)
+            rig.heartbeat()
+            let open = await waitUntil(rig.pair) {
+                rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false
+            }
+            try #require(open)
+            #expect(rig.host.inputLeaseStatus?.admissionLimitMs == 600)
+
+            // A fresh lease; the click goes 5 ms after it and reaches the Host's transport 250 ms after its issue.
+            let leasesBefore = rig.viewer.inputLeaseCounters.leasesReceived
+            rig.heartbeat()
+            let fresh = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived > leasesBefore }
+            #expect(fresh)
+            rig.holdViewerSends()
+            rig.clock.advance(ms: 5)
+            #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 10, y: 20, a: 1, b: 0))
+            await rig.idle(0.05)   // on the link, held at the Host's end
+            #expect(rig.host.counters.inputsAdmitted + rig.host.counters.inputsRefused == 0)
+            rig.clock.advance(ms: 245)
+            let arrivedUS = rig.clock.nowUS
+            // The engine queue gets to it after a 400 ms encode tick.
+            rig.clock.advance(ms: 400)
+            rig.releaseViewerSends(arrivedUS: arrivedUS)
+            let handled = await waitUntil(rig.pair) {
+                rig.host.counters.inputsAdmitted + rig.host.counters.inputsRefused == 1
+            }
+            #expect(handled)
+            if judgedAtArrival {
+                #expect(rig.inputs.real.map(\.kind) == [Int(DarkoInputKind.buttonDown)], "admitted at its arrival")
+                #expect(rig.host.inputLeaseStatus?.diagnostics.lastAdmittedTokenAgeUS == 250_000)
+                #expect(rig.host.inputDropReasons[.expired] == nil && rig.host.inputLeaseStatus?.heldButtons == [0])
+            } else {
+                #expect(rig.inputs.real.isEmpty && rig.host.inputDropReasons[.expired] == 1,
+                        "judged 650 ms after issue: expired")
+            }
+            rig.end()
+        }
+    }
+
+    /// The heartbeat runs on its own queue: while a 400 ms encode tick holds the engine queue, leases keep going
+    /// straight to the control stream, issued and sent in order.
+    @Test func m2_inputLease_heartbeatOutlivesEncodeStall() async throws {
+        let sends = M2ControlSends()
+        var options = M2Rig.options
+        options.inputLeaseAutoHeartbeat = true
+        let rig = M2Rig("leaseQueue", options: options, sendControl: { sends.append($0) })
+        rig.start()
+        let direct = await waitUntil(rig.pair) { sends.leases.count >= 2 }
+        #expect(direct, "straight to the control stream once the engine is past its HELLO")
+        let before = sends.leases.count
+        let queue = rig.queue
+        queue.async { Thread.sleep(forTimeInterval: 0.4) }   // a slow encode tick
+        try await Task.sleep(for: .milliseconds(390))
+        let during = sends.leases.count - before
+        #expect(during >= 2, "heartbeats went on during the stall (\(during))")
+        let leases = sends.leases
+        #expect(zip(leases, leases.dropFirst()).allSatisfy { $0.token < $1.token && $0.generation == $1.generation },
+                "in the order issued")
+        rig.end()
+    }
+
+    /// An `UNLOCK_REQUEST` on a relayed path is `unavailable` at once; one waiting for the lock screen types nothing
+    /// if the Host's setting goes off, the path becomes relayed, or the session ends meanwhile (the end cancels it).
+    @Test func m2_autoUnlock_rechecksAfterTheTypingGate() async throws {
+        let mac = FakeMac()
+        let suite = "darko.tests.unlock.gate.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let rig = M2Rig("unlockGate")
+        let service = HostUnlockService(environment: mac.environment(defaults: defaults))
+        rig.host.unlockService = service
+        var results: [DarkoUnlockResult] = []
+        rig.viewer.onUnlockResult = { results.append($0) }
+        rig.start()
+        let first = await waitUntil(rig.pair) { rig.viewer.lockState != nil }
+        #expect(first)
+        mac.screen = UnlockLockScreen(locked: true, displayAwake: true, fieldReady: true)
+        rig.host.screenLockChanged(true)
+        let ready = await waitUntil(rig.pair) { rig.viewer.lockState?.state == .lockedReady }
+        #expect(ready)
+        func ask(_ id: UInt16, _ password: String) throws {
+            #expect(rig.viewer.sendUnlock(try #require(DarkoUnlockRequest(requestID: id, epoch: 1,
+                                                                          password: Array(password.utf8)))))
+        }
+        let direct = PacketPathInfo.directUDP
+        let relayed = PacketPathInfo(kind: .ice, route: .relayed, relayProtocol: .udp, isRemotePath: true)
+
+        // Relayed: refused by the session, the service never asked.
+        rig.stream.pathInfo = relayed
+        try ask(1, "relayed-pw")
+        let refused = await waitUntil(rig.pair) { results.count == 1 }
+        #expect(refused && results.last?.result == .unavailable && service.counters.requests == 0)
+        rig.stream.pathInfo = direct
+        let directAgain = await waitUntil(rig.pair) { !rig.host.isRelayedPath }
+        #expect(directAgain)
+
+        // The setting goes off while the gate waits for the lock screen to settle.
+        let settingHold = M2Hold()
+        mac.holdWaits = settingHold
+        try ask(2, "setting-pw")
+        let waitingForSetting = await waitUntil(rig.pair) { settingHold.waiters == 1 }
+        #expect(waitingForSetting)
+        mac.settingEnabled = false
+        mac.holdWaits = nil
+        settingHold.open()
+        let settingRefused = await waitUntil(rig.pair) { results.count == 2 }
+        #expect(settingRefused && results.last?.result == .unavailable && results.last?.requestID == 2)
+        mac.settingEnabled = true
+
+        // The path becomes relayed while the gate waits.
+        let pathHold = M2Hold()
+        mac.holdWaits = pathHold
+        try ask(3, "path-pw")
+        let waitingForPath = await waitUntil(rig.pair) { pathHold.waiters == 1 }
+        #expect(waitingForPath)
+        rig.stream.pathInfo = relayed
+        mac.holdWaits = nil
+        pathHold.open()
+        let pathRefused = await waitUntil(rig.pair) { results.count == 3 }
+        #expect(pathRefused && results.last?.result == .unavailable && results.last?.requestID == 3)
+        rig.stream.pathInfo = direct
+        let directOnceMore = await waitUntil(rig.pair) { !rig.host.isRelayedPath }
+        #expect(directOnceMore)
+
+        // The session ends while the gate waits: cancelled, nothing typed, nothing answered.
+        let endHold = M2Hold()
+        mac.holdWaits = endHold
+        try ask(4, "gone-pw")
+        let waitingAtEnd = await waitUntil(rig.pair) { endHold.waiters == 1 }
+        #expect(waitingAtEnd)
+        let sentBefore = rig.host.counters.unlockResultsSent
+        rig.end()
+        mac.holdWaits = nil
+        endHold.open()
+        await rig.idle(0.2)
+        #expect(!service.inFlight)
+        #expect(rig.host.counters.unlockResultsSent == sentBefore, "its session is gone: no answer")
+        #expect(mac.typed.isEmpty && service.counters.typed == 0, "nothing typed, whatever the reason")
+        #expect(service.counters.requests == 3 && service.counters.refused == 3 && service.consecutiveWrong == 0)
+    }
+
+    /// `setAppLocked` reaches the sound's output at once, before any packet, and again at the next attach while
+    /// locked; opened, it goes at once too.
+    @Test func m2_appLock_forwardsToPlaybackAtOnce() async {
+        let rig = M2Rig("appLock")
+        #expect(!rig.viewer.appLocked)
+        rig.viewer.setAppLocked(true)
+        #expect(rig.viewer.appLocked && rig.playback.events.last == .appLocked(true))
+        rig.viewer.detach()
+        rig.viewer.attach(engine: rig.pair.viewer, queue: rig.queue)
+        #expect(Array(rig.playback.events.suffix(3)) == [.started, .muted(false), .appLocked(true)],
+                "a new connection's output is told again")
+        rig.viewer.setAppLocked(false)
+        #expect(!rig.viewer.appLocked && rig.playback.events.last == .appLocked(false))
+        rig.end()
+    }
+
+    /// A static desktop's checkpoint (a second lease with nothing pending to present) stands for a picture only once
+    /// the grid has shown one: before its first picture the gate stays closed however many leases come. A new
+    /// generation while closed starts the count again: one lease of it is no checkpoint, the next is.
+    @Test func m2_inputLease_checkpointNeedsTheGridsPictureAndTheGeneration() async throws {
+        let rig = M2Rig("checkpoint")
+        rig.start(pictureShown: false)
+        let first = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 1 }
+        #expect(first)
+        for i in 2 ... 4 {
+            rig.heartbeat()
+            let arrived = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == i }
+            #expect(arrived)
+        }
+        await rig.idle(0.1)
+        #expect(!rig.viewer.inputLeaseOpen && rig.viewer.inputLeaseCounters.resyncsSent == 0,
+                "no picture of this grid yet: three leases are no checkpoint")
+        rig.viewer.pictureReady()
+        let open = await waitUntil(rig.pair) {
+            rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false
+        }
+        #expect(open && rig.viewer.inputLeaseCounters.resyncsSent == 1)
+
+        // Closed by a blackout; one lease of generation 1 comes back, then a display switch's generation 2.
+        rig.clock.advance(ms: 3_000)
+        let paused = await waitUntil(rig.pair) { rig.viewer.inputLeasePaused }
+        #expect(paused)
+        var received = rig.viewer.inputLeaseCounters.leasesReceived
+        rig.heartbeat()
+        let back = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == received + 1 }
+        #expect(back)
+        rig.host.invalidateInputGeneration(reason: .displaySwitch)
+        let second = await waitUntil(rig.pair) {
+            rig.viewer.inputLeaseCounters.leasesReceived == received + 2 && rig.host.inputLeaseStatus?.generation == 2
+        }
+        #expect(second)
+        await rig.idle(0.1)
+        #expect(!rig.viewer.inputLeaseOpen && rig.viewer.inputLeaseCounters.resyncsSent == 1,
+                "one lease of the new generation is no checkpoint")
+        received = rig.viewer.inputLeaseCounters.leasesReceived
+        rig.heartbeat()
+        let reopened = await waitUntil(rig.pair) {
+            rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.generation == 2
+                && rig.host.inputLeaseStatus?.awaitingResync == false
+        }
+        #expect(reopened && rig.viewer.inputLeaseCounters.resyncsSent == 2)
         rig.end()
     }
 
@@ -821,13 +1139,13 @@ private final class M2Rig {
     let viewerLog: M2Lines
     let bulkTimes: M2Times
     let initialRateLimit: RateLimit
-    /// With `holdableViewerSends`: the queue the Viewer session sends to the Host through (targeting `queue`), so a
-    /// test can hold its outbound direction back (`holdViewerSends`) while the Host's messages still arrive.
-    let viewerSends: DispatchQueue?
 
+    /// `arrivalsOnClock`: the Host judges each arrival as stamped, on the lease clock (the pair's control reads
+    /// arrive on it). `sendControl`: the lease queue's direct send (nil: every lease through the engine queue).
     init(_ label: String, options: DarkoHostSession.Options = M2Rig.options, viewerFeatures: DarkoFeatures = .all,
          audio: Bool = false, capturer: (any OverviewCapturing)? = nil, path: PacketPathInfo = .directUDP,
-         linkRTT: DarkoHostSession.LinkRTTLookup? = nil, holdableViewerSends: Bool = false,
+         linkRTT: DarkoHostSession.LinkRTTLookup? = nil, arrivalsOnClock: Bool = false,
+         sendControl: (@Sendable (Data) -> Void)? = nil,
          makeAudioSource: DarkoHostSession.AudioSourceMaker? = nil) {
         let queue = DispatchQueue(label: "test.engine.m2.\(label)")
         let clock = LeaseClock()
@@ -847,28 +1165,26 @@ private final class M2Rig {
         stream.pathInfo = path
         let pair = queue.sync { DarkoPair(queue: queue, width: 256, height: 256, video: false) }
         let host = DarkoHostSession(encodeQueue: queue, options: options, makeAudioSource: makeAudioSource,
-                                    clock: { clock.nowUS }, overviewCapturer: capturer,
-                                    screenRecordingAllowed: { true })
+                                    clock: { clock.nowUS }, arrivalsOnClock: arrivalsOnClock,
+                                    overviewCapturer: capturer, screenRecordingAllowed: { true })
         let hostLog = M2Lines()
         host.onLog = { hostLog.append($0) }
         host.sessionBegan(darkoStream: stream, peer: DarkoPeer())
         let inputs = M2InputLog()
         let initialRateLimit = queue.sync {
+            if arrivalsOnClock { pair.hostArrivals = { clock.nowUS } }
             let initial = pair.host.rateLimit
             pair.host.onInput = { kind, x, y, a, b in
                 inputs.append(M2Input(kind: kind, x: x, y: y, a: a, b: b, synthetic: false))
             }
-            host.configure(engine: pair.host, darkoStream: stream, linkRTT: linkRTT,
+            host.configure(engine: pair.host, darkoStream: stream, linkRTT: linkRTT, sendControl: sendControl,
                            injectSyntheticRelease: { kind, x, y, a, b in
                                inputs.append(M2Input(kind: Int(kind), x: Int(x), y: Int(y), a: Int(a), b: Int(b),
                                                      synthetic: true))
                            }) { _ in }
             return initial
         }
-        let viewerSends = holdableViewerSends
-            ? DispatchQueue(label: "test.engine.m2.\(label).viewerSends", target: queue) : nil
-        viewer.attach(engine: pair.viewer, queue: viewerSends ?? queue)
-        self.viewerSends = viewerSends
+        viewer.attach(engine: pair.viewer, queue: queue)
         self.queue = queue
         self.pair = pair
         self.stream = stream
@@ -883,9 +1199,12 @@ private final class M2Rig {
         self.initialRateLimit = initialRateLimit
     }
 
-    func start() {
+    /// The handshake; then (`pictureShown`) the headless Viewer's first picture of the grid, the static desktop the
+    /// lease's checkpoint then stands for.
+    func start(pictureShown: Bool = true) {
         let pair = pair
         queue.sync { pair.start() }
+        if pictureShown { viewer.pictureReady() }
     }
 
     func end() {
@@ -899,10 +1218,30 @@ private final class M2Rig {
         queue.sync { host.heartbeatInputLease() }
     }
 
-    /// The Viewer's outbound direction stalls: what its session sends waits, in order (`holdableViewerSends`).
-    func holdViewerSends() { viewerSends?.suspend() }
-    /// …and flows again.
-    func releaseViewerSends() { viewerSends?.resume() }
+    /// The Viewer → Host direction stalls: what the Viewer sends waits on the link, in order.
+    func holdViewerSends() {
+        let pair = pair
+        queue.sync { pair.holdsToHost = true }
+    }
+
+    /// …and flows again: what waited arrives in one read (taken in by the Host's transport at `arrivedUS`: default
+    /// now).
+    func releaseViewerSends(arrivedUS: UInt64? = nil) {
+        let pair = pair
+        queue.sync { pair.releaseToHost(arrivedUS: arrivedUS) }
+    }
+
+    /// The Host → Viewer direction stalls: what the Host sends waits on the link, in order.
+    func holdHostSends() {
+        let pair = pair
+        queue.sync { pair.holdsToViewer = true }
+    }
+
+    /// …and flows again: the whole backlog arrives in one read, as QUIC hands it over after a blackout.
+    func releaseHostSends() {
+        let pair = pair
+        queue.sync { pair.releaseToViewer() }
+    }
 
     /// A total blackout: everything sent either way vanishes while on.
     func silence(_ on: Bool) {
@@ -1041,27 +1380,225 @@ private final class FakeMac: UnlockPasswordTyping {
     var screen = UnlockLockScreen(locked: false, displayAwake: true, fieldReady: true)
     var clock: TimeInterval = 1_000
     var correctPassword: [UInt8] = []
+    /// The Host's "Allow Darko Devices to Unlock This Mac" setting.
+    var settingEnabled = true
+    /// While set, each of the service's waits waits on it first (the test acts meanwhile).
+    var holdWaits: M2Hold?
     /// What was typed, as text (the test's own copy).
     var typed: [String] = []
     var wakes = 0
+    /// A slow lock screen: the right password unlocks the Mac this long after it is typed (virtual clock).
+    var unlockDelay: TimeInterval?
+    private var unlockAt: TimeInterval?
 
     func type(password: [UInt8]) {
         typed.append(String(decoding: password, as: UTF8.self))
-        if !correctPassword.isEmpty, password == correctPassword { screen.locked = false }
+        guard !correctPassword.isEmpty, password == correctPassword else { return }
+        if let unlockDelay { unlockAt = clock + unlockDelay } else { screen.locked = false }
     }
 
-    func environment(defaults: UserDefaults) -> HostUnlockService.Environment {
+    /// The lock screen now (a slow unlock lands once its time has come).
+    func read() -> UnlockLockScreen {
+        if let at = unlockAt, clock >= at {
+            screen.locked = false
+            unlockAt = nil
+        }
+        return screen
+    }
+
+    func environment(defaults: UserDefaults,
+                     checkMarks: [Double] = HostUnlockService.checkMarks) -> HostUnlockService.Environment {
         HostUnlockService.Environment(
-            probe: { [unowned self] in self.screen },
-            settingEnabled: { true },
+            probe: { [unowned self] in self.read() },
+            settingEnabled: { [unowned self] in self.settingEnabled },
             accessibilityTrusted: { true },
             typer: self,
             wakeDisplay: { [unowned self] in self.wakes += 1 },
             clock: { [unowned self] in self.clock },
             sleep: { [unowned self] seconds in
+                if let hold = self.holdWaits { await hold.wait() }
                 self.clock += seconds
                 await Task.yield()
             },
-            defaults: defaults)
+            defaults: defaults, checkMarks: checkMarks)
+    }
+}
+
+/// Holds a wait back until `open()` (main).
+@MainActor
+private final class M2Hold {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+    private(set) var waiters = 0
+
+    func wait() async {
+        guard !isOpen else { return }
+        waiters += 1
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let waiting = continuations
+        continuations = []
+        for c in waiting { c.resume() }
+    }
+}
+
+/// What went straight to the control stream (the lease queue's sends), any thread.
+private final class M2ControlSends: Sendable {
+    private let sent = OSAllocatedUnfairLock<[Data]>(initialState: [])
+
+    func append(_ data: Data) { sent.withLock { $0.append(data) } }
+
+    /// The `INPUT_LEASE`s among them, in order.
+    var leases: [DarkoInputLease] {
+        sent.withLock { $0 }.flatMap { data -> [DarkoInputLease] in
+            var deframer = ControlDeframer()
+            deframer.append(data)
+            var out: [DarkoInputLease] = []
+            while let event = deframer.next() {
+                guard case .message(.darkoExtension(let sub, let body)) = event,
+                      case .inputLease(let lease)? = DarkoExtMessage.decode(sub: sub, payload: body[...]) else { continue }
+                out.append(lease)
+            }
+            return out
+        }
+    }
+}
+
+// MARK: - Fable review §2: a drag held across an in-session rebuild
+
+extension DarkoEngineTests {
+    /// What Glass Act runs for a display switch, an auto-scale rung or a RESIZE while the session stays up:
+    /// `configure` again for the same connection (`reconfigureEngineInSession`). By then the Host's input mapping is
+    /// already the NEW picture's, so the drag is let go of at its pointer carried into the new picture's pixels,
+    /// never at the old picture's coordinates (adapted from the review's
+    /// `review_inputLease_inSessionRebuildKeepsADragHeld`).
+    @Test func fable_inputLease_inSessionRebuildReleasesAtTheRemappedPointer() async throws {
+        let rig = M2Rig("fable-rebuild")
+        rig.start()
+        let firstLease = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived >= 1 }
+        try #require(firstLease)
+        rig.heartbeat()
+        let open = await waitUntil(rig.pair) {
+            rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false
+        }
+        try #require(open)
+
+        // A drag under way near the right edge of the 256 × 256 picture.
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 250, y: 100, a: 1, b: 0))
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.move, x: 255, y: 100, a: 0, b: 0))
+        let held = await waitUntil(rig.pair) {
+            rig.host.inputLeaseStatus?.heldButtons == [0] && rig.host.counters.inputsAdmitted == 2
+        }
+        try #require(held)
+
+        // The rebuild: a 512 × 512 engine (the capture scaled back to native) on the same connection.
+        let host = rig.host, stream = rig.stream, inputs = rig.inputs, queue = rig.queue
+        let rebuilt = queue.sync { DarkoPair(queue: queue, width: 512, height: 512, video: false) }
+        queue.sync {
+            host.configure(engine: rebuilt.host, darkoStream: stream,
+                           injectSyntheticRelease: { kind, x, y, a, b in
+                               inputs.append(M2Input(kind: Int(kind), x: Int(x), y: Int(y), a: Int(a), b: Int(b),
+                                                     synthetic: true))
+                           }) { _ in }
+        }
+        // (255, 100) of 256 × 256 is (510, 200) of 512 × 512: where the press is on the Mac.
+        #expect(rig.inputs.synthetic == [M2Input(kind: 3, x: 510, y: 200, a: 1, b: 0, synthetic: true)])
+        #expect(rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
+        #expect(rig.host.inputLeaseStatus?.awaitingResync == true, "a new generation")
+        rig.end()
+    }
+}
+
+// MARK: - Fable review §2: a slow but correct unlock is never a wrong password
+
+extension DarkoEngineTests {
+    private func unlockAttempt(_ service: HostUnlockService, mac: FakeMac, peer: DarkoPeer, id: UInt16,
+                               password: String) async throws -> [UnlockResultCode] {
+        let request = try #require(DarkoUnlockRequest(requestID: id, epoch: service.epoch,
+                                                      password: Array(password.utf8)))
+        var results: [UnlockResultCode] = []
+        await service.handle(UnlockRequestBox(request), peer: peer) { results.append($0.result) }
+        return results
+    }
+
+    /// The lock screen takes 10 s to go after the right password (displays waking, FileVault): judged within the
+    /// 12 s check, `unlocked`, no strike and no cooldown.
+    @Test func fable_autoUnlock_slowCorrectUnlockIsNoMiss() async throws {
+        let mac = FakeMac()
+        let suite = "darko.tests.unlock.slow.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = HostUnlockService(environment: mac.environment(defaults: defaults))
+        let peer = DarkoPeer(fingerprint: "slow-key")
+        mac.screen = UnlockLockScreen(locked: true, displayAwake: true, fieldReady: true)
+        service.lockChanged(locked: true)
+        mac.correctPassword = Array("right".utf8)
+        mac.unlockDelay = 10
+        let results = try await unlockAttempt(service, mac: mac, peer: peer, id: 1, password: "right")
+        #expect(results == [.typed, .unlocked])
+        #expect(service.counters.wrong == 0 && service.consecutiveWrong == 0)
+        #expect(HostUnlockService.checkMarks.last == 12 && AutoUnlockRules.unlockWait > 12)
+    }
+
+    /// Past the 12 s check the attempt is judged wrong, but a Mac that unlocks within the grace takes it back: the
+    /// key's cooldown ends and the next lock may be unlocked again. Long after the grace, the miss stands.
+    @Test func fable_autoUnlock_lateUnlockRetractsTheMiss() async throws {
+        let mac = FakeMac()
+        let suite = "darko.tests.unlock.late.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = HostUnlockService(environment: mac.environment(defaults: defaults))
+        let peer = DarkoPeer(fingerprint: "late-key")
+        mac.screen = UnlockLockScreen(locked: true, displayAwake: true, fieldReady: true)
+        service.lockChanged(locked: true)
+        mac.correctPassword = Array("right".utf8)
+        mac.unlockDelay = 16
+        #expect(try await unlockAttempt(service, mac: mac, peer: peer, id: 1, password: "right")
+                == [.typed, .wrongPassword])
+        #expect(service.counters.wrong == 1 && service.consecutiveWrong == 1)
+        mac.clock += 4                                   // 16 s after typing: the lock screen goes
+        #expect(!mac.read().locked)
+        service.lockChanged(locked: false)
+        #expect(service.counters.wrongRetracted == 1 && service.consecutiveWrong == 0)
+        // The next lock: the key may unlock again (no 15-minute cooldown).
+        mac.screen.locked = true
+        service.lockChanged(locked: true)
+        #expect(service.lockState(for: peer).canUnlock)
+        mac.unlockDelay = nil
+        #expect(try await unlockAttempt(service, mac: mac, peer: peer, id: 2, password: "right")
+                == [.typed, .unlocked])
+
+        // A wrong password, and the Mac unlocked by hand a minute later: the miss stands.
+        mac.screen.locked = true
+        service.lockChanged(locked: true)
+        #expect(try await unlockAttempt(service, mac: mac, peer: peer, id: 3, password: "wrong")
+                == [.typed, .wrongPassword])
+        mac.clock += 60
+        mac.screen.locked = false
+        service.lockChanged(locked: false)
+        #expect(service.counters.wrongRetracted == 1)
+        mac.screen.locked = true
+        service.lockChanged(locked: true)
+        #expect(!service.lockState(for: peer).canUnlock && service.lockState(for: peer).reason == .rateLimited)
+    }
+
+    /// The check marks are the Host's to set (fast timing for tests, or a stricter Host).
+    @Test func fable_autoUnlock_checkMarksAreConfigurable() async throws {
+        let mac = FakeMac()
+        let suite = "darko.tests.unlock.marks.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = HostUnlockService(environment: mac.environment(defaults: defaults, checkMarks: [0.5, 1]))
+        mac.screen = UnlockLockScreen(locked: true, displayAwake: true, fieldReady: true)
+        service.lockChanged(locked: true)
+        mac.correctPassword = Array("right".utf8)
+        mac.unlockDelay = 2
+        let typedAt = mac.clock
+        #expect(try await unlockAttempt(service, mac: mac, peer: DarkoPeer(fingerprint: "k"), id: 1,
+                                        password: "right") == [.typed, .wrongPassword])
+        #expect(mac.clock - typedAt < 2, "judged at 1 s")
     }
 }

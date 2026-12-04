@@ -182,6 +182,9 @@ final class DarkoViewerExtension: ViewerExtension {
     private func pathChanged(_ info: PacketPathInfo, generation: Int) {
         guard generation == dialGeneration, let dial else { return }
         session.setAway(Self.isAway(host: dial.host, path: info))
+        // Auto-Unlock's relayed rule follows the path live, not just its reading at HELLO: refused as soon as a
+        // relay takes over, asked again once the path is direct.
+        autoUnlock?.pathChanged(Self.autoUnlockPath(info))
     }
 
     private func displayRefreshChanged() {
@@ -218,7 +221,11 @@ final class DarkoViewerExtension: ViewerExtension {
     }
 
     private var unlockPath: AutoUnlockRules.Path {
-        dial?.controller.pathInfo.route == .relayed ? .relayed : .direct
+        dial.map { Self.autoUnlockPath($0.controller.pathInfo) } ?? .direct
+    }
+
+    private static func autoUnlockPath(_ info: PacketPathInfo) -> AutoUnlockRules.Path {
+        info.route == .relayed ? .relayed : .direct
     }
 
     private func lockStateArrived(_ state: DarkoLockState) {
@@ -243,7 +250,11 @@ final class DarkoViewerExtension: ViewerExtension {
         guard session.hostCapsKnown else { return watchForHello(generation: generation) }
         settings.noteHost(host: dial.host, port: dial.port, speaksDarko: session.hostSupportsDarko)
         let observed = dial.controller.observedHostFingerprint
-        if let observed {
+        // A relay or Direct Wireless win is dialed at the record's first address, which that Connect never reached:
+        // it isn't the address that worked (`lastWorkingAddress`), and it proves nothing about which key that
+        // address holds (no "Key Changed" for it). The path's pinned handshake proved the record's own key.
+        let viaHeldPath = directory.pathDial.isRelayDial || directory.pathDial.isLinkDial
+        if let observed, !viaHeldPath {
             directory.sessionVerified(host: dial.host, port: dial.port, fingerprint: observed)
         }
         // The pinned handshake passed: a link's standby relay ends (`bye`), and a Mac reached over peer-to-peer

@@ -31,7 +31,9 @@ public struct DarkoInputLease: Equatable, Sendable {
 
     public var generation: UInt16
     public var token: UInt32
-    /// How long after its issue (Host clock) the token still admits input; the Viewer applies it from receipt.
+    /// The token's age limit. The Viewer stamps with it for this long from receipt; the Host admits what it stamped
+    /// for this long from issue plus the stamp's trip (`HostInputLeaseGate.transitHeadroomMs`), and counts the
+    /// token's echo only within it.
     public private(set) var maxAgeMs: UInt16
     /// The Host's lease interval.
     public private(set) var heartbeatMs: UInt16

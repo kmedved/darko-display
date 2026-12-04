@@ -94,7 +94,22 @@ struct SessionLayoutTests {
     func foldingShutFreezes() async throws {
         let (model, presentation) = Fixtures.session(layout: .duoLaptop(fold: Fixtures.laptopFold))
         #expect(!model.geometryFrozen)
+        // A click button held on the deck and ⌘ latched on the band, all going to the Mac.
+        let sink = RecordingSink()
+        model.inputGate.open(to: sink)
+        presentation.trackpad.setCanvas(width: 1920, height: 1080)
+        presentation.trackpad.hostPointer(x: 960, y: 540)
+        presentation.trackpad.pressButton(0, time: 1)
+        presentation.keyboard.tapModifier(.command)
+        #expect(presentation.trackpad.heldButtons == [0])
+        #expect(presentation.keyboard.latch(of: .command) != .off)
+        #expect(sink.buttonDowns.count == 1)
+
         presentation.layoutChanged(to: .duoCover)
+        // Nothing stays down on a Mac the user can no longer reach: the button goes up, the latch goes.
+        #expect(presentation.trackpad.heldButtons.isEmpty)
+        #expect(presentation.keyboard.latch(of: .command) == .off)
+        #expect(sink.events.contains { $0.kind == InputKind.buttonUp }, "\(sink.events)")
         #expect(model.geometryFrozen)
         #expect(model.currentGeometryRequest == nil)
         #expect(presentation.savedPresentation != nil)
@@ -172,6 +187,37 @@ struct SessionLayoutTests {
         #expect(abs(picture.midY - Fixtures.padSize.height / 2) <= 1)
         #expect(r.probe("darko.trackpad") == nil)
         try expectTargets(r)
+    }
+
+    @Test("iPad: Hide Controls puts the capsule away for a 44 pt pill in the corner, which brings it back")
+    func padHidesTheControls() async throws {
+        let (_, presentation) = Fixtures.session(layout: .pad)
+        // Under the tests the capsule never hides by itself (UI tests and layout tests look for it).
+        #expect(!presentation.controlsAutoHide.enabled)
+        let r = Rendered(SessionContainer(presentation: presentation, canvasOverride: Fixtures.canvas),
+                         size: Fixtures.padSize)
+        defer { r.close() }
+        await r.settle()
+        let hide = try #require(r.probe("darko.control.hideControls"), "probes: \(r.probes)")
+        #expect(hide.frame.width >= 44 - 0.5 && hide.frame.height >= 44 - 0.5)
+        #expect(r.probe("darko.control.showControls") == nil)
+
+        presentation.controlsAutoHide.hideNow()
+        for _ in 0..<25 where r.probe("darko.control.source") != nil || r.probe("darko.control.showControls") == nil {
+            await r.settle(1)
+        }
+        #expect(r.probe("darko.control.source") == nil, "probes: \(r.probes)")
+        let pill = try #require(r.probe("darko.control.showControls"), "probes: \(r.probes)")
+        #expect(pill.frame.width >= 44 - 0.5 && pill.frame.height >= 44 - 0.5)
+        #expect(pill.frame.maxX <= Fixtures.padSize.width + 0.5 && pill.frame.minY >= -0.5)
+        #expect(pill.frame.midX > Fixtures.padSize.width / 2, "at the top corner: \(pill.frame)")
+
+        presentation.controlsAutoHide.show()
+        for _ in 0..<25 where r.probe("darko.control.showControls") != nil || r.probe("darko.control.source") == nil {
+            await r.settle(1)
+        }
+        #expect(r.probe("darko.control.source") != nil)
+        #expect(r.probe("darko.control.showControls") == nil)
     }
 
     @discardableResult

@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) iOSClient/StreamScreen.swift (TextScaleControl, from line 2293, and the Palette colours it draws in) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: a public view with a public initializer and a Colors parameter (Sill's palette by default); the ruler's arithmetic moved into the pure, cross-platform TextScaleRuler (TextScaleRuler.swift), and the whole file wrapped in #if os(iOS) (it uses UIKit's selection haptics); TextScale's gating comes from SillTextScale's Bool-based API.
+// Derived from Sill (github.com/Saffsanity/sill) iOSClient/StreamScreen.swift (TextScaleControl, from line 2293, and the Palette colours it draws in) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: a public view with a public initializer and a Colors parameter (Sill's palette by default); the ruler's arithmetic moved into the pure, cross-platform TextScaleRuler (TextScaleRuler.swift), and the whole file wrapped in #if os(iOS) (it uses UIKit's selection haptics); TextScale's gating comes from SillTextScale's Bool-based API; the drag's start is a @GestureState (its x the drag's own startLocation), so a touch UIKit cancels (Control Center, the scene going inactive), which calls no onEnded, folds the ruler without applying instead of leaving it open with a stale start, and the ruler also folds as the scene leaves the foreground.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(iOS)
@@ -96,10 +96,16 @@ public struct TextScaleControl: View {
     var sliderWidth: CGFloat { TextScaleRuler.width(pointsPerStep: pointsPerStep) }
 
     @State private var live: Double = 1.0
-    @State private var startValue: Double = 1.0
+    /// The ruler's value where the finger came down, while it is down. A @GestureState, not a @State: UIKit
+    /// cancelling the touch (Control Center pulled down, the scene going inactive, a call) calls no `onEnded`,
+    /// but resets this, so the ruler folds (`onChange(of: dragging)`) instead of staying open with a stale
+    /// start for the next drag. Where the finger came down is the drag's own `startLocation`.
+    @GestureState private var dragStart: Double?
+    @Environment(\.scenePhase) private var scenePhase
     /// Where the ruler has the scale now.
     private var position: Double { TextScale.position(of: scale, offered: offered) }
-    @State private var startX: CGFloat = 0
+    /// A finger is on the control now.
+    private var dragging: Bool { dragStart != nil }
 
     public var body: some View {
         VStack(spacing: iconBox == nil ? 2 : iconSpacing) {
@@ -137,19 +143,30 @@ public struct TextScaleControl: View {
             if available { live = position } else { open = false }
         }
         .onChange(of: available) { _, now in if !now, open { withAnimation(.easeOut(duration: 0.2)) { open = false } } }
+        // The touch cancelled (no `onEnded`): the gesture state reset, so the ruler folds, applying nothing.
+        // After a normal release `onEnded` has applied and folded it already.
+        .onChange(of: dragging) { _, down in
+            if !down, open { withAnimation(.easeOut(duration: 0.2)) { open = false } }
+        }
+        // The scene left the foreground mid-drag: folded, applying nothing.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, open { open = false }
+        }
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .updating($dragStart) { _, start, _ in
+                    if start == nil { start = position }
+                }
                 .onChanged { g in
+                    let from = dragStart ?? position
                     if !open {
-                        startValue = position
-                        live = startValue
-                        startX = g.location.x
+                        live = from
                         withAnimation(.spring(duration: 0.22, bounce: 0.15)) { open = true }
                     }
                     // The ruler follows the finger: dragging right raises the value, and the ticks
                     // slide left under the fixed thumb.
-                    let snapped = TextScaleRuler.detent(from: startValue, drag: g.location.x - startX,
+                    let snapped = TextScaleRuler.detent(from: from, drag: g.location.x - g.startLocation.x,
                                                         pointsPerStep: pointsPerStep, offered: offered)
                     if snapped != live {
                         UISelectionFeedbackGenerator().selectionChanged()

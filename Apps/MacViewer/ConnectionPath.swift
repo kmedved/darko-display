@@ -59,6 +59,12 @@ final class ViewerPathDial {
     private var identity: SecIdentity?
     private var signer: (any RelaySigning)?
     private var signerFailed = false
+    /// The relay pre-warm in flight for the Viewer's own redial after a lost session (`sessionEnded`). Cancelled (its
+    /// ICE attempt ends, `bye`) once something supersedes it: another pre-warm, a path held or taken, a dial to
+    /// another Mac or address, a Connect, a session that reached its Host, or a deliberate end.
+    private var prewarmTask: Task<Void, Never>?
+    /// The saved Mac (canonical key) and address `prewarmTask` warms the relay for.
+    private var prewarmTarget: (fingerprint: String, address: HostAddress)?
 
     init(links: DirectLinks) {
         self.links = links
@@ -117,13 +123,18 @@ final class ViewerPathDial {
     }
 
     private func hold(_ path: Path, record: HostRecordV1, address: HostAddress) {
+        cancelPrewarm() // a pre-warm finishing later would replace (and close) this path
         discardPending()
         nextID += 1
         let id = nextID
         pending = (id, Held(fingerprint: HostRecordV1.canonicalFingerprint(record.fp), record: record,
                             address: address, path: path))
+        let lifetime: Duration = switch path {
+        case .relay: ConnectionPathSelector.maxPrewarmAge
+        case .link: Self.pendingLifetime
+        }
         Task { [weak self] in
-            try? await Task.sleep(for: Self.pendingLifetime)
+            try? await Task.sleep(for: lifetime)
             guard let self, self.pending?.id == id else { return }
             self.discardPending()
         }
@@ -132,9 +143,20 @@ final class ViewerPathDial {
     /// The dial for a held path (same key, same address): its controller over the ICE path or the link. Nil
     /// otherwise: the Viewer dials directly.
     func takeController(for target: ViewerDialTarget) -> ViewerController? {
+        let fingerprint = HostRecordV1.canonicalFingerprint(target.fingerprint)
         guard let held = pending?.held, held.address.host == target.host, held.address.port == target.port,
-              HostRecordV1.canonicalFingerprint(target.fingerprint) == held.fingerprint else { return nil }
+              fingerprint == held.fingerprint else {
+            // The Viewer dials directly. Its own redial to the Mac and address a pre-warm is for keeps it (the
+            // redial comes a second after the loss, before the relay is ready; the next one takes it); any other
+            // dial supersedes it.
+            if let warming = prewarmTarget, warming.fingerprint != fingerprint || warming.address.host != target.host
+                || warming.address.port != target.port {
+                cancelPrewarm()
+            }
+            return nil
+        }
         pending = nil
+        cancelPrewarm() // this dial has its path
         endLive() // a session this dial supersedes: its relay (and a link's standby) send `bye`
         let path: any PacketTransport
         switch held.path {
@@ -157,6 +179,7 @@ final class ViewerPathDial {
     /// longer needed (`bye`, as `Selection.discardStandbyRelay()`); a session that ran over peer-to-peer Wi-Fi makes
     /// the Host a remembered Direct Wireless Host, so its next Connect includes that step.
     func sessionReady(pathKind: PacketPathInfo.Kind) {
+        cancelPrewarm() // the session is up: no redial for a pre-warm to carry
         guard let current = live, case .link(let candidate, let standby) = current.path else { return }
         standby?.close()
         live?.path = .link(candidate, standby: nil)
@@ -168,6 +191,9 @@ final class ViewerPathDial {
     /// standby relay, when still connected, is held for the Viewer's own redial (as `Selection.standbyController`:
     /// no signaling again); otherwise a new relay path is pre-warmed for that redial, held as a Connect's would be.
     func sessionEnded(failed: Bool, deviceName: String) {
+        // Ended on purpose: no redial is coming for a pre-warm to carry. (A lost direct redial, with no `live` path,
+        // keeps the one in flight for the redial after it.)
+        if !failed { cancelPrewarm() }
         guard let ended = live else { return }
         live = nil
         switch ended.path {
@@ -188,17 +214,36 @@ final class ViewerPathDial {
               let prewarm = ConnectionPathSelector.viewerRacers(hostFingerprint: ended.record.fp, deviceName: deviceName,
                                                                 relay: config).prewarmRelay else { return }
         let record = ended.record, address = ended.address
-        Task { [weak self] in
+        cancelPrewarm()
+        prewarmTarget = (ended.fingerprint, address)
+        prewarmTask = Task { [weak self] in
+            // Cancelling this task cancels the ICE attempt (`ICESession.connect`, which sends `bye`): nil then.
             guard let session = await prewarm() else { return }
-            guard let self else { return session.close() }
+            // Superseded meanwhile, or nobody left to hold it: `bye`.
+            guard let self, !Task.isCancelled else { return session.close() }
+            self.prewarmTask = nil
+            self.prewarmTarget = nil
             self.hold(session, record: record, address: address)
         }
     }
 
-    /// A relay session's packet path while it still carries packets; nil (and the session closed, `bye`) once it
-    /// has ended.
+    /// Ends the relay pre-warm in flight, if any (its ICE attempt is cancelled, with `bye`; a session it already
+    /// connected is closed rather than held).
+    func cancelPrewarm() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        prewarmTarget = nil
+    }
+
+    /// A relay session's packet path while it still carries packets and hasn't aged past the Host's attach window;
+    /// nil (and the session closed, `bye`) once it has ended or gone stale.
     private static func livePath(of session: ICESession) -> (any PacketTransport)? {
         guard let path = session.transport, !path.isCancelled else {
+            session.close()
+            return nil
+        }
+        if let connectedAt = session.connectedAt,
+           ContinuousClock.now - connectedAt > ConnectionPathSelector.maxPrewarmAge {
             session.close()
             return nil
         }

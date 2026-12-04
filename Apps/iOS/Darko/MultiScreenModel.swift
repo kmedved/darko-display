@@ -6,7 +6,8 @@
 // for every 3 s, round-robin, over darko's bulk stream (a stock Glass Act Host: its DISPLAY_LIST's own thumbnails,
 // asked for every 3 s); a trackpad push past the shown screen's edge (`EdgeCrossingResolver`) switches to the screen
 // there with the pointer placed at the same spot, and the deck carries on from the Host's answer (`switchEnded`),
-// or stays put on a refusal or after 3 s.
+// or stays put on a refusal or after 3 s. Fable review: behind the app lock the 3 s refresh stops (nothing is asked
+// of the Mac for a map nobody can see), and starts again as the lock opens if All Screens is still open.
 import CoreGraphics
 import DarkoCore
 import DuoDerived
@@ -37,6 +38,8 @@ final class MultiScreenModel {
     private(set) var crossingName: String?
     /// The Host's last refusal or failure, in words (nil: nothing to say).
     private(set) var problem: String?
+    /// The app lock is up: All Screens asks the Mac for nothing (`setAppLocked`).
+    private(set) var appLocked = false
 
     /// Several of the Mac's own displays: All Screens is offered.
     var offersAllScreens: Bool { screens.count >= 2 }
@@ -196,10 +199,33 @@ final class MultiScreenModel {
         return true
     }
 
-    /// All Screens opened: the list now (it also works under Fit to Screen), then one snapshot every 3 s.
+    /// All Screens opened: the list now (it also works under Fit to Screen), then one snapshot every 3 s (once the
+    /// app lock opens, if it is up).
     func openOverview() {
         guard !showsOverview else { return }
         showsOverview = true
+        if !appLocked { startRefreshing() }
+    }
+
+    func closeOverview() {
+        guard showsOverview else { return }
+        showsOverview = false
+        stopRefreshing()
+    }
+
+    /// The app lock locked (or opened): All Screens' refresh stops behind it (the Mac's outstanding snapshot is
+    /// cancelled) and starts again as it opens, while All Screens is still open.
+    func setAppLocked(_ on: Bool) {
+        guard on != appLocked else { return }
+        appLocked = on
+        guard showsOverview else { return }
+        if on { stopRefreshing() } else { startRefreshing() }
+    }
+
+    /// The overview's 3 s refresh is running (tests).
+    var refreshing: Bool { overviewTask != nil }
+
+    private func startRefreshing() {
         _ = selectDisplay?(0, nil)
         nextOverviewIndex = 0
         overviewTask?.cancel()
@@ -211,17 +237,16 @@ final class MultiScreenModel {
         }
     }
 
-    func closeOverview() {
-        guard showsOverview else { return }
-        showsOverview = false
+    private func stopRefreshing() {
+        let wasRefreshing = overviewTask != nil
         overviewTask?.cancel()
         overviewTask = nil
-        if supportsOverview() { cancelOverview?() }
+        if wasRefreshing, supportsOverview() { cancelOverview?() }
     }
 
     /// One round: the next screen's snapshot from a darko Host; a stock Host's list (with its thumbnails).
     private func overviewTick() {
-        guard showsOverview else { return }
+        guard showsOverview, !appLocked else { return }
         guard supportsOverview(), !screens.isEmpty else {
             _ = selectDisplay?(0, nil)
             return

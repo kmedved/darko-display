@@ -50,7 +50,14 @@ final class MockAuthenticator: DeviceAuthenticator {
 @MainActor
 final class TestClock {
     var now = Date(timeIntervalSinceReferenceDate: 800_000_000)
-    func advance(_ s: TimeInterval) { now += s }
+    /// The monotonic clock: real time passing moves it; setting the device's clock (`setWallClock`) does not.
+    var uptime: TimeInterval = 5_000
+    func advance(_ s: TimeInterval) {
+        now += s
+        if s > 0 { uptime += s }
+    }
+    /// The device's clock set (Settings › Date & Time): the wall clock only.
+    func setWallClock(by s: TimeInterval) { now += s }
 }
 
 @Suite("AppLock state machine") @MainActor
@@ -68,8 +75,8 @@ struct AppLockTests {
 
     func makeLock(bypass: Bool = false, passedForPicture: Bool = false) -> AppLock {
         let clock = clock
-        return AppLock(defaults: defaults, authenticator: auth, now: { clock.now }, bypass: bypass,
-                       passedForPicture: passedForPicture)
+        return AppLock(defaults: defaults, authenticator: auth, now: { clock.now }, uptime: { clock.uptime },
+                       bypass: bypass, passedForPicture: passedForPicture)
     }
 
     func unlocked() async -> AppLock {
@@ -443,5 +450,55 @@ struct AppLockTests {
         #expect(UnlockMethod.passcode.inSentence == "your passcode")
         #expect(UnlockMethod.faceID.securityFooter(relockAfter: .oneMinute)
                 == "Asks for Face ID when Darko opens and after 1 minute away.")
+    }
+}
+
+// MARK: - Fable review §2: the relock on a monotonic clock
+
+extension AppLockTests {
+    /// The device's clock set back while Darko is in the background: two hours away with a 1-minute relock still
+    /// locks, and the lock's context (what saved Mac passwords are read with) goes (ported from the review's
+    /// `review_B_clockSetBackSkipsTheRelock`).
+    @Test func clockSetBackStillRelocks() async {
+        let lock = await unlocked()
+        #expect(lock.relockAfter == .oneMinute)
+        lock.scenePhaseChanged(to: .background)
+        clock.setWallClock(by: -24 * 3600)   // Settings › General › Date & Time: one day back
+        clock.advance(2 * 3600)              // then two hours away
+        lock.scenePhaseChanged(to: .active)
+        #expect(lock.locked && lock.lockReason == .timeout)
+        #expect(lock.autoUnlockContext == nil)
+    }
+
+    /// The wall clock set back by exactly the time away reads "no time passed": the monotonic clock still sees five
+    /// minutes, and the 1-minute relock is due.
+    @Test func monotonicClockCatchesWhatTheWallClockHides() async {
+        let lock = await unlocked()
+        lock.scenePhaseChanged(to: .background)
+        clock.advance(300)
+        clock.setWallClock(by: -300)
+        #expect(clock.now == Date(timeIntervalSinceReferenceDate: 800_000_000))
+        lock.scenePhaseChanged(to: .active)
+        #expect(lock.locked && lock.lockReason == .timeout)
+        // And a short time away with the clocks in step still doesn't lock.
+        auth.succeedNext()
+        await lock.unlock()
+        lock.scenePhaseChanged(to: .background)
+        clock.advance(30)
+        lock.scenePhaseChanged(to: .active)
+        #expect(!lock.locked)
+    }
+
+    /// The static rules: a wall clock that went back fails closed; the monotonic one decides when the wall clock
+    /// can't.
+    @Test func shouldLockFailsClosedOnAClockSetBack() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        #expect(AppLock.shouldLock(required: true, backgroundedAt: t0, now: t0 - 1, relockAfter: .fifteenMinutes))
+        #expect(!AppLock.shouldLock(required: false, backgroundedAt: t0, now: t0 - 1, relockAfter: .oneMinute))
+        #expect(AppLock.shouldLock(required: true, backgroundedAt: t0, now: t0, backgroundedUptime: 100, uptime: 160,
+                                   relockAfter: .oneMinute))
+        #expect(!AppLock.shouldLock(required: true, backgroundedAt: t0, now: t0 + 30, backgroundedUptime: 100,
+                                    uptime: 130, relockAfter: .oneMinute))
+        #expect(AppLock.continuousUptime() > 0)
     }
 }

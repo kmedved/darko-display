@@ -5,6 +5,11 @@
 // and its `_darko-p2p._udp` registration exist only while the Host has no session, or its session is itself AWDL
 // (the Host allows one session: advertising during a LAN or USB session gains nothing and costs it jitter).
 //
+// An idle advertisement re-registers every 15 minutes (`idleRotationInterval`) with a fresh random instance name and
+// tag nonce, so a Mac left on with the setting on doesn't broadcast one identity for days; never during a session or
+// the pairing window (a rotation due then waits for its end). A listener that fails (`.failed`: Wi-Fi off,
+// mDNSResponder gone) goes down at once and is retried after 5 s, doubling to 60 s, while it should exist.
+//
 // - `LinkScope`: which endpoints and interfaces are peer-to-peer (awdl*, llw*; both report `.wifi` like en0, so
 //   only the name tells them apart).
 // - `DirectWirelessHostCore`: the pure lifecycle and admission rules, driven with explicit times.
@@ -92,6 +97,12 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
     public static let maxPendingPaths = 2
     /// "Allow New Devices Over Direct Wireless (5 min)".
     public static let pairingWindow: Duration = .seconds(300)
+    /// An idle listener's age at which it re-registers with a fresh random name and tag (down, `advertiseDelay`,
+    /// up), so a passive listener can't follow a Mac left advertising from place to place.
+    public static let idleRotationInterval: Duration = .seconds(900)
+    /// A failed listener's first retry; each further consecutive failure doubles it, up to `failureRetryMax`.
+    public static let failureRetryBase: Duration = .seconds(5)
+    public static let failureRetryMax: Duration = .seconds(60)
     /// The TXT `n` value's limit (a DNS-SD TXT value stays short).
     public static let maxComputerNameBytes = 63
 
@@ -127,16 +138,32 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
     }
 
     public let delay: Duration
+    public let rotationInterval: Duration
+    public let retryBase: Duration
+    public let retryMax: Duration
     public private(set) var enabled = false
     public private(set) var session = Session.none
-    /// A listener is up (asked for by the last `.startListener`).
+    /// A listener is up (asked for by the last `.startListener`, and not failed since).
     public private(set) var listening = false
-    /// The pending (re)advertisement.
+    /// The pending (re)advertisement (after the delay, or a failure's backoff).
     public private(set) var advertiseAt: ContinuousClock.Instant?
     public private(set) var pairingUntil: ContinuousClock.Instant?
+    /// When the up listener's name and tag are due to rotate (`rotationInterval` after it started). Acted on only
+    /// while idle with the pairing window closed (`rotationDue`); a rotation due during either waits for its end.
+    public private(set) var rotateAt: ContinuousClock.Instant?
+    /// Consecutive listener failures: the retry backoff's step. Back to 0 on a toggle, a session, or a listener that
+    /// lasted until its rotation.
+    public private(set) var failures = 0
 
-    public init(advertiseDelay: Duration = DirectWirelessHostCore.advertiseDelay) {
+    /// - Parameters: the defaults; tests shorten them.
+    public init(advertiseDelay: Duration = DirectWirelessHostCore.advertiseDelay,
+                idleRotationInterval: Duration = DirectWirelessHostCore.idleRotationInterval,
+                failureRetryBase: Duration = DirectWirelessHostCore.failureRetryBase,
+                failureRetryMax: Duration = DirectWirelessHostCore.failureRetryMax) {
         delay = advertiseDelay
+        rotationInterval = idleRotationInterval
+        retryBase = failureRetryBase
+        retryMax = failureRetryMax
     }
 
     /// A listener should exist: on, and idle or in an AWDL session.
@@ -150,12 +177,30 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
 
     /// When `tick` next has something to do.
     public var nextDeadline: ContinuousClock.Instant? {
-        [advertiseAt, pairingUntil].compactMap(\.self).min()
+        [advertiseAt, pairingUntil, rotationDue].compactMap(\.self).min()
+    }
+
+    /// `rotateAt` while a rotation may happen: listening, no session, the pairing window closed.
+    public var rotationDue: ContinuousClock.Instant? {
+        listening && session == .none && pairingUntil == nil ? rotateAt : nil
+    }
+
+    /// The wait before retrying after `failures` consecutive failures: `retryBase`, doubling, at most `retryMax`
+    /// (5, 10, 20, 40, 60, 60 … s).
+    public func retryDelay(afterFailures failures: Int) -> Duration {
+        var wait = retryBase
+        var doublings = failures - 1
+        while doublings > 0, wait < retryMax {
+            wait = wait * 2
+            doublings -= 1
+        }
+        return min(wait, retryMax)
     }
 
     public mutating func setEnabled(_ on: Bool, now: ContinuousClock.Instant) -> [Action] {
         guard on != enabled else { return [] }
         enabled = on
+        failures = 0
         if on {
             pairingUntil = nil
             if wantsListener, !listening { advertiseAt = now + delay }
@@ -163,30 +208,38 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
         }
         advertiseAt = nil
         pairingUntil = nil
-        var actions: [Action] = []
-        if listening {
-            listening = false
-            actions.append(.stopListener)
-        }
+        var actions = stopListening()
         if session == .live(.peerToPeer) { actions.append(.cancelLiveSession) }
         return actions
     }
 
-    /// A session began on a path of `kind`; unless it's AWDL, the listener goes down.
+    /// A session began on a path of `kind`; unless it's AWDL, the listener goes down (and a failed one's retry is
+    /// off). An AWDL session's listener stays up and keeps its name and tag until the session ends.
     public mutating func sessionBegan(kind: PacketPathInfo.Kind, now: ContinuousClock.Instant) -> [Action] {
         session = .live(kind)
+        failures = 0
         guard !wantsListener else { return [] }
         advertiseAt = nil
-        guard listening else { return [] }
-        listening = false
-        return [.stopListener]
+        return stopListening()
     }
 
-    /// The session ended: re-advertise after the delay (an AWDL session's listener is still up).
+    /// The session ended: re-advertise after the delay. An AWDL session's listener is still up; if its rotation came
+    /// due during the session, it rotates now.
     public mutating func sessionEnded(now: ContinuousClock.Instant) -> [Action] {
         session = .none
         if wantsListener, !listening, advertiseAt == nil { advertiseAt = now + delay }
-        return []
+        return rotateIfDue(now: now)
+    }
+
+    /// The listener failed (`.failed`: Wi-Fi off, mDNSResponder gone, a registration error) or couldn't be built:
+    /// down at once, and retried after `retryDelay` (never sooner than the advertise delay) while one should exist.
+    /// Turning off or a non-AWDL session ends the retries. A listener already down (a late report) changes nothing.
+    public mutating func advertiserFailed(at now: ContinuousClock.Instant) -> [Action] {
+        guard listening else { return [] }
+        let actions = stopListening()
+        failures += 1
+        if wantsListener { advertiseAt = now + max(delay, retryDelay(afterFailures: failures)) }
+        return actions
     }
 
     /// Opens the 5-minute pairing window (only while on): the listener re-registers with `p=1` and `n`.
@@ -202,17 +255,19 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
         return restart(now: now)
     }
 
-    /// Timers: the pairing window's expiry, then a due advertisement.
+    /// Timers: the pairing window's expiry, then a due idle rotation, then a due advertisement.
     public mutating func tick(now: ContinuousClock.Instant) -> [Action] {
         var actions: [Action] = []
         if let until = pairingUntil, now >= until {
             pairingUntil = nil
             actions += restart(now: now)
         }
+        actions += rotateIfDue(now: now)
         if let at = advertiseAt, now >= at {
             advertiseAt = nil
             if wantsListener, !listening {
                 listening = true
+                rotateAt = now + rotationInterval
                 actions.append(.startListener(pairing: isPairingOpen(at: now)))
             }
         }
@@ -231,13 +286,24 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
 
     /// Down now, up again after the delay (the TXT changed: a new random name and nonce).
     private mutating func restart(now: ContinuousClock.Instant) -> [Action] {
-        var actions: [Action] = []
-        if listening {
-            listening = false
-            actions.append(.stopListener)
-        }
+        let actions = stopListening()
         if wantsListener { advertiseAt = now + delay }
         return actions
+    }
+
+    /// The idle listener's name and tag are due: re-register (down now, up after the delay with fresh ones). It
+    /// lasted its whole interval, so the failure backoff starts over.
+    private mutating func rotateIfDue(now: ContinuousClock.Instant) -> [Action] {
+        guard let at = rotationDue, now >= at else { return [] }
+        failures = 0
+        return restart(now: now)
+    }
+
+    private mutating func stopListening() -> [Action] {
+        rotateAt = nil
+        guard listening else { return [] }
+        listening = false
+        return [.stopListener]
     }
 
     // MARK: Advertisement
@@ -280,8 +346,10 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
 /// One Direct Wireless advertisement: a listener plus its Bonjour registration. The real one is
 /// `NWListenerAdvertiser`; tests inject a fake (a real one would turn AWDL on on the test machine).
 @MainActor public protocol DirectWirelessAdvertiser: AnyObject {
-    /// Listen and register `name` / `txt`; every accepted connection goes to `accept`, unstarted.
-    func start(name: String, txt: [String: String], accept: @escaping @MainActor (NWConnection) -> Void) throws
+    /// Listen and register `name` / `txt`; every accepted connection goes to `accept`, unstarted. If the listener
+    /// later fails (`.failed`), `onFailed` gets the reason (on any thread), once; never after `stop()`.
+    func start(name: String, txt: [String: String], accept: @escaping @MainActor (NWConnection) -> Void,
+               onFailed: @escaping @Sendable (String) -> Void) throws
     /// Cancel the listener (and its registration). Idempotent.
     func stop()
 }
@@ -293,8 +361,8 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
 
     public init() {}
 
-    public func start(name: String, txt: [String: String],
-                      accept: @escaping @MainActor (NWConnection) -> Void) throws {
+    public func start(name: String, txt: [String: String], accept: @escaping @MainActor (NWConnection) -> Void,
+                      onFailed: @escaping @Sendable (String) -> Void) throws {
         stop()
         let parameters = NWParameters.udp
         parameters.includePeerToPeer = true
@@ -306,12 +374,17 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
         listener.newConnectionHandler = { connection in
             MainActor.assumeIsolated { accept(connection) } // started on .main
         }
+        // `.failed` is final (Wi-Fi off, mDNSResponder gone, a registration error); `.waiting` recovers by itself.
+        listener.stateUpdateHandler = { state in
+            if case .failed(let error) = state { onFailed("\(error)") }
+        }
         listener.start(queue: .main)
         self.listener = listener
     }
 
     public func stop() {
         listener?.newConnectionHandler = nil
+        listener?.stateUpdateHandler = nil
         listener?.cancel()
         listener = nil
     }
@@ -358,12 +431,19 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
     private var paths: [WeakPath] = []
     private var wake: Task<Void, Never>?
     private var started = false
+    /// Bumped at every listener start and stop: a failure reported by a listener since replaced is stale.
+    private var generation = 0
 
     /// - Parameters:
     ///   - fingerprint: the Host's key fingerprint (the TXT tag's key).
     ///   - computerName: the name a pairing window advertises (default: the Mac's computer name).
+    ///   - advertiseDelay, idleRotationInterval, failureRetryBase, failureRetryMax: `DirectWirelessHostCore`'s
+    ///     timings (tests shorten them).
     public init(fingerprint: String, hooks: Hooks, defaults: UserDefaults = .standard,
                 advertiseDelay: Duration = DirectWirelessHostCore.advertiseDelay,
+                idleRotationInterval: Duration = DirectWirelessHostCore.idleRotationInterval,
+                failureRetryBase: Duration = DirectWirelessHostCore.failureRetryBase,
+                failureRetryMax: Duration = DirectWirelessHostCore.failureRetryMax,
                 computerName: @escaping @MainActor () -> String = DirectWirelessHost.localComputerName,
                 advertiser: any DirectWirelessAdvertiser = NWListenerAdvertiser()) {
         self.fingerprint = HostRecordV1.canonicalFingerprint(fingerprint)
@@ -371,7 +451,8 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
         self.defaults = defaults
         self.computerName = computerName
         self.advertiser = advertiser
-        core = DirectWirelessHostCore(advertiseDelay: advertiseDelay)
+        core = DirectWirelessHostCore(advertiseDelay: advertiseDelay, idleRotationInterval: idleRotationInterval,
+                                      failureRetryBase: failureRetryBase, failureRetryMax: failureRetryMax)
     }
 
     /// The persisted setting.
@@ -436,25 +517,53 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
         }
     }
 
+    /// The listener `generation` failed (the advertiser's report, hopped to the main actor).
+    func advertiserFailed(_ reason: String, generation: Int) {
+        guard generation == self.generation else { return } // a listener since stopped or replaced
+        apply(failed(reason))
+    }
+
+    /// The core's answer to a failure, logged with the retry's wait.
+    private func failed(_ reason: String) -> [DirectWirelessHostCore.Action] {
+        let now = ContinuousClock.now
+        let actions = core.advertiserFailed(at: now)
+        let retry = core.advertiseAt.map { "; retrying in \($0 - now)" } ?? ""
+        hooks.onStatus("direct wireless: listener failed: \(reason)\(retry)")
+        return actions
+    }
+
     private func apply(_ actions: [DirectWirelessHostCore.Action]) {
-        for action in actions {
+        var queue = actions
+        var next = 0
+        while next < queue.count {
+            let action = queue[next]
+            next += 1
             switch action {
             case .startListener(let pairing):
+                // A fresh random name and nonce at every registration (launch, session end, pairing, rotation).
                 var generator = SystemRandomNumberGenerator()
                 let name = DirectWirelessHostCore.instanceName(using: &generator)
                 let txt = DirectWirelessHostCore.txtRecord(
                     fingerprint: fingerprint,
                     nonce: (0..<P2PTag.nonceBytes).map { _ in UInt8.random(in: 0...255, using: &generator) },
                     pairing: pairing, computerName: computerName())
+                generation += 1
+                let listener = generation
                 do {
-                    try advertiser.start(name: name, txt: txt) { [weak self] connection in self?.accept(connection) }
+                    try advertiser.start(
+                        name: name, txt: txt,
+                        accept: { [weak self] connection in self?.accept(connection) },
+                        onFailed: { [weak self] reason in
+                            Task { @MainActor in self?.advertiserFailed(reason, generation: listener) }
+                        })
                     advertisedName = name
                     advertisedTXT = txt
                     hooks.onStatus("direct wireless: advertising \(name)\(pairing ? " (pairing window)" : "")")
                 } catch {
-                    hooks.onStatus("direct wireless: listener failed: \(error)")
+                    queue += failed("\(error)")
                 }
             case .stopListener:
+                generation += 1
                 advertiser.stop()
                 advertisedName = nil
                 advertisedTXT = [:]

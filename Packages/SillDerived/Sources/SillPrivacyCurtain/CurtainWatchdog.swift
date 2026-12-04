@@ -1,8 +1,9 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyWatchdog.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public; the clock, the wall clock, the hard exit, the relaunch, the record's place, the backup exit's delay, the log and its flush are injectable (Hooks), so tests run the watchdog's look (`check`) with a stand-in for `_exit` and `open`; the record is ~/Library/Application Support/Darko Host/curtain-watchdog; the decisions are CurtainPolicy's (watchdogFires, reopens, reopenCommand); Stats and HostLog are replaced by the injected log and flush.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyWatchdog.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public; the clock, the wall clock, the hard exit, the relaunch, the record's place, the backup exit's delay, the log and its flush are injectable (Hooks), so tests run the watchdog's look (`check`) with a stand-in for `_exit` and `open`; the record is ~/Library/Application Support/Darko Host/curtain-watchdog; the decisions are CurtainPolicy's (watchdogFires, reopens, reopenCommand); Stats and HostLog are replaced by the injected log and flush; with "Lock This Mac When the Curtain Lifts" (`locksOnEnd`) the end locks this Mac first (the injected `lock`, bounded by `lockWait` and the backup exit), and CurtainScreenLock is that lock (login.framework's SACLockScreenImmediate, ⌃⌘Q as the fallback, the session's own reading awaited), which the glue's Quit uses too.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
 public import Foundation
+import CoreGraphics
 import Darwin
 import os
 
@@ -15,8 +16,10 @@ import os
 /// opened again (`open -n -g` on its bundle, at most once in `CurtainPolicy.relaunchSpacing`, remembered
 /// in a file written before the end, which the next launch reads for flags.recoveredByWatchdog), then
 /// `_exit(70)`, with no atexit handler that could wait on the stuck thread, and a second `_exit` 2 s later
-/// in case the line or the log are what is stuck. The black windows go with the process. A dry run (the
-/// CLI, a test host) only says so, nothing quits, and the count starts again.
+/// in case the line or the log are what is stuck. The black windows go with the process; with "Lock This
+/// Mac When the Curtain Lifts" (`locksOnEnd`) this Mac is locked first (`Hooks.lock`, at most `lockWait`),
+/// so the end never bares an unlocked Mac. A dry run (the CLI, a test host) only says so, nothing quits,
+/// nothing locks, and the count starts again.
 ///
 /// A SIGSTOP or a debugger's breakpoint stops this watchdog too: not recoverable, which is why a DEBUG
 /// build being traced never curtains (CurtainDebug).
@@ -44,6 +47,12 @@ public final class CurtainWatchdog: @unchecked Sendable {
         /// One log line, and the log flushed before the end.
         public var log: @Sendable (String) -> Void
         public var flush: @Sendable () -> Void
+        /// Locks this Mac now, waiting at most the seconds given for the lock to show; whether it showed. Called
+        /// off the main thread, before the end, only while `locksOnEnd`. No lock by default: the glue passes
+        /// `CurtainScreenLock.lockNow` (so a test never locks the Mac it runs on).
+        public var lock: @Sendable (Double) -> Bool
+        /// The longest the end waits for the lock to show (held under half the backup exit's delay).
+        public var lockWait: Double
 
         public init(now: @escaping @Sendable () -> Double = CurtainWatchdog.uptime,
                     wallClock: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
@@ -52,15 +61,20 @@ public final class CurtainWatchdog: @unchecked Sendable {
                     recordURL: URL? = CurtainWatchdog.defaultRecordURL,
                     backupExitDelay: Double = 2,
                     log: @escaping @Sendable (String) -> Void = { _ in },
-                    flush: @escaping @Sendable () -> Void = {}) {
+                    flush: @escaping @Sendable () -> Void = {},
+                    lock: @escaping @Sendable (Double) -> Bool = { _ in false },
+                    lockWait: Double = 0.9) {
             self.now = now; self.wallClock = wallClock; self.hardExit = hardExit; self.launch = launch
             self.recordURL = recordURL; self.backupExitDelay = backupExitDelay; self.log = log; self.flush = flush
+            self.lock = lock; self.lockWait = lockWait
         }
     }
 
     private struct Beats: Sendable {
         var armed = false
         var last: Double = 0
+        /// "Lock This Mac When the Curtain Lifts": the end locks first.
+        var locksOnEnd = false
     }
 
     public let mode: Mode
@@ -75,10 +89,11 @@ public final class CurtainWatchdog: @unchecked Sendable {
         self.hooks = hooks
     }
 
-    /// The curtain is up: the beats count from now, and the timer looks once a second.
-    public func arm(timer runsTimer: Bool = true) {
+    /// The curtain is up: the beats count from now, and the timer looks once a second. `locksOnEnd`: "Lock
+    /// This Mac When the Curtain Lifts" (kept current with `setLocksOnEnd`).
+    public func arm(timer runsTimer: Bool = true, locksOnEnd: Bool = false) {
         let now = hooks.now()
-        beats.withLock { $0 = Beats(armed: true, last: now) }
+        beats.withLock { $0 = Beats(armed: true, last: now, locksOnEnd: locksOnEnd) }
         guard runsTimer else { return }
         queue.async { [self] in
             guard timer == nil else { return }
@@ -107,6 +122,13 @@ public final class CurtainWatchdog: @unchecked Sendable {
 
     public var armed: Bool { beats.withLock { $0.armed } }
 
+    /// "Lock This Mac When the Curtain Lifts" changed (or the curtain's reading of it): the end follows it.
+    public func setLocksOnEnd(_ locks: Bool) {
+        beats.withLock { $0.locksOnEnd = locks }
+    }
+
+    public var locksOnEnd: Bool { beats.withLock { $0.locksOnEnd } }
+
     /// One look (the timer's, once a second): true when the beats stopped for `hangLimit` while armed. A
     /// real watchdog then ends the process (through `hooks.hardExit`); a dry one says so, and the count
     /// starts again.
@@ -128,15 +150,22 @@ public final class CurtainWatchdog: @unchecked Sendable {
         return true
     }
 
-    /// The Host only: says why, opens the Host again unless it did within `relaunchSpacing`, and ends this
-    /// process now.
+    /// The Host only: locks this Mac first (`locksOnEnd`), says why, opens the Host again unless it did within
+    /// `relaunchSpacing`, and ends this process now.
     private func end(bundlePath: String) {
         let hardExit = hooks.hardExit
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + hooks.backupExitDelay) { hardExit(70) }
+        // Before anything else: the black goes with the process, and an unlocked Mac must not be what's left.
+        var lockLine: String?
+        if beats.withLock({ $0.locksOnEnd }) {
+            let locked = hooks.lock(max(0, min(hooks.lockWait, hooks.backupExitDelay / 2)))
+            lockLine = locked ? CurtainPolicy.Words.watchdogLocked : CurtainPolicy.Words.watchdogLockFailed
+        }
         let wall = hooks.wallClock()
         let command = CurtainPolicy.reopens(lastReopen: Self.lastReopen(at: hooks.recordURL), now: wall)
             ? CurtainPolicy.reopenCommand(bundlePath: bundlePath) : nil
         hooks.log(command != nil ? CurtainPolicy.Words.watchdog : CurtainPolicy.Words.watchdogNoReopen)
+        if let lockLine { hooks.log(lockLine) }
         hooks.flush()
         if let command {
             Self.record(wall, at: hooks.recordURL)
@@ -180,6 +209,60 @@ public final class CurtainWatchdog: @unchecked Sendable {
         p.executableURL = URL(fileURLWithPath: first)
         p.arguments = Array(command.dropFirst())
         try? p.run()
+    }
+}
+
+/// This Mac's lock, synchronously, for the ends that cannot wait for an answer on the main actor: Quit and the
+/// signals (the glue, on the main thread, before the black lifts) and the watchdog (its own queue, before
+/// `_exit`). login.framework's `SACLockScreenImmediate` (what the Apple menu's Lock Screen calls; private, looked
+/// up at run time), ⌃⌘Q posted where it is missing or hasn't locked by half the wait; then the session's own
+/// reading (`CGSessionCopyCurrentDictionary`'s `CGSSessionScreenIsLocked`) awaited, never a notification.
+public enum CurtainScreenLock {
+    /// The session's screen is locked now.
+    public static func isLocked() -> Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (info["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    /// Locks this Mac and waits at most `wait` seconds for the lock to show; whether it did. Blocks the
+    /// calling thread (polling every 50 ms); returns at once when already locked.
+    public static func lockNow(waitingUpTo wait: Double) -> Bool {
+        if isLocked() { return true }
+        let start = CurtainWatchdog.uptime()
+        var shortcutPosted = false
+        if let immediate = lockScreenImmediate() {
+            _ = immediate()
+        } else {
+            postShortcut()
+            shortcutPosted = true
+        }
+        while CurtainWatchdog.uptime() - start < wait {
+            if isLocked() { return true }
+            if !shortcutPosted, CurtainWatchdog.uptime() - start >= wait / 2 {
+                postShortcut()
+                shortcutPosted = true
+            }
+            usleep(50_000)
+        }
+        return isLocked()
+    }
+
+    /// login.framework's `SACLockScreenImmediate`; nil if a macOS release drops it.
+    private static func lockScreenImmediate() -> (@convention(c) () -> Int32)? {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+              let symbol = dlsym(handle, "SACLockScreenImmediate") else { return nil }
+        return unsafeBitCast(symbol, to: (@convention(c) () -> Int32).self)
+    }
+
+    /// ⌃⌘Q, macOS's own Lock Screen shortcut, posted as keystrokes (Q's key code).
+    private static func postShortcut() {
+        let q: CGKeyCode = 12
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: q, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: q, keyDown: false) else { return }
+        down.flags = [.maskControl, .maskCommand]
+        up.flags = [.maskControl, .maskCommand]
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
     }
 }
 #endif

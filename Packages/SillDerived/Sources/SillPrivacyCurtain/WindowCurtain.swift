@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyCurtain.swift at 16a7d44 (WindowCurtain and CurtainView, lines 20–185). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public and main-actor; raising is two steps, `prepare` (windows ordered in at alpha 0, so the capture lists them and their CGWindowIDs can be excluded) and `show` (full black, or CurtainPolicy.debugAlpha in a DEBUG build), with `drop` for the screens that went, so nothing shows before the exclusion is confirmed; a DEBUG build being traced by a debugger (sysctl P_TRACED) prepares nothing (CurtainDebug); `liftNow` is the synchronous lift a quit or a signal handler calls first; `perform` carries out CurtainPolicy's window, pointer and hint actions; the pointer hider is injected; the hint's words are CurtainPolicy.Words; the `.left` hint and the previews are left out.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyCurtain.swift at 16a7d44 (WindowCurtain and CurtainView, lines 20–185). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public and main-actor; raising is two steps, `prepare` (windows ordered in at alpha 0, so the capture lists them and their CGWindowIDs can be excluded; a window added while the others show waits at alpha 0 too) and `show` (full black, or CurtainPolicy.debugAlpha in a DEBUG build), with `drop` for the screens that went, so nothing shows before the exclusion is confirmed; a DEBUG build being traced by a debugger (sysctl P_TRACED) prepares nothing (CurtainDebug); `liftNow` is the synchronous lift a quit or a signal handler calls first; `perform` carries out CurtainPolicy's window, pointer and hint actions; the pointer hider is injected; the hint's words are CurtainPolicy.Words; the `.left` hint and the previews are left out.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -58,11 +58,18 @@ public final class WindowCurtain {
 
     /// New windows on `screens` (those without one), ordered in at alpha 0: on screen, so the capture
     /// lists them and can leave them out, but nothing shows yet. Refused while a DEBUG build is traced.
+    ///
+    /// At alpha 0 even while the others show (a screen plugged in, or Glass Act's virtual display made, under
+    /// the curtain): only `show`, which CurtainPolicy asks once the exclusion holds for it too, brings it to
+    /// black. A window at full black before that could be captured, a black picture on the Viewer (and a
+    /// virtual display is the very screen the Viewer sees); the price is that screen uncovered here for
+    /// the exclusion's round trip. CurtainPolicy neither counts it nor reports the virtual display meanwhile.
     public func prepare(_ screens: [UInt32]) {
         if CurtainDebug.refusesCurtain { return }
         for id in screens where windows[id] == nil {
             let window = Self.makeWindow(on: id)
-            window.alphaValue = shown ? CurtainDebug.shownAlpha : 0
+            window.alphaValue = 0
+            // The hint showing now shows on it too, once it is shown.
             if shown, let until = hintUntil, until > Date() { (window.contentView as? CurtainView)?.showHint(hint) }
             window.orderFrontRegardless()
             windows[id] = window

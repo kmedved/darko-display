@@ -102,6 +102,84 @@ final class MemorySocket: SignalingTransport, @unchecked Sendable {
     }
 }
 
+/// What one side put on the wire, in order: each frame as it was handed to the socket, then the socket's close.
+enum WireEntry: Equatable, Sendable {
+    case sent(String)
+    case closed
+}
+
+/// A client-side socket that logs its frames and its close, optionally holding every send back first (a slow
+/// network, so an outbox backs up). A frame sent after the close is refused, as a WebSocket refuses it.
+final class RecordingSocket: SignalingTransport, @unchecked Sendable {
+    private let inner: any SignalingTransport
+    private let sendDelay: Duration
+    private let state = Locked<(log: [WireEntry], closed: Bool)>(([], false))
+
+    init(_ inner: any SignalingTransport, sendDelay: Duration) {
+        self.inner = inner
+        self.sendDelay = sendDelay
+    }
+
+    var log: [WireEntry] { state.get().log }
+    var isClosed: Bool { state.get().closed }
+
+    func send(_ text: String) async throws {
+        if sendDelay > .zero { try? await Task.sleep(for: sendDelay) }
+        let open = state.mutate { s -> Bool in
+            guard !s.closed else { return false }
+            s.log.append(.sent(text))
+            return true
+        }
+        guard open else { throw SignalingTransportError.closed(code: 1006, reason: nil) }
+        try await inner.send(text)
+    }
+
+    func receive() async throws -> String { try await inner.receive() }
+
+    func close() {
+        state.mutate { s in
+            guard !s.closed else { return }
+            s.closed = true
+            s.log.append(.closed)
+        }
+        inner.close()
+    }
+}
+
+/// Wraps a connector so every socket it opens is a `RecordingSocket`.
+final class WireRecorder: Sendable {
+    let sendDelay: Duration
+    private let opened = Locked<[RecordingSocket]>([])
+
+    init(sendDelay: Duration = .zero) {
+        self.sendDelay = sendDelay
+    }
+
+    func connector(_ inner: @escaping SignalingConnector) -> SignalingConnector {
+        { [self] url in
+            let socket = RecordingSocket(try await inner(url), sendDelay: sendDelay)
+            opened.mutate { $0.append(socket) }
+            return socket
+        }
+    }
+
+    var sockets: [RecordingSocket] { opened.get() }
+    /// At least one socket opened, and every one is closed.
+    var allClosed: Bool { !sockets.isEmpty && sockets.allSatisfy(\.isClosed) }
+
+    /// `message` went out on a socket that was closed only after it.
+    func sentBeforeClose(_ message: SignalingMessage) -> Bool {
+        sockets.contains { socket in
+            let log = socket.log
+            guard let sent = log.firstIndex(where: { entry in
+                guard case .sent(let text) = entry else { return false }
+                return (try? SignalingMessage.decode(text)) == message
+            }), let closed = log.firstIndex(of: .closed) else { return false }
+            return sent < closed
+        }
+    }
+}
+
 /// The Worker's room protocol, in memory.
 actor FakeRelayRoom {
     struct Conn {

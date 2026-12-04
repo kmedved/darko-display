@@ -40,9 +40,6 @@ export class Room extends DurableObject<Env> {
       return new Response("expected a websocket upgrade", { status: 426 });
     }
     const core = this.coreFor(room);
-    if (!core.hasCapacity()) {
-      return new Response("too many unauthenticated connections", { status: 429, headers: { "Retry-After": "10" } });
-    }
     const id = hex(crypto.getRandomValues(new Uint8Array(16)));
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, [id]);

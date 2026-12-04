@@ -167,6 +167,9 @@ public final class DarkoViewerSession {
     public private(set) var inputLeasePaused = false
     /// "Connection paused" (the lease aged out) or "Resyncing…" (a new generation); nil while not paused.
     public private(set) var inputLeasePauseReason: String?
+    /// `inputLeasePauseReason` when the lease aged out at the highest age limit there is (a link whose round trip is
+    /// past what remote input can work with).
+    public static let tooSlowPauseReason = "Connection paused: the network is too slow for remote input"
     /// The lease gate admits input now (always true without `.inputLease` in force).
     public private(set) var inputLeaseOpen = true
     /// The sound's away: the path is WAN, ICE or relayed (`setAway`, or the controller's packet path).
@@ -177,6 +180,8 @@ public final class DarkoViewerSession {
     public private(set) var needsReconnectForStockFallback = false
     /// A lossless keyframe applied since the last HELLO.
     public private(set) var keyframeAppliedSinceHello = false
+    /// No lossless keyframe within `strictKeyframeGraceSeconds` of the last HELLO: the picture shows, best effort.
+    public private(set) var keyframeWaitTimedOut = false
     /// This dial offered video, and a stock Host in Strict Lossless asked the app to dial again without it
     /// (`onStockHostNeedsTileOnlyReconnect`): the picture stays hidden meanwhile, for at most
     /// `tileOnlyReconnectGraceSeconds`.
@@ -190,14 +195,16 @@ public final class DarkoViewerSession {
     }
 
     /// Hide the picture: a stock Host dialed in Strict Lossless may paint its q90 first paint, so nothing shows
-    /// until the first lossless keyframe has applied. Only on a dial that offered no video, where that keyframe is
-    /// sure to come, or while the app dials again without video (`awaitingTileOnlyReconnect`): a stock Host offered
-    /// video streams it and may never send a lossless keyframe, and the picture must never stay black for good.
-    /// Not after a live switch to Strict: that picture is already on screen (and the switch needs a reconnect,
+    /// until the first lossless keyframe has applied. Only on a dial that offered no video, where that keyframe
+    /// should come, for at most `strictKeyframeGraceSeconds` (a Host that paints the screen exactly without one,
+    /// or never sends one, must not leave it black: `keyframeWaitTimedOut`), or while the app dials again without
+    /// video (`awaitingTileOnlyReconnect`, for at most `tileOnlyReconnectGraceSeconds`): a stock Host offered video
+    /// streams it and may never send a lossless keyframe, and the picture must never stay black for good. Not after
+    /// a live switch to Strict: that picture is already on screen (and the switch needs a reconnect,
     /// `needsReconnectForStockFallback`).
     public var shouldHidePictureUntilExactKeyframe: Bool {
         isBestEffortStrictLossless && dialedMode == .strictLossless && !keyframeAppliedSinceHello
-            && (!dialedOffersVideo || awaitingTileOnlyReconnect)
+            && ((!dialedOffersVideo && !keyframeWaitTimedOut) || awaitingTileOnlyReconnect)
     }
 
     /// Hold the person's input back while the picture is hidden (`shouldHidePictureUntilExactKeyframe`): nobody
@@ -239,6 +246,9 @@ public final class DarkoViewerSession {
 
     /// How long the picture stays hidden for a tile-only reconnect the app was asked for and hasn't made.
     @ObservationIgnored public var tileOnlyReconnectGraceSeconds = 5.0
+    /// How long a Strict Lossless dial without video keeps the picture hidden waiting for the stock Host's first
+    /// lossless keyframe (from each HELLO) before it shows, best effort (`keyframeWaitTimedOut`).
+    @ObservationIgnored public var strictKeyframeGraceSeconds = 3.0
 
     // MARK: Wiring
 
@@ -283,6 +293,8 @@ public final class DarkoViewerSession {
     @ObservationIgnored private var tileOnlyDialPending = false
     /// This connection asked for its tile-only reconnect already.
     @ObservationIgnored private var tileOnlyReconnectAsked = false
+    /// Bumped at each HELLO and reset: a keyframe grace armed for an earlier one does nothing.
+    @ObservationIgnored private var keyframeGraceToken: UInt64 = 0
     /// The QUALITY preferences the app set on the controller before the dial (`ViewerController.setQualityPrefs`),
     /// and those Hybrid restores: the app's own when it dialed in Hybrid, else `.balanced`.
     @ObservationIgnored private var appQuality = QualityPrefs.balanced
@@ -291,8 +303,15 @@ public final class DarkoViewerSession {
     @ObservationIgnored private let lease = ViewerInputLeaseState()
     /// The last presented surface's number (never 0 once one is).
     @ObservationIgnored private var surfaceSeq: UInt32 = 0
-    /// Leases received since the gate last closed (a static desktop's checkpoint needs a second one).
+    /// Leases of the current generation received since the gate last closed (a static desktop's checkpoint needs a
+    /// second one).
     @ObservationIgnored private var leasesSinceClose = 0
+    /// A picture of the current grid has been shown (`picturePresented`, `pictureReady`): false from each connection's
+    /// start and each re-HELLO (an in-session rebuild's new grid) until its first. A static desktop's checkpoint
+    /// needs it: before the new grid's first frame, nothing pending to present proves nothing.
+    @ObservationIgnored private var surfaceShownForGrid = false
+    /// The Host's HELLOs this connection (the first starts the grid the connection opened with).
+    @ObservationIgnored private var hellosThisConnection = 0
     @ObservationIgnored private var leaseCountersStorage = InputLeaseCounters()
     /// The away the app set (`setAway`), and the controller's packet path's.
     @ObservationIgnored private var appAway = false
@@ -331,6 +350,7 @@ public final class DarkoViewerSession {
         lease.onPaused = { [weak self] reason in self?.leasePaused(reason) }
         lease.onResumed = { [weak self] in self?.leaseResumed() }
         lease.onNeedsResync = { [weak self] resync in self?.leaseNeedsResync(resync) }
+        lease.onResyncReady = { [weak self] in self?.scheduleResyncFlush() }
     }
 
     /// The `FIDELITY_SET` for a mode: the Compressed parameters travel with `.compressed` only, with every automatic
@@ -512,6 +532,7 @@ public final class DarkoViewerSession {
         isAway = away
         output.sessionStarted(away: away)
         output.setMuted(muted)
+        if appLocked { output.setAppLocked(true) }
         if pictureInPictureActive {
             output.setPictureInPicture(active: true, paused: pictureInPicturePaused)
         }
@@ -590,15 +611,29 @@ public final class DarkoViewerSession {
         stockFallback = nil
         needsReconnectForStockFallback = false
         keyframeAppliedSinceHello = false
+        keyframeWaitTimedOut = false
+        keyframeGraceToken &+= 1
         awaitingTileOnlyReconnect = false
         tileOnlyReconnectAsked = false
         qualityInForce = nil
         lease.reset()
         leasesSinceClose = 0
+        surfaceShownForGrid = false
+        hellosThisConnection = 0
         surfaceSeq = 0
         inputLeasePaused = false
         inputLeasePauseReason = nil
         inputLeaseOpen = true
+    }
+
+    /// App Lock is locked (Lock Now in front, a lock or lease from Picture in Picture, the device's lock).
+    public private(set) var appLocked = false
+
+    /// App Lock locked (`true`) or opened: locked, nothing of the Mac's sound is heard, at once and with no fade
+    /// (`DarkoAudioPlayback.setAppLocked`); kept for the next connection's output too.
+    @MainActor public func setAppLocked(_ locked: Bool) {
+        appLocked = locked
+        playback?.setAppLocked(locked)
     }
 
     /// The scene (iOS) or window went to the background or came back: the sound pauses there (iOS has no
@@ -900,19 +935,27 @@ public final class DarkoViewerSession {
 
     public var inputLeaseCounters: InputLeaseCounters { leaseCountersStorage }
 
+    /// The lease's pause in progress, or its last one, timed on the lease clock (`leaseClock`): the pause, the first
+    /// lease and surface after it, the resync, and the `INPUT_RESYNC_ACK` that reopened the gate.
+    public var inputLeaseRecovery: ViewerInputLeaseState.Recovery? { lease.recovery }
+
     private func leaseArrived(_ newLease: DarkoInputLease) {
         leaseCountersStorage.leasesReceived += 1
         // The echo first, whatever the gate's state: the Host's held-input watchdog lives on it.
         leaseCountersStorage.leaseAcksSent += 1
         sendToHost(.inputLeaseAck(DarkoInputLeaseAck(echoing: newLease)))
+        let previousGeneration = lease.lease?.generation
         lease.receiveLease(newLease, nowUS: leaseClock())
         // Open, or a resync already awaits the Host's ack: no checkpoint needed.
         guard !lease.isOpen, lease.awaitingHostConfirmation == nil else { return }
+        // A new generation while closed: only its own leases count toward the checkpoint.
+        if let previousGeneration, previousGeneration != newLease.generation { leasesSinceClose = 0 }
         leasesSinceClose += 1
         // An unchanged desktop presents nothing new: once a second fresh lease finds nothing waiting to be
-        // presented, the surface on screen is the current one (the ordered checkpoint).
+        // presented, the surface on screen is the current one (the ordered checkpoint), provided the current grid
+        // has shown a picture at all.
         let pending = controller?.hasPendingPresent ?? engine?.hasPendingPresent ?? true
-        if leasesSinceClose >= 2, !pending { noteSurfacePresented() }
+        if leasesSinceClose >= 2, surfaceShownForGrid, !pending { noteSurfacePresented() }
     }
 
     private func noteSurfacePresented() {
@@ -928,7 +971,10 @@ public final class DarkoViewerSession {
         switch reason {
         case .leaseExpired:
             inputLeasePaused = true
-            inputLeasePauseReason = "Connection paused"
+            // The Host raised the age limit to the wire's maximum for a slow link, and the lease still aged out: the
+            // round trip itself is the problem, so say so rather than only "paused".
+            let atCeiling = (lease.lease?.maxAgeMs ?? 0) >= HostInputLeaseGate.highLatencyMaxAgeCeilingMs
+            inputLeasePauseReason = atCeiling ? Self.tooSlowPauseReason : "Connection paused"
         case .generationChanged:
             inputLeasePaused = true
             inputLeasePauseReason = "Resyncing with the Mac…"
@@ -948,13 +994,46 @@ public final class DarkoViewerSession {
         inputLeaseOpen = true
         inputLeasePaused = false
         inputLeasePauseReason = nil
-        if wasPaused { say("darko: input resumed") }
+        if wasPaused {
+            say("darko: input resumed")
+            if let recovery = lease.recovery, recovery.isComplete { say(Self.recoveryLine(recovery)) }
+        }
         onInputLeaseResumed?()
+    }
+
+    /// "darko: input recovery 2794 ms (first lease +2774, surface +2774, resync +2774 ×1, ack +2794; 26 leases)":
+    /// each step from the pause.
+    private static func recoveryLine(_ r: ViewerInputLeaseState.Recovery) -> String {
+        func step(_ us: UInt64?) -> String { us.map { "+\(($0 > r.pausedAtUS ? $0 - r.pausedAtUS : 0) / 1000)" } ?? "–" }
+        return "darko: input recovery \((r.durationUS ?? 0) / 1000) ms (first lease \(step(r.firstLeaseAtUS)), "
+            + "surface \(step(r.firstSurfaceAtUS)), resync \(step(r.resyncSentAtUS)) ×\(r.resyncsSent), "
+            + "ack \(step(r.resumedAtUS)); \(r.leasesReceived) leases)"
     }
 
     private func leaseNeedsResync(_ resync: DarkoInputResync) {
         leaseCountersStorage.resyncsSent += 1
         sendToHost(.inputResync(resync))
+    }
+
+    /// A resync fell due (main). It goes once everything the engine has handed over so far has been applied here:
+    /// the engine delivers one control read (after a blackout, the whole backlog of leases) in a single block on its
+    /// queue, each message hopping here in order, so a hop through that queue and back lands behind all of them, and
+    /// the resync carries the newest lease's token rather than one issued during the blackout. No added round trip:
+    /// two queue hops, and only while the gate is closed.
+    private func scheduleResyncFlush() {
+        let generation = generation
+        guard let engineQueue else {
+            onMain { $0.flushReadyResync(generation: generation) }
+            return
+        }
+        engineQueue.async { [weak self] in
+            self?.onMain { $0.flushReadyResync(generation: generation) }
+        }
+    }
+
+    private func flushReadyResync(generation: UInt64) {
+        guard isAttached, generation == self.generation, activeFeatures.contains(.inputLease) else { return }
+        lease.sendReadyResync(nowUS: leaseClock())
     }
 
     private func resyncAckArrived(_ ack: DarkoInputResyncAck) {
@@ -1076,10 +1155,15 @@ public final class DarkoViewerSession {
 
     private func hostHello(darko: Bool, handshakeQuality: QualityPrefs?, generation: UInt64) {
         guard isAttached, generation == self.generation else { return }
+        hellosThisConnection += 1
+        // A re-HELLO (an in-session rebuild) starts a new grid: the old one's pictures say nothing about it.
+        if hellosThisConnection > 1 { surfaceShownForGrid = false }
         hostCapsKnown = true
         hostSupportsDarko = darko
         lastHostSupportsDarko = darko
         keyframeAppliedSinceHello = false
+        keyframeWaitTimedOut = false
+        keyframeGraceToken &+= 1
         // What the handshake's QUALITY said: the mode's, else the app's own (a re-HELLO repeats the last one sent).
         qualityInForce = handshakeQuality ?? qualityInForce ?? appQuality
         syncQuality()   // the mode changed while the HELLO hopped here
@@ -1089,7 +1173,26 @@ public final class DarkoViewerSession {
         } else {
             updateStockFallback()
             say("darko: stock Glass Act Host — \(mode.title) is best effort")
+            armKeyframeGrace(generation: generation)
             askForTileOnlyReconnectIfNeeded(generation: generation)   // last: the app may detach and dial here
+        }
+    }
+
+    /// The picture hidden for a lossless keyframe (main): shown, best effort, if none has applied after
+    /// `strictKeyframeGraceSeconds`.
+    private func armKeyframeGrace(generation: UInt64) {
+        let token = keyframeGraceToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(strictKeyframeGraceSeconds, 0)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isAttached, generation == self.generation, token == self.keyframeGraceToken,
+                      !self.keyframeAppliedSinceHello else { return }
+                let wasHidden = self.shouldHidePictureUntilExactKeyframe
+                self.keyframeWaitTimedOut = true
+                if wasHidden, !self.shouldHidePictureUntilExactKeyframe {
+                    self.say("darko: no lossless keyframe after \(self.strictKeyframeGraceSeconds) s; "
+                             + "showing the picture, best effort")
+                }
+            }
         }
     }
 
@@ -1198,13 +1301,17 @@ public final class DarkoViewerSession {
     /// the lease's presented surface.
     public func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
         playback?.picturePresented(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS)
+        if isAttached { surfaceShownForGrid = true }
         if !lease.isOpen { noteSurfacePresented() }
     }
 
-    /// Real content reached the canvas (`ViewerController.onPictureReady`): a presented surface for the lease.
-    private func pictureReady() {
-        guard isAttached, !lease.isOpen else { return }
-        noteSurfacePresented()
+    /// Real content reached the canvas (`ViewerController.onPictureReady` when attached to a controller; a headless
+    /// session's caller otherwise, once the current grid's first picture is on screen): a presented surface for the
+    /// lease, and the current grid has shown a picture (a static desktop's checkpoint may follow).
+    public func pictureReady() {
+        guard isAttached else { return }
+        surfaceShownForGrid = true
+        if !lease.isOpen { noteSurfacePresented() }
     }
 
     /// Bytes of the darko stream with their arrival time (Viewer mach µs), for a session attached with
