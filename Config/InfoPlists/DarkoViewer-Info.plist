@@ -19,5 +19,9 @@
 		     not connected, when the user searches nearby or a Connect reaches that step. -->
 		<string>_darko-p2p._udp</string>
 	</array>
+	<!-- darko-display: the fork's AppPaths.folderName reads this, so Darko Viewer keeps its identity, pinned keys
+	     and logs under "Darko Display" apart from stock Glass Act Viewer's. -->
+	<key>GlassActAppFolder</key>
+	<string>$(DARKO_APP_FOLDER)</string>
 </dict>
 </plist>

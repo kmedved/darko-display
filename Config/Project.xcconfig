@@ -80,7 +80,8 @@ DARKO_MAC_APS_ENVIRONMENT[config=Debug] = development
 
 // MARK: Host app folder (G12)
 
-// ~/Library/Application Support/<this> and ~/Library/Logs/<this> for Darko Host and Darko Display, read by the fork's
-// AppPaths.folderName from the Info.plist key GlassActAppFolder (Config/InfoPlists/DarkoHost-Info.plist and
-// Apps/iOS/Info.plist). Xcode only honours INFOPLIST_KEY_* for its own list of keys, so the custom key lives in those plists.
+// ~/Library/Application Support/<this> and ~/Library/Logs/<this> for Darko Host, Darko Viewer, and Darko Display,
+// read by the fork's AppPaths.folderName from the Info.plist key GlassActAppFolder
+// (Config/InfoPlists/DarkoHost-Info.plist, Config/InfoPlists/DarkoViewer-Info.plist, Apps/iOS/Info.plist).
+// Xcode only honours INFOPLIST_KEY_* for its own list of keys, so the custom key lives in those plists.
 DARKO_APP_FOLDER = Darko Display

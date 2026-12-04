@@ -16,6 +16,11 @@
 // and the input still has to travel, through the jitter spikes of an ordinary Wi-Fi or Tailscale path. A click queued
 // in a blackout is seconds old, and another generation's is refused whatever its age.
 //
+// Scope: the lease intentionally guards gesture-timed pointer/key events (`INPUT`) and Accessibility menu clicks
+// (`MENUBAR_INVOKE`) whose delayed replay after a blackout would click or type on a changed screen. Stateful,
+// idempotent session controls (`DISPLAY_SELECT`, `WINDOW_SELECT`, `FIDELITY_SET`, `CURTAIN_SET`, `WINDOW_AA_SET`,
+// `CLIPBOARD_SET`) are deliberate mode/state choices rather than blind spatial gestures and are not lease-stamped.
+//
 // Viewer: `ViewerInputLeaseState` stamps at recognition time while its lease is fresh, closes ("Connection paused")
 // the moment the lease ages out, and reopens only after a fresh lease, a surface presented since it
 // (`INPUT_RESYNC`, on the newest lease), and the Host's acknowledgement of that very resync (`INPUT_RESYNC_ACK`).

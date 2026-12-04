@@ -198,7 +198,7 @@ DARKO_BUNDLE_PREFIX = com.example.darko-display
 
 With a team set, the apps switch from `Config/Entitlements/<App>-NoTeam.entitlements` to their full entitlements (keychain group, iCloud/CloudKit container `iCloud.$(DARKO_BUNDLE_PREFIX)`, push) and Swift sees `DARKO_CLOUDKIT`, which turns on the iCloud host list. Unsigned builds use a local one, and that includes the `just` recipes even with a team set: they pass `CODE_SIGNING_ALLOWED=NO`, so the app gets no iCloud entitlement. Use your own `DARKO_BUNDLE_PREFIX` with your own team: the default is registered to the project owner's. macOS ties Screen Recording, Accessibility, Local Network, and Device Control grants to the bundle ID and signing identity (ad-hoc signatures change CDHash on every rebuild, so persistent Host grants and real iOS device installs require a stable `DEVELOPMENT_TEAM`). See `Config/Signing.xcconfig` and `Config/Project.xcconfig` for the details.
 
-Darko Host keeps its identity, approvals and logs in `~/Library/Application Support/Darko Display` and `~/Library/Logs/Darko Display` (the `GlassActAppFolder` Info.plist key), apart from a stock Glass Act Host's.
+Darko Host and Darko Viewer keep their identities, approvals, pinned keys, and logs in `~/Library/Application Support/Darko Display` and `~/Library/Logs/Darko Display` (the `GlassActAppFolder` Info.plist key), apart from stock Glass Act's.
 
 ## License
 

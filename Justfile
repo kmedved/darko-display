@@ -89,9 +89,9 @@ bump-glassact REF="origin/darko-v26.12.0": ice
     @diff <(grep -o '<key>[^<]*</key>' vendor/glassact/Apps/Host-Info.plist | sort) \
         <(grep -o '<key>[^<]*</key>' Config/InfoPlists/DarkoHost-Info.plist | grep -v GlassActAppFolder | sort) \
         || { echo "error: vendor/glassact/Apps/Host-Info.plist's keys changed: update Config/InfoPlists/DarkoHost-Info.plist" >&2; exit 1; }
-    # Config/InfoPlists/DarkoViewer-Info.plist mirrors upstream's Viewer-Info.plist key for key (plus _darko-p2p._udp).
+    # Config/InfoPlists/DarkoViewer-Info.plist mirrors upstream's Viewer-Info.plist key for key (plus _darko-p2p._udp and GlassActAppFolder).
     @diff <(grep -o '<key>[^<]*</key>' vendor/glassact/Apps/Viewer-Info.plist | sort) \
-        <(grep -o '<key>[^<]*</key>' Config/InfoPlists/DarkoViewer-Info.plist | sort) \
+        <(grep -o '<key>[^<]*</key>' Config/InfoPlists/DarkoViewer-Info.plist | grep -v GlassActAppFolder | sort) \
         || { echo "error: vendor/glassact/Apps/Viewer-Info.plist's keys changed: update Config/InfoPlists/DarkoViewer-Info.plist" >&2; exit 1; }
     xcodegen generate
     @git -C vendor/glassact log --oneline -1
