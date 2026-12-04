@@ -5,9 +5,12 @@
 // row (scrolling when it doesn't fit), in a column (the phone sideways) or split in two (the book pose's two pages);
 // every target is at least 44 pt and carries a layout-test probe; it stays up (no auto-hide: on the Duo and the
 // iPhone it is part of the layout, not over the picture); Actual Size became the canvas's own reset; the Connection
-// sheet adds the Source, the fidelity state and the sound; the Single Window picker is a sheet here; the window title
-// and the Session menu's actions are unchanged.
+// sheet adds the Source, the fidelity state and the sound; the Single Window picker is a sheet on `RootRouter` (it
+// opens before this screen exists); the window title and the Session menu's actions are unchanged.
+// M2: the Connection sheet shows the route (LAN, Tailscale or the Zero-VPN relay), the round trip and the processing
+// delay above the minimum path, and opens a saved Mac's settings (Auto-Unlock, the relay).
 import DarkoCore
+import DarkoSync
 import DuoDerived
 import GlassActCore
 import GlassActSession
@@ -34,16 +37,16 @@ struct SessionControls: View {
                 .scrollBounceBehavior(.basedOnSize)
                 .clipShape(.capsule)
         }
-        .glassEffect(.regular.interactive(), in: .capsule)
+        // Not `.interactive()`: on iOS 27.2 the interactive glass's touch-down animation races the menus inside it
+        // (Source, View, Fidelity, Sound) as they open; SwiftUI updates the menu mid-presentation and UIKit aborts the
+        // app ("UICollectionView dataSource is not set"). Each control keeps its own highlight.
+        .glassEffect(.regular, in: .capsule)
         .popover(isPresented: Binding(get: { presentation.showingInfo && part != .picture },
                                       set: { presentation.showingInfo = $0 })) {
             ConnectionInfo(model: model)
                 .presentationCompactAdaptation(.sheet)
         }
-        .sheet(isPresented: Binding(get: { model.windowChoices != nil && part != .picture },
-                                    set: { if !$0 { model.cancelWindowPicker() } })) {
-            WindowPickerSheet(model: model, windows: model.windowChoices ?? [])
-        }
+        // The Single Window picker is `RootRouter`'s: it must show before this screen exists.
     }
 
     @ViewBuilder private var bar: some View {
@@ -115,10 +118,18 @@ private extension View {
 /// What the connection is doing.
 struct ConnectionInfo: View {
     let model: SessionModel
+    @State private var settingsFor: HostRecordV1?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label(model.sessionName, systemImage: "desktopcomputer").font(.headline)
+            if let route = model.pathLabel {
+                Label(route, systemImage: model.route == .relay ? "cloud" : "network")
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(.tint.opacity(0.15), in: .capsule)
+                    .accessibilityIdentifier("darko.routeBadge")
+            }
             if let line = model.throughput {
                 Text(line).monospacedDigit()
             } else {
@@ -138,14 +149,36 @@ struct ConnectionInfo: View {
             Text(AudioControls.statusLine(state: model.darko.audioState, enabled: model.darko.audioEnabled,
                                           connected: model.controller != nil, darkoHost: model.darko.hostSupportsDarko))
                 .foregroundStyle(.secondary)
+            if let rtt = model.rttText {
+                Text("Round trip: \(rtt)").monospacedDigit().foregroundStyle(.secondary)
+                    .accessibilityIdentifier("darko.rtt")
+            }
+            if let delay = model.processingDelayText {
+                Text("Processing delay (above min path): \(delay)").monospacedDigit().foregroundStyle(.secondary)
+                    .accessibilityIdentifier("darko.processingDelay")
+            }
             if let code = model.verificationCode {
                 Text("Code \(code)").font(.callout.monospaced()).foregroundStyle(.secondary)
+            }
+            if let record = savedRecord {
+                Button("Mac Settings…", systemImage: "gearshape") { settingsFor = record }
+                    .accessibilityIdentifier("darko.macSettings")
             }
         }
         .font(.callout)
         .padding(18)
         .frame(minWidth: 260, alignment: .leading)
         .accessibilityIdentifier("darko.connectionInfo")
+        .sheet(isPresented: Binding(get: { settingsFor != nil }, set: { if !$0 { settingsFor = nil } })) {
+            if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
+        }
+    }
+
+    /// This session's Mac in My Hosts (by the key it was dialled with), for its settings.
+    private var savedRecord: HostRecordV1? {
+        guard !model.dialPin.isEmpty else { return nil }
+        let fp = HostRecordV1.canonicalFingerprint(model.dialPin)
+        return model.directory.hosts.first { HostRecordV1.canonicalFingerprint($0.fp) == fp }
     }
 }
 

@@ -26,6 +26,23 @@ public enum DarkoWire {
         public static let fidelityState: UInt8 = 0x03
         public static let audioSet: UInt8 = 0x10
         public static let audioState: UInt8 = 0x11
+        // M2 productivity extras (extras blueprint §1.2). Layouts in `DarkoWireProductivity.swift`.
+        public static let lockState: UInt8 = 0x20
+        public static let unlockRequest: UInt8 = 0x21
+        public static let unlockResult: UInt8 = 0x22
+        public static let overviewRequest: UInt8 = 0x30
+        public static let overviewState: UInt8 = 0x31
+        public static let overviewCancel: UInt8 = 0x32
+        public static let windowAaSet: UInt8 = 0x40
+        public static let windowAaState: UInt8 = 0x41
+        public static let windowAaCaps: UInt8 = 0x42
+        // Host-issued input freshness lease (`DarkoFeatures.inputLease`). Layouts in `DarkoWireInputLease.swift`.
+        public static let inputLease: UInt8 = 0x50
+        public static let inputStamp: UInt8 = 0x51
+        public static let inputResync: UInt8 = 0x52
+        public static let inputResyncAck: UInt8 = 0x53
+        public static let inputLeaseAck: UInt8 = 0x54
+        /// M2/M3 numbers; the ones above are claimed, the rest of the range still decodes to `.unknown`.
         public static let reserved: ClosedRange<UInt8> = 0x20 ... 0x7F
         public static let experimental: ClosedRange<UInt8> = 0x80 ... 0xFF
     }
@@ -63,8 +80,17 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable {
     public init(rawValue: UInt32) { self.rawValue = rawValue }
     public static let fidelity = DarkoFeatures(rawValue: 1 << 0)
     public static let audio = DarkoFeatures(rawValue: 1 << 1)
-    /// Everything this build implements.
-    public static let all: DarkoFeatures = [.fidelity, .audio]
+    /// `LOCK_STATE` / `UNLOCK_REQUEST` / `UNLOCK_RESULT` (Mac Auto-Unlock).
+    public static let autoUnlock = DarkoFeatures(rawValue: 1 << 2)
+    /// `OVERVIEW_*` and the bulk stream's (`0xDB`) `OVERVIEW_THUMB` (All Screens).
+    public static let overview = DarkoFeatures(rawValue: 1 << 3)
+    /// `WINDOW_AA_*` (per-window Aa).
+    public static let windowAa = DarkoFeatures(rawValue: 1 << 4)
+    /// `INPUT_LEASE` / `INPUT_STAMP` / `INPUT_RESYNC`: the Host refuses INPUT stamped with an expired token. Without
+    /// it, INPUT is plain Glass Act and only the Viewer's stall gate holds stale input back.
+    public static let inputLease = DarkoFeatures(rawValue: 1 << 5)
+    /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
+    public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -147,6 +173,21 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case fidelityState(FidelityState)
     case audioSet(DarkoAudioSet)
     case audioState(DarkoAudioState)
+    case lockState(DarkoLockState)
+    /// Prints as `<redacted>` (`DarkoUnlockRequest`); always 262 payload bytes, whatever the password's length.
+    case unlockRequest(DarkoUnlockRequest)
+    case unlockResult(DarkoUnlockResult)
+    case overviewRequest(DarkoOverviewRequest)
+    case overviewState(DarkoOverviewState)
+    case overviewCancel(DarkoOverviewCancel)
+    case windowAaSet(DarkoWindowAaSet)
+    case windowAaState(DarkoWindowAaState)
+    case windowAaCaps(DarkoWindowAaCaps)
+    case inputLease(DarkoInputLease)
+    case inputStamp(DarkoInputStamp)
+    case inputResync(DarkoInputResync)
+    case inputResyncAck(DarkoInputResyncAck)
+    case inputLeaseAck(DarkoInputLeaseAck)
     case unknown(sub: UInt8, body: [UInt8])
 
     public var sub: UInt8 {
@@ -156,6 +197,20 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case .fidelityState: DarkoWire.Sub.fidelityState
         case .audioSet: DarkoWire.Sub.audioSet
         case .audioState: DarkoWire.Sub.audioState
+        case .lockState: DarkoWire.Sub.lockState
+        case .unlockRequest: DarkoWire.Sub.unlockRequest
+        case .unlockResult: DarkoWire.Sub.unlockResult
+        case .overviewRequest: DarkoWire.Sub.overviewRequest
+        case .overviewState: DarkoWire.Sub.overviewState
+        case .overviewCancel: DarkoWire.Sub.overviewCancel
+        case .windowAaSet: DarkoWire.Sub.windowAaSet
+        case .windowAaState: DarkoWire.Sub.windowAaState
+        case .windowAaCaps: DarkoWire.Sub.windowAaCaps
+        case .inputLease: DarkoWire.Sub.inputLease
+        case .inputStamp: DarkoWire.Sub.inputStamp
+        case .inputResync: DarkoWire.Sub.inputResync
+        case .inputResyncAck: DarkoWire.Sub.inputResyncAck
+        case .inputLeaseAck: DarkoWire.Sub.inputLeaseAck
         case let .unknown(sub, _): sub
         }
     }
@@ -191,6 +246,20 @@ public enum DarkoExtMessage: Equatable, Sendable {
             w.u16(a.epoch)
             w.string(a.label)
             w.string(a.problem)
+        case let .lockState(m): m.encode(into: &w)
+        case let .unlockRequest(m): m.encode(into: &w)
+        case let .unlockResult(m): m.encode(into: &w)
+        case let .overviewRequest(m): m.encode(into: &w)
+        case let .overviewState(m): m.encode(into: &w)
+        case let .overviewCancel(m): m.encode(into: &w)
+        case let .windowAaSet(m): m.encode(into: &w)
+        case let .windowAaState(m): m.encode(into: &w)
+        case let .windowAaCaps(m): m.encode(into: &w)
+        case let .inputLease(m): m.encode(into: &w)
+        case let .inputStamp(m): m.encode(into: &w)
+        case let .inputResync(m): m.encode(into: &w)
+        case let .inputResyncAck(m): m.encode(into: &w)
+        case let .inputLeaseAck(m): m.encode(into: &w)
         case let .unknown(_, body):
             w.bytes(body)
         }
@@ -246,6 +315,20 @@ public enum DarkoExtMessage: Equatable, Sendable {
                   let problem = r.string(maxBytes: DarkoWire.maxAudioProblemBytes) else { return nil }
             return .audioState(DarkoAudioState(status: status, source: source, epoch: epoch, label: label,
                                                problem: problem))
+        case DarkoWire.Sub.lockState: return DarkoLockState.decode(&r).map { .lockState($0) }
+        case DarkoWire.Sub.unlockRequest: return DarkoUnlockRequest.decode(&r).map { .unlockRequest($0) }
+        case DarkoWire.Sub.unlockResult: return DarkoUnlockResult.decode(&r).map { .unlockResult($0) }
+        case DarkoWire.Sub.overviewRequest: return DarkoOverviewRequest.decode(&r).map { .overviewRequest($0) }
+        case DarkoWire.Sub.overviewState: return DarkoOverviewState.decode(&r).map { .overviewState($0) }
+        case DarkoWire.Sub.overviewCancel: return DarkoOverviewCancel.decode(&r).map { .overviewCancel($0) }
+        case DarkoWire.Sub.windowAaSet: return DarkoWindowAaSet.decode(&r).map { .windowAaSet($0) }
+        case DarkoWire.Sub.windowAaState: return DarkoWindowAaState.decode(&r).map { .windowAaState($0) }
+        case DarkoWire.Sub.windowAaCaps: return DarkoWindowAaCaps.decode(&r).map { .windowAaCaps($0) }
+        case DarkoWire.Sub.inputLease: return DarkoInputLease.decode(&r).map { .inputLease($0) }
+        case DarkoWire.Sub.inputStamp: return DarkoInputStamp.decode(&r).map { .inputStamp($0) }
+        case DarkoWire.Sub.inputResync: return DarkoInputResync.decode(&r).map { .inputResync($0) }
+        case DarkoWire.Sub.inputResyncAck: return DarkoInputResyncAck.decode(&r).map { .inputResyncAck($0) }
+        case DarkoWire.Sub.inputLeaseAck: return DarkoInputLeaseAck.decode(&r).map { .inputLeaseAck($0) }
         default:
             return .unknown(sub: sub, body: Array(payload))
         }
@@ -265,6 +348,9 @@ struct DarkoByteWriter {
     }
     mutating func u32(_ v: UInt32) {
         for shift in stride(from: 0, to: 32, by: 8) { bytes.append(UInt8(truncatingIfNeeded: v >> UInt32(shift))) }
+    }
+    mutating func u64(_ v: UInt64) {
+        for shift in stride(from: 0, to: 64, by: 8) { bytes.append(UInt8(truncatingIfNeeded: v >> UInt64(shift))) }
     }
     mutating func bytes(_ b: some Sequence<UInt8>) { bytes.append(contentsOf: b) }
     /// `len u8 + UTF-8 bytes`; the caller has already bounded the string.
@@ -311,6 +397,12 @@ struct DarkoByteReader {
         guard let b = take(4) else { return nil }
         var v: UInt32 = 0
         for (i, byte) in b.enumerated() { v |= UInt32(byte) << UInt32(8 * i) }
+        return v
+    }
+    mutating func u64() -> UInt64? {
+        guard let b = take(8) else { return nil }
+        var v: UInt64 = 0
+        for (i, byte) in b.enumerated() { v |= UInt64(byte) << UInt64(8 * i) }
         return v
     }
     /// A boolean byte: 0 or 1, anything else is malformed.

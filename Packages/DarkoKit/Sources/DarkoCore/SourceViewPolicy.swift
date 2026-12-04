@@ -169,6 +169,23 @@ public enum SourceViewRules {
         source.isFitted && hostSupportsVirtualDisplay
     }
 
+    /// Aa with per-window Aa (extras blueprint §4.6): Fit to Screen on a Host that can make a virtual display, or a
+    /// picked window (`.window(id: some)`) on a Host whose `EXT_HELLO` has `.windowAa` and whose `WINDOW_AA_CAPS` has
+    /// `.accessibility` (`hostSupportsWindowAa` is both together). A window still being picked has nothing to size.
+    public static func aaEnabled(source: SourceSelection, hostSupportsVirtualDisplay: Bool,
+                                 hostSupportsWindowAa: Bool) -> Bool {
+        if aaEnabled(source: source, hostSupportsVirtualDisplay: hostSupportsVirtualDisplay) { return true }
+        if case .window(id: .some) = source { return hostSupportsWindowAa }
+        return false
+    }
+
+    /// Trackpad edge-crossing to another of the Mac's screens (extras blueprint §3.2): only while one physical
+    /// display is shown (a virtual display mirrors them all; a window has no neighbours), and never on the Duo's
+    /// cover screen, whose picture is a fixed spot of the Mac's screen.
+    public static func edgeCrossingAvailable(source: SourceSelection, layout: ClientLayout) -> Bool {
+        source.isPhysical && !layout.isCover
+    }
+
     /// The first-run Source and View for a layout: Fit to Screen on the iPad and the Duo; Scale with Follow Pointer
     /// on a regular iPhone.
     public static func defaults(for layout: ClientLayout) -> (source: SourceSelection, view: ViewMode) {

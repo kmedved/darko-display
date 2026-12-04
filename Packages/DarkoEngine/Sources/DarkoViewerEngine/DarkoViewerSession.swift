@@ -1,11 +1,12 @@
-// DarkoEngine — the Viewer side of darko-display's extensions (engine blueprint §3, §4, §6): the fidelity mode and
-// the Mac's sound for DarkoViewer (Mac) and DarkoDisplay (iOS), attached to a Glass Act ViewerController before
-// it starts.
+// DarkoEngine — the Viewer side of darko-display's extensions (engine blueprint §3, §4, §6; extras blueprint §1–§4):
+// the fidelity mode, the Mac's sound, and the M2 extras (Auto-Unlock, All Screens, per-window Aa, the input freshness
+// lease) for DarkoViewer (Mac) and DarkoDisplay (iOS), attached to a Glass Act ViewerController before it starts.
 
 public import Foundation
 public import Observation
 public import GlassActCore
 public import GlassActSession
+public import GlassActTransport
 public import DarkoCore
 import DarkoAudioWire
 import DarkoAudioPlayout
@@ -14,15 +15,36 @@ import os
 /// One Viewer's darko-display controls and state, across its connections (attach per dial, detach at its end).
 ///
 /// **Negotiation.** On every HELLO (`ViewerEngine.onHello`, on the apply queue, before the engine answers) the
-/// session reads the Host's caps. A darko Host (`DarkoWire.capsBit`) gets `EXT_HELLO`, the current `FIDELITY_SET`
-/// and `AUDIO_SET` right there, so they reach it ahead of `HELLO_OK` on the ordered control stream and the mode is
-/// in force before the first encode tick. A stock Glass Act Host gets nothing of ours: the session applies
+/// session reads the Host's caps. A darko Host (`DarkoWire.capsBit`) gets `EXT_HELLO` (`features`), the current
+/// `FIDELITY_SET` and `AUDIO_SET` right there, so they reach it ahead of `HELLO_OK` on the ordered control stream and
+/// the mode is in force before the first encode tick. The Host's `EXT_HELLO` says what it offers (`hostFeatures`);
+/// what both offer is in force (`activeFeatures`). A stock Glass Act Host gets nothing of ours: the session applies
 /// `StockHostFallbackPolicy` instead (QUALITY prefs at the handshake, the picture hidden until the first lossless
-/// keyframe in Strict Lossless, and `needsReconnectForStockFallback` when a switch needs other video decoders).
+/// keyframe in Strict Lossless, and `needsReconnectForStockFallback` when a switch needs other video decoders). A
+/// first dial in Strict Lossless that offered video to a Host that turns out stock asks the app to dial again
+/// without video (`onStockHostNeedsTileOnlyReconnect`): that Host streams video and may never send a lossless
+/// keyframe, so the picture would otherwise wait for one forever.
 ///
-/// **Sound.** The darko stream's bytes leave the apply queue at once for the session's audio queue, where an
+/// **Quality.** Compressed always caps: `FIDELITY_SET` carries `effectiveCompressedParams` (automatic caps filled
+/// in from `CompressedParams.default`). QUALITY follows the mode live too (`qualityPrefs(for:hostSupportsDarko:)`):
+/// smooth motion in Compressed, sharpness in Strict on a stock Host, and back to the app's own preferences in Hybrid;
+/// the live message carries the presented scale the controller last sent.
+///
+/// **Sound.** The darko stream's (`0xDA`) bytes leave the apply queue at once for the session's audio queue, where an
 /// `AudioStreamDeframer` turns them into `AUDIO_FORMAT` / `AUDIO_PACKETS` for the output (`AudioOutput`); presented
-/// pictures go to it for lip sync.
+/// pictures go to it for lip sync. The path's away (WAN, ICE, relayed: `setAway`) is not the scene's foreground
+/// (`setSceneActive`), and the link's round trip reaches the output once a second, so a WAN or TURN path never reads
+/// as a Mac clock step.
+///
+/// **All Screens.** Snapshots ride the bulk stream (`0xDB`) only, into their own `DarkoStreamDeframer` and
+/// `OverviewThumbAssembler` on their own queue: nothing of them touches the audio's stream.
+///
+/// **Input freshness lease** (with `.inputLease` in force): every input the person makes is stamped at recognition
+/// (`controller.onPrepareInput`, on main, before the hop to the engine queue) with the Host's current lease, or
+/// dropped once that lease has aged out ("Connection paused"; releases still go). After a fresh lease and a presented
+/// surface the session sends `INPUT_RESYNC`; the gate reopens only on the Host's `INPUT_RESYNC_ACK` for it. Every
+/// lease is echoed at once (`INPUT_LEASE_ACK`), so the Host can let go of a held button or key itself when the echoes
+/// stop.
 ///
 /// Main actor; observable for SwiftUI. The engine hooks run on the controller's queue and hop here.
 @MainActor
@@ -84,6 +106,12 @@ public final class DarkoViewerSession {
     /// This device decodes AV1 (Compressed's stock fallback prefers it).
     public var av1Available: Bool
 
+    /// What this Viewer offers in its `EXT_HELLO` (default: everything this build implements).
+    public let features: DarkoFeatures
+
+    /// The clock the input lease reads (monotonic µs). Tests drive it.
+    @ObservationIgnored public var leaseClock: @MainActor () -> UInt64 = { MonotonicClock.nowUS }
+
     private var mode: FidelityMode
     private var params: CompressedParams
     private var audioOn: Bool
@@ -102,16 +130,45 @@ public final class DarkoViewerSession {
     public private(set) var lastHostSupportsDarko: Bool?
     /// The Host's `EXT_HELLO`.
     public private(set) var hostExtHello: DarkoExtHello?
+    /// What the Host offers (its `EXT_HELLO`; none before it, and on a stock Host).
+    public private(set) var hostFeatures: DarkoFeatures = []
+    /// What is in force: the Host's and this Viewer's `features`.
+    public private(set) var activeFeatures: DarkoFeatures = []
     /// The Host's last `FIDELITY_STATE`.
     public private(set) var fidelityState: FidelityState?
     /// The Host's last `AUDIO_STATE`.
     public private(set) var audioState: DarkoAudioState?
+    /// The Host's last `LOCK_STATE`.
+    public private(set) var lockState: DarkoLockState?
+    /// The Host's last `UNLOCK_RESULT`.
+    public private(set) var lastUnlockResult: DarkoUnlockResult?
+    /// The Host's last `OVERVIEW_STATE`.
+    public private(set) var lastOverviewState: DarkoOverviewState?
+    /// The Host's per-window Aa capabilities (`WINDOW_AA_CAPS`).
+    public private(set) var windowAaCaps: DarkoWindowAaCaps?
+    /// The Host's last `WINDOW_AA_STATE`.
+    public private(set) var windowAaState: DarkoWindowAaState?
+    /// The input lease closed the gate after it had been open (lease aged out, or the Host moved to a new
+    /// generation): new presses, moves, scrolls and keys are dropped. Show `inputLeasePauseReason`.
+    public private(set) var inputLeasePaused = false
+    /// "Connection paused" (the lease aged out) or "Resyncing…" (a new generation); nil while not paused.
+    public private(set) var inputLeasePauseReason: String?
+    /// The lease gate admits input now (always true without `.inputLease` in force).
+    public private(set) var inputLeaseOpen = true
+    /// The sound's away: the path is WAN, ICE or relayed (`setAway`, or the controller's packet path).
+    public private(set) var isAway = false
     /// The stock-host fallback for the current mode (nil on a darko Host, or before the HELLO).
     public private(set) var stockFallback: StockHostFallback?
     /// On a stock Host, the current mode needs other video decoders than this dial's: reconnect to apply it.
     public private(set) var needsReconnectForStockFallback = false
     /// A lossless keyframe applied since the last HELLO.
     public private(set) var keyframeAppliedSinceHello = false
+    /// This dial offered video, and a stock Host in Strict Lossless asked the app to dial again without it
+    /// (`onStockHostNeedsTileOnlyReconnect`): the picture stays hidden meanwhile, for at most
+    /// `tileOnlyReconnectGraceSeconds`.
+    public private(set) var awaitingTileOnlyReconnect = false
+    /// The QUALITY floor and motion preference the Host has from this connection (nil before the HELLO).
+    public private(set) var qualityInForce: QualityPrefs?
 
     /// Strict Lossless the Host doesn't enforce (a stock Glass Act Host): the badge says "best effort".
     public var isBestEffortStrictLossless: Bool {
@@ -119,23 +176,56 @@ public final class DarkoViewerSession {
     }
 
     /// Hide the picture: a stock Host dialed in Strict Lossless may paint its q90 first paint, so nothing shows
-    /// until the first lossless keyframe has applied. Not after a live switch to Strict: that picture is already
-    /// on screen (and the switch needs a reconnect, `needsReconnectForStockFallback`).
+    /// until the first lossless keyframe has applied. Only on a dial that offered no video, where that keyframe is
+    /// sure to come, or while the app dials again without video (`awaitingTileOnlyReconnect`): a stock Host offered
+    /// video streams it and may never send a lossless keyframe, and the picture must never stay black for good.
+    /// Not after a live switch to Strict: that picture is already on screen (and the switch needs a reconnect,
+    /// `needsReconnectForStockFallback`).
     public var shouldHidePictureUntilExactKeyframe: Bool {
         isBestEffortStrictLossless && dialedMode == .strictLossless && !keyframeAppliedSinceHello
+            && (!dialedOffersVideo || awaitingTileOnlyReconnect)
     }
+
+    /// Hold the person's input back while the picture is hidden (`shouldHidePictureUntilExactKeyframe`): nobody
+    /// should click or type into a screen they can't see. Input opens as the picture shows.
+    public var shouldBlockInput: Bool { shouldHidePictureUntilExactKeyframe }
 
     /// Main actor: every `FIDELITY_STATE` / `AUDIO_STATE` from the Host, as it arrives.
     @ObservationIgnored public var onFidelityStateChange: ((FidelityState) -> Void)?
     @ObservationIgnored public var onAudioStateChange: ((DarkoAudioState) -> Void)?
+    /// Main actor: every `LOCK_STATE` / `UNLOCK_RESULT` (Auto-Unlock's `AutoUnlockController` inputs).
+    @ObservationIgnored public var onLockState: ((DarkoLockState) -> Void)?
+    @ObservationIgnored public var onUnlockResult: ((DarkoUnlockResult) -> Void)?
+    /// Main actor: every `OVERVIEW_STATE`, and every whole snapshot from the bulk stream.
+    @ObservationIgnored public var onOverviewState: ((DarkoOverviewState) -> Void)?
+    @ObservationIgnored public var onOverviewThumb: ((OverviewThumbAssembler.Thumbnail) -> Void)?
+    /// Main actor: every `WINDOW_AA_CAPS` / `WINDOW_AA_STATE`.
+    @ObservationIgnored public var onWindowAaCaps: ((DarkoWindowAaCaps) -> Void)?
+    @ObservationIgnored public var onWindowAaState: ((DarkoWindowAaState) -> Void)?
+    /// Main actor: the lease gate closed (or closed for a new reason). Clear gesture and modifier state now; held
+    /// keys and buttons are released through the controller (`releaseHeldInput`).
+    @ObservationIgnored public var onInputLeasePaused: ((ViewerInputPauseReason) -> Void)?
+    /// Main actor: the lease gate reopened (the Host acknowledged its `INPUT_RESYNC`).
+    @ObservationIgnored public var onInputLeaseResumed: (() -> Void)?
     /// Every line the session logs (also to os.Logger, subsystem "darko.engine"). Main actor.
     @ObservationIgnored public var onLog: ((String) -> Void)?
+    /// Main actor, at most once a dial: this dial offered video in Strict Lossless and the Host turned out to be a
+    /// stock Glass Act Host, which streams video and may never send a lossless keyframe. Dial again: the session
+    /// already counts the Host as stock (`lastHostSupportsDarko == false`), so the next `videoDecoders(base:)` gives
+    /// none (`noVideoDecoders`) and that dial's picture shows from its first lossless keyframe. Meanwhile the
+    /// picture stays hidden (`awaitingTileOnlyReconnect`). With no handler the picture shows, best effort, and
+    /// `needsReconnectForStockFallback` says a reconnect would apply Strict.
+    @ObservationIgnored public var onStockHostNeedsTileOnlyReconnect: (() -> Void)?
+
+    /// How long the picture stays hidden for a tile-only reconnect the app was asked for and hasn't made.
+    @ObservationIgnored public var tileOnlyReconnectGraceSeconds = 5.0
 
     // MARK: Wiring
 
     /// What the controller's queue reads (in `onHello`) and the main actor writes.
     private struct Shared: Sendable {
         var generation: UInt64 = 0
+        var features: DarkoFeatures = .all
         var set = DarkoFidelitySet(mode: .hybridAuto)
         var mode = FidelityMode.hybridAuto
         var audio = DarkoAudioSet(enabled: false)
@@ -147,12 +237,17 @@ public final class DarkoViewerSession {
         var sentSet: DarkoFidelitySet?
         var sentAudio: DarkoAudioSet?
         var extensionsSent = 0
+        var qualityPoliciesSent = 0
+        var lastQualityScalePct = 0
     }
     private nonisolated let shared = OSAllocatedUnfairLock(initialState: Shared())
 
     /// The darko stream's bytes, deframed on `audioQueue`.
     private nonisolated let audioQueue = DispatchQueue(label: "darko.viewer.audio-stream", qos: .userInteractive)
     private nonisolated let pump = StreamPump()
+    /// The bulk stream's bytes, deframed and reassembled on `bulkQueue` (never the audio's queue).
+    private nonisolated let bulkQueue = DispatchQueue(label: "darko.viewer.bulk-stream", qos: .utility)
+    private nonisolated let bulkPump = BulkPump()
 
     @ObservationIgnored private var engine: ViewerEngine?
     @ObservationIgnored private var engineQueue: DispatchQueue?
@@ -161,34 +256,121 @@ public final class DarkoViewerSession {
     @ObservationIgnored private let makePlayback: @MainActor () -> any DarkoAudioPlayback
     /// The mode and video offer the attached connection was dialed with.
     private var dialedMode = FidelityMode.hybridAuto
-    @ObservationIgnored private var dialedOffersVideo = true
+    private var dialedOffersVideo = true
     @ObservationIgnored private var nextDialOffersVideo: Bool?
+    /// A tile-only reconnect was asked for and no `videoDecoders(base:)` has run since: the next offers no video in
+    /// Strict. Still set at a HELLO, the app dialed without asking, and it is not asked again (no reconnect loop).
+    @ObservationIgnored private var tileOnlyDialPending = false
+    /// This connection asked for its tile-only reconnect already.
+    @ObservationIgnored private var tileOnlyReconnectAsked = false
+    /// The QUALITY preferences the app set on the controller before the dial (`ViewerController.setQualityPrefs`),
+    /// and those Hybrid restores: the app's own when it dialed in Hybrid, else `.balanced`.
+    @ObservationIgnored private var appQuality = QualityPrefs.balanced
+    @ObservationIgnored private var hybridQuality = QualityPrefs.balanced
+    /// The input lease's Viewer side (main actor).
+    @ObservationIgnored private let lease = ViewerInputLeaseState()
+    /// The last presented surface's number (never 0 once one is).
+    @ObservationIgnored private var surfaceSeq: UInt32 = 0
+    /// Leases received since the gate last closed (a static desktop's checkpoint needs a second one).
+    @ObservationIgnored private var leasesSinceClose = 0
+    @ObservationIgnored private var leaseCountersStorage = InputLeaseCounters()
+    /// The away the app set (`setAway`), and the controller's packet path's.
+    @ObservationIgnored private var appAway = false
+    @ObservationIgnored private var pathAway = false
+    /// The controller's own handlers this session chains (restored at detach).
+    @ObservationIgnored private var chainedPictureReady: ((TileGrid) -> Void)?
+    @ObservationIgnored private var chainedPathChange: ((PacketPathInfo) -> Void)?
+    /// Every 100 ms while attached: the lease's expiry, and (every second) the link's round trip for the sound.
+    @ObservationIgnored private var housekeeping: (any DispatchSourceTimer)?
+    @ObservationIgnored private var housekeepingTicks = 0
     private static let log = Logger(subsystem: "darko.engine", category: "viewer")
 
-    /// `playback`: the sound's output (default: a new `AudioOutput` at the first attach).
+    /// `playback`: the sound's output (default: a new `AudioOutput` at the first attach). `features`: what this
+    /// Viewer offers in its `EXT_HELLO`.
     public init(fidelityMode: FidelityMode = .default, compressedParams: CompressedParams = .automatic,
                 audioEnabled: Bool = true, audioSource: AudioRequestSource = .followSharedContent,
-                av1Available: Bool = false, playback: (any DarkoAudioPlayback)? = nil) {
+                av1Available: Bool = false, features: DarkoFeatures = .all,
+                playback: (any DarkoAudioPlayback)? = nil) {
         mode = fidelityMode
         params = compressedParams
         audioOn = audioEnabled
         source = audioSource
         self.av1Available = av1Available
+        self.features = features
         self.playback = playback
         makePlayback = { AudioOutput() }
         let set = Self.fidelitySet(mode: fidelityMode, params: compressedParams)
         let audio = DarkoAudioSet(enabled: audioEnabled, source: audioSource)
         shared.withLock { s in
+            s.features = features
             s.set = set
             s.mode = fidelityMode
             s.audio = audio
             s.av1Available = av1Available
         }
+        lease.onPaused = { [weak self] reason in self?.leasePaused(reason) }
+        lease.onResumed = { [weak self] in self?.leaseResumed() }
+        lease.onNeedsResync = { [weak self] resync in self?.leaseNeedsResync(resync) }
     }
 
-    /// The `FIDELITY_SET` for a mode: the Compressed parameters travel with `.compressed` only.
+    /// The `FIDELITY_SET` for a mode: the Compressed parameters travel with `.compressed` only, with every automatic
+    /// (0) cap filled in (`effectiveCompressedParams`).
     public nonisolated static func fidelitySet(mode: FidelityMode, params: CompressedParams) -> DarkoFidelitySet {
-        DarkoFidelitySet(mode: mode, params: mode == .compressed ? params : .automatic)
+        DarkoFidelitySet(mode: mode, params: mode == .compressed ? effectiveCompressedParams(params) : .automatic)
+    }
+
+    /// Compressed's caps where its parameters leave them automatic (0): `CompressedParams.default` (3.5 Mbit/s of
+    /// video, 1.5 Mbit/s of tiles, a 75 % capture, video held). Compressed is for thin links, and an automatic cap is
+    /// none at all. `DarkoHostSession` fills in the same (`compressedDefaults`) for a Viewer that sends zeros.
+    public nonisolated static let compressedDefaults = CompressedParams.default
+
+    /// `params` with each automatic (0) cap replaced by `compressedDefaults`'; all-automatic parameters are
+    /// `compressedDefaults` whole. A capture scale of 100 stays native.
+    public nonisolated static func effectiveCompressedParams(_ params: CompressedParams) -> CompressedParams {
+        let d = compressedDefaults
+        guard params != .automatic else { return d }
+        return CompressedParams(maxVideoKbps: params.maxVideoKbps > 0 ? params.maxVideoKbps : d.maxVideoKbps,
+                                maxTileKbps: params.maxTileKbps > 0 ? params.maxTileKbps : d.maxTileKbps,
+                                captureScalePct: params.captureScalePct > 0 ? params.captureScalePct
+                                    : d.captureScalePct,
+                                holdVideo: params.holdVideo)
+    }
+
+    /// QUALITY's floor and motion preference (`ViewerController.setQualityPrefs`'s arguments).
+    public struct QualityPrefs: Equatable, Sendable {
+        /// A Glass Act `QualityFloor` (`StockHostFallback.QualityFloor`).
+        public var floor: Int
+        /// `StockHostFallback.MotionPreference`: 0 automatic, 1 sharpness, 2 smooth motion.
+        public var motionPreference: Int
+
+        public init(floor: Int, motionPreference: Int) {
+            self.floor = floor
+            self.motionPreference = motionPreference
+        }
+
+        /// Automatic floor, automatic motion: Glass Act's own balance.
+        public static let balanced = QualityPrefs(floor: Int(StockHostFallback.QualityFloor.automatic),
+                                                  motionPreference: StockHostFallback.MotionPreference.automatic)
+
+        public init(_ fallback: StockHostFallback) {
+            self.init(floor: Int(fallback.qualityFloor), motionPreference: fallback.motionPreference)
+        }
+
+        public var prefersSharpness: Bool { motionPreference == StockHostFallback.MotionPreference.preferSharpness }
+        public var prefersSmoothMotion: Bool {
+            motionPreference == StockHostFallback.MotionPreference.preferSmoothMotion
+        }
+    }
+
+    /// The QUALITY a mode asks for, nil where it leaves the app's own: Compressed asks for smooth motion (on any
+    /// Host), Strict Lossless on a stock Host for sharpness and a high floor. Sent at the handshake
+    /// (`initialQualityPolicy`) and live, at every mode change.
+    public nonisolated static func qualityPrefs(for mode: FidelityMode, hostSupportsDarko: Bool) -> QualityPrefs? {
+        switch mode {
+        case .compressed: QualityPrefs(StockHostFallbackPolicy.fallback(for: .compressed))
+        case .strictLossless where !hostSupportsDarko: QualityPrefs(StockHostFallbackPolicy.fallback(for: mode))
+        case .hybridAuto, .strictLossless: nil
+        }
     }
 
     /// Decoders that offer no video: the Host then sends lossless tiles only.
@@ -196,22 +378,55 @@ public final class DarkoViewerSession {
 
     /// The decoders for the next dial: `base`, except Strict Lossless against a known stock Host, which gets none
     /// (a stock Host can't be told not to send video). `knownStockHost`: nil = what the last connection found.
+    /// The first call after `onStockHostNeedsTileOnlyReconnect` counts the Host as stock whatever `knownStockHost`
+    /// says (the app may not have noted it yet).
     public func videoDecoders(base: ViewerVideoDecoders, knownStockHost: Bool? = nil) -> ViewerVideoDecoders {
-        let stock = knownStockHost ?? (lastHostSupportsDarko == false)
+        let pending = tileOnlyDialPending
+        tileOnlyDialPending = false
+        let stock = pending || (knownStockHost ?? (lastHostSupportsDarko == false))
         let offersVideo = !stock || StockHostFallbackPolicy.fallback(for: mode, av1Available: av1Available).offersVideo
         nextDialOffersVideo = offersVideo && base.caps != 0
         return offersVideo ? base : Self.noVideoDecoders
     }
 
+    /// Whether a packet path counts as away for the sound: WAN (`isRemotePath`), ICE, or relayed.
+    public nonisolated static func isAwayPath(_ info: PacketPathInfo) -> Bool {
+        info.isRemotePath || info.kind == .ice || info.route == .relayed
+    }
+
     // MARK: - Attach
 
     /// Attaches to a dial's controller, before `controller.start()`: the engine's `onHello` / `onDarkoExtension`
-    /// (installed on `controller.queue`), the session's darko stream, and the presented pictures.
-    public func attach(to controller: ViewerController, away: Bool = false) {
-        let generation = begin(engine: controller.engine, queue: controller.queue, away: away)
+    /// (installed on `controller.queue`), the session's darko and bulk streams, the presented pictures, the
+    /// packet path, and the input lease's `onPrepareInput`. `away`: the app knows the path is WAN or relayed (the
+    /// controller's own path counts too; never pass the scene's background here, that is `setSceneActive`).
+    /// `dialedWithVideo`: whether the dial offers video decoders (nil: what the last `videoDecoders(base:)` gave,
+    /// else yes). The controller's QUALITY preferences (`setQualityPrefs`, set before this) are the app's own,
+    /// which Hybrid keeps. Its `onPictureReady` and `onPathChange`, set before this, are chained, not replaced.
+    public func attach(to controller: ViewerController, away: Bool = false, dialedWithVideo: Bool? = nil) {
+        let app = QualityPrefs(floor: controller.qualityFloor, motionPreference: controller.qualityMotionPreference)
+        appAway = away
+        pathAway = Self.isAwayPath(controller.pathInfo)
+        let generation = begin(engine: controller.engine, queue: controller.queue, away: appAway || pathAway,
+                               dialedWithVideo: dialedWithVideo, appQuality: app)
         self.controller = controller
         controller.onPicturePresented = { [weak self] captures, presented in
             self?.picturePresented(captureTimestampsUS: captures, presentedUS: presented)
+        }
+        let previousReady = controller.onPictureReady
+        chainedPictureReady = previousReady
+        controller.onPictureReady = { [weak self] grid in
+            previousReady?(grid)
+            MainActor.assumeIsolated { self?.pictureReady() }
+        }
+        let previousPath = controller.onPathChange
+        chainedPathChange = previousPath
+        controller.onPathChange = { [weak self] info in
+            previousPath?(info)
+            MainActor.assumeIsolated { self?.pathChanged(info) }
+        }
+        controller.onPrepareInput = { [weak self] kind, x, y, a, b in
+            MainActor.assumeIsolated { self?.prepareInput(kind: kind, x: x, y: y, a: a, b: b) ?? .allow }
         }
         let session = controller.session
         controller.queue.async { [weak self] in
@@ -220,16 +435,26 @@ public final class DarkoViewerSession {
                 self?.streamBytes(data, arrivalUS: arrivalUS, generation: generation)
             }
             session.onDarkoStreamReset = { [weak self] in self?.streamReset(generation: generation) }
+            session.onDarkoBulkStream = { [weak self] data, _ in
+                self?.bulkBytes(data, generation: generation)
+            }
+            session.onDarkoBulkStreamReset = { [weak self] in self?.bulkReset(generation: generation) }
         }
     }
 
     /// Attaches to an engine confined to `queue` (headless viewers and tests). The darko stream's bytes then come
-    /// through `receiveDarkoStream` and `darkoStreamDidReset`; pictures through `picturePresented`.
-    public func attach(engine: ViewerEngine, queue: DispatchQueue, away: Bool = false) {
-        _ = begin(engine: engine, queue: queue, away: away)
+    /// through `receiveDarkoStream` and `darkoStreamDidReset`, the bulk stream's through `receiveDarkoBulkStream` and
+    /// `darkoBulkStreamDidReset`; pictures through `picturePresented`; input through `sendInput`. `appQuality`: the
+    /// QUALITY preferences the caller gave the engine itself (none: `.balanced`).
+    public func attach(engine: ViewerEngine, queue: DispatchQueue, away: Bool = false, dialedWithVideo: Bool? = nil,
+                       appQuality: QualityPrefs = .balanced) {
+        appAway = away
+        pathAway = false
+        _ = begin(engine: engine, queue: queue, away: away, dialedWithVideo: dialedWithVideo, appQuality: appQuality)
     }
 
-    private func begin(engine: ViewerEngine, queue: DispatchQueue, away: Bool) -> UInt64 {
+    private func begin(engine: ViewerEngine, queue: DispatchQueue, away: Bool, dialedWithVideo: Bool?,
+                       appQuality: QualityPrefs) -> UInt64 {
         detach()
         let generation = shared.withLock { s -> UInt64 in
             s.generation &+= 1
@@ -245,13 +470,21 @@ public final class DarkoViewerSession {
         engineQueue = queue
         isAttached = true
         dialedMode = mode
-        dialedOffersVideo = nextDialOffersVideo ?? true
+        dialedOffersVideo = dialedWithVideo ?? nextDialOffersVideo ?? true
         nextDialOffersVideo = nil
+        self.appQuality = appQuality
+        hybridQuality = mode == .hybridAuto ? appQuality : .balanced
         resetConnectionState()
         let output = playback ?? makePlayback()
         playback = output
         let pump = pump
         audioQueue.async { pump.begin(generation: generation, playback: output) }
+        let bulkPump = bulkPump
+        let deliver: @Sendable (OverviewThumbAssembler.Thumbnail) -> Void = { [weak self] thumbnail in
+            self?.onMain { $0.thumbnailArrived(thumbnail, generation: generation) }
+        }
+        bulkQueue.async { bulkPump.begin(generation: generation, deliver: deliver) }
+        isAway = away
         output.sessionStarted(away: away)
         output.setMuted(muted)
         queue.async { [weak self, weak engine] in
@@ -264,6 +497,7 @@ public final class DarkoViewerSession {
                 self?.hostSent(sub: sub, body: body, generation: generation)
             }
         }
+        startHousekeeping()
         return generation
     }
 
@@ -278,14 +512,22 @@ public final class DarkoViewerSession {
             s.keyframePollArmed = false
             return s.generation
         }
+        stopHousekeeping()
         if let controller {
             controller.onPicturePresented = nil
+            controller.onPictureReady = chainedPictureReady
+            controller.onPathChange = chainedPathChange
+            controller.onPrepareInput = nil
             let session = controller.session
             controller.queue.async {
                 session.onDarkoStream = nil
                 session.onDarkoStreamReset = nil
+                session.onDarkoBulkStream = nil
+                session.onDarkoBulkStreamReset = nil
             }
         }
+        chainedPictureReady = nil
+        chainedPathChange = nil
         if let engine, let engineQueue {
             engineQueue.async { [weak engine] in
                 engine?.onHello = nil
@@ -294,6 +536,8 @@ public final class DarkoViewerSession {
         }
         let pump = pump
         audioQueue.async { pump.end(generation: generation) }
+        let bulkPump = bulkPump
+        bulkQueue.async { bulkPump.end(generation: generation) }
         playback?.sessionEnded()
         engine = nil
         engineQueue = nil
@@ -305,17 +549,72 @@ public final class DarkoViewerSession {
         hostCapsKnown = false
         hostSupportsDarko = false
         hostExtHello = nil
+        hostFeatures = []
+        activeFeatures = []
         fidelityState = nil
         audioState = nil
+        lockState = nil
+        lastUnlockResult = nil
+        lastOverviewState = nil
+        windowAaCaps = nil
+        windowAaState = nil
         stockFallback = nil
         needsReconnectForStockFallback = false
         keyframeAppliedSinceHello = false
+        awaitingTileOnlyReconnect = false
+        tileOnlyReconnectAsked = false
+        qualityInForce = nil
+        lease.reset()
+        leasesSinceClose = 0
+        surfaceSeq = 0
+        inputLeasePaused = false
+        inputLeasePauseReason = nil
+        inputLeaseOpen = true
     }
 
     /// The scene (iOS) or window went to the background or came back: the sound pauses there (iOS has no
-    /// background audio in M1).
+    /// background audio in M1). Separate from the path's away (`setAway`).
     public func setSceneActive(_ active: Bool) {
         playback?.setSceneForeground(active)
+    }
+
+    /// The path is WAN, Tailscale or relayed (`true`), as the app knows it (Carbon B.2): the sound's jitter target
+    /// allows for it. The controller's packet path (ICE, relayed, remote) counts as away whatever this says. Never
+    /// the scene's foreground: that is `setSceneActive`.
+    public func setAway(_ isWANOrRelayed: Bool) {
+        appAway = isWANOrRelayed
+        applyAway()
+    }
+
+    /// The panel's refresh rate (a Mac window moved to a 120 Hz display; ProMotion), for the sound's timing.
+    public func setDisplayRefresh(_ hz: Double) {
+        guard hz > 0, hz.isFinite else { return }
+        playback?.setRefresh(1 / hz)
+    }
+
+    /// The stream's frame rate, for the sound's one-frame guard.
+    public func setStreamFPS(_ fps: Double) {
+        guard fps > 0, fps.isFinite else { return }
+        playback?.setStreamFPS(max(1, Int(fps.rounded())))
+    }
+
+    /// The link's round trip (µs; nil: unknown) for the sound's clock-step rule. A controller's
+    /// `transportRTTMedianUS` goes here every second on its own; a headless session's caller calls it.
+    public func updateTransportRTT(_ rttUS: UInt64?) {
+        playback?.rtt(median: rttUS.map { Int(min((Double($0) / 1000).rounded(), Double(Int.max))) })
+    }
+
+    private func applyAway() {
+        let away = appAway || pathAway
+        guard away != isAway else { return }
+        isAway = away
+        playback?.setAway(away)
+    }
+
+    private func pathChanged(_ info: PacketPathInfo) {
+        guard isAttached else { return }
+        pathAway = Self.isAwayPath(info)
+        applyAway()
     }
 
     /// The sound's output (for its refresh, round trip and away settings).
@@ -323,6 +622,10 @@ public final class DarkoViewerSession {
 
     /// `DARKO_EXT` messages this session sent (all connections).
     public var extensionsSent: Int { shared.withLock { $0.extensionsSent } }
+    /// Live QUALITY messages this session sent at mode changes (all connections; not the handshake's).
+    public var qualityPoliciesSent: Int { shared.withLock { $0.qualityPoliciesSent } }
+    /// The presented scale the last live QUALITY carried.
+    public var lastQualityPresentedScalePct: Int { shared.withLock { $0.lastQualityScalePct } }
 
     // MARK: - Live changes (main)
 
@@ -338,6 +641,34 @@ public final class DarkoViewerSession {
         }
         if send { sendToHost(.fidelitySet(set)) }
         if hostCapsKnown, !hostSupportsDarko { updateStockFallback() }
+        syncQuality()
+    }
+
+    /// QUALITY to the Host when the mode's differs from what the Host has (main): `qualityPrefs(for:)`, or the app's
+    /// own in Hybrid. The controller keeps it too (`setQualityPrefs`), so its own QUALITY at the next presented-
+    /// scale change, and a re-HELLO's `initialQualityPolicy`, carry the same. The live message carries the
+    /// presented scale the controller last sent (`currentPresentedScalePct`; 0 before any, or headless).
+    private func syncQuality() {
+        guard isAttached, hostCapsKnown, let current = qualityInForce else { return }
+        let want = Self.qualityPrefs(for: mode, hostSupportsDarko: hostSupportsDarko) ?? hybridQuality
+        guard want != current else { return }
+        qualityInForce = want
+        controller?.setQualityPrefs(floor: want.floor, motionPreference: want.motionPreference)
+        let scale = Int(controller?.currentPresentedScalePct ?? 0)
+        guard let engine, let engineQueue else { return }
+        let generation = shared.withLock { $0.generation }
+        let shared = shared
+        engineQueue.async { [weak engine] in
+            guard let engine, shared.withLock({ $0.generation == generation }) else { return }
+            engine.initialQualityPolicy = (want.floor, want.prefersSharpness, want.prefersSmoothMotion)
+            engine.sendQualityPolicy(presentedScalePct: scale, floor: want.floor,
+                                     preferSharpness: want.prefersSharpness, preferSmoothness: want.prefersSmoothMotion)
+            shared.withLock { s in
+                s.qualityPoliciesSent += 1
+                s.lastQualityScalePct = scale
+            }
+        }
+        say("darko: QUALITY floor \(want.floor), motion \(want.motionPreference), scale \(scale) % (\(mode.title))")
     }
 
     private func audioChanged() {
@@ -369,6 +700,211 @@ public final class DarkoViewerSession {
         needsReconnectForStockFallback = want.offersVideo != dialedOffersVideo || want.prefersAV1 != dialed.prefersAV1
     }
 
+    // MARK: - M2 requests (main)
+
+    /// Sends `UNLOCK_REQUEST` (with `.autoUnlock` in force; false otherwise). The request is consumed: its password
+    /// is zeroed as soon as it is encoded, and the encoded bytes once handed to the engine. Never logged.
+    @discardableResult
+    public func sendUnlock(_ request: consuming DarkoUnlockRequest) -> Bool {
+        guard activeFeatures.contains(.autoUnlock), let engine, let engineQueue else {
+            request.zeroize()
+            return false
+        }
+        let payload = SecretBytes(DarkoExtMessage.unlockRequest(request).encodePayload())
+        request.zeroize()
+        let generation = shared.withLock { $0.generation }
+        let shared = shared
+        engineQueue.async { [weak engine] in
+            defer { payload.wipe() }
+            guard let engine, shared.withLock({ $0.generation == generation && $0.darko }) else { return }
+            engine.sendDarkoExtension(sub: DarkoWire.Sub.unlockRequest, body: payload.bytes)
+            shared.withLock { $0.extensionsSent += 1 }
+        }
+        return true
+    }
+
+    /// Asks for All Screens snapshots (`OVERVIEW_REQUEST`; with `.overview` in force, false otherwise). They arrive
+    /// as `onOverviewState`, then `onOverviewThumb` from the bulk stream.
+    @discardableResult
+    public func requestOverview(_ request: DarkoOverviewRequest) -> Bool {
+        guard activeFeatures.contains(.overview) else { return false }
+        sendToHost(.overviewRequest(request))
+        return true
+    }
+
+    /// `OVERVIEW_CANCEL` for request `seq` (0: every request). Cancelling everything also drops any snapshot in
+    /// progress here.
+    @discardableResult
+    public func cancelOverview(seq: UInt16 = DarkoOverviewCancel.all) -> Bool {
+        guard activeFeatures.contains(.overview) else { return false }
+        sendToHost(.overviewCancel(DarkoOverviewCancel(seq: seq)))
+        if seq == DarkoOverviewCancel.all {
+            let bulkPump = bulkPump, generation = generation
+            bulkQueue.async { bulkPump.cancelAll(generation: generation) }
+        }
+        return true
+    }
+
+    /// Asks the Host to size the shared window for this pane at `set.aa` (`WINDOW_AA_SET`; with `.windowAa` in
+    /// force, false otherwise). The answer comes as `onWindowAaState`.
+    @discardableResult
+    public func setWindowAa(_ set: DarkoWindowAaSet) -> Bool {
+        guard activeFeatures.contains(.windowAa) else { return false }
+        sendToHost(.windowAaSet(set))
+        return true
+    }
+
+    // MARK: - Input freshness lease (main)
+
+    /// What happens to one input the person just made (`controller.onPrepareInput`, synchronously at recognition):
+    /// unchanged without the lease (or for agent input), stamped (`INPUT_STAMP` right ahead of it) while the lease is
+    /// fresh, or dropped once it has aged out (releases still go, stamped with the last lease).
+    public func prepareInput(kind: UInt8, x: Int32 = 0, y: Int32 = 0, a: Int32 = 0,
+                             b: Int32 = 0) -> ViewerController.PreparedInputAction {
+        guard activeFeatures.contains(.inputLease), kind & DarkoInputKind.agentFlag == 0 else { return .allow }
+        switch lease.prepareInput(kind: kind, nowUS: leaseClock()) {
+        case .stamp(let stamp):
+            leaseCountersStorage.stamped += 1
+            let message = DarkoExtMessage.inputStamp(stamp)
+            return .allowWithPrefixExtension(sub: message.sub, body: message.encodePayload())
+        case .drop:
+            leaseCountersStorage.dropped += 1
+            return .drop
+        }
+    }
+
+    /// One input through `prepareInput` onto the engine (a session attached with `attach(engine:queue:)`; a
+    /// controller's go through `controller.sendInput`). False when dropped.
+    @discardableResult
+    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
+        guard let engine, let engineQueue else { return false }
+        let action = prepareInput(kind: kind, x: Int32(clamping: x), y: Int32(clamping: y), a: Int32(clamping: a),
+                                  b: Int32(clamping: b))
+        switch action {
+        case .drop:
+            return false
+        case .allow:
+            engineQueue.async { [weak engine] in
+                guard let engine, engine.state == .running else { return }
+                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+            }
+        case let .allowWithPrefixExtension(sub, body):
+            engineQueue.async { [weak engine] in
+                guard let engine, engine.state == .running else { return }
+                engine.sendDarkoExtension(sub: sub, body: body)
+                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+            }
+        }
+        return true
+    }
+
+    /// The lease's tallies (this session object, all connections).
+    public struct InputLeaseCounters: Equatable, Sendable {
+        public var leasesReceived = 0
+        public var stamped = 0
+        public var dropped = 0
+        public var resyncsSent = 0
+        public var pauses = 0
+        public var surfacesNoted = 0
+        /// `INPUT_LEASE_ACK`s sent (one per lease received).
+        public var leaseAcksSent = 0
+        /// `INPUT_RESYNC_ACK`s received, and those that reopened the gate (the rest were superseded).
+        public var resyncAcksReceived = 0
+        public var resyncAcksAccepted = 0
+    }
+
+    public var inputLeaseCounters: InputLeaseCounters { leaseCountersStorage }
+
+    private func leaseArrived(_ newLease: DarkoInputLease) {
+        leaseCountersStorage.leasesReceived += 1
+        // The echo first, whatever the gate's state: the Host's held-input watchdog lives on it.
+        leaseCountersStorage.leaseAcksSent += 1
+        sendToHost(.inputLeaseAck(DarkoInputLeaseAck(echoing: newLease)))
+        lease.receiveLease(newLease, nowUS: leaseClock())
+        // Open, or a resync already awaits the Host's ack: no checkpoint needed.
+        guard !lease.isOpen, lease.awaitingHostConfirmation == nil else { return }
+        leasesSinceClose += 1
+        // An unchanged desktop presents nothing new: once a second fresh lease finds nothing waiting to be
+        // presented, the surface on screen is the current one (the ordered checkpoint).
+        let pending = controller?.hasPendingPresent ?? engine?.hasPendingPresent ?? true
+        if leasesSinceClose >= 2, !pending { noteSurfacePresented() }
+    }
+
+    private func noteSurfacePresented() {
+        guard activeFeatures.contains(.inputLease) else { return }
+        surfaceSeq = surfaceSeq == .max ? 1 : surfaceSeq + 1
+        leaseCountersStorage.surfacesNoted += 1
+        lease.noteSurfacePresented(seq: surfaceSeq, nowUS: leaseClock())
+    }
+
+    private func leasePaused(_ reason: ViewerInputPauseReason) {
+        leasesSinceClose = 0
+        inputLeaseOpen = false
+        switch reason {
+        case .leaseExpired:
+            inputLeasePaused = true
+            inputLeasePauseReason = "Connection paused"
+        case .generationChanged:
+            inputLeasePaused = true
+            inputLeasePauseReason = "Resyncing with the Mac…"
+        case .awaitingFirstLease:
+            inputLeasePaused = false
+            inputLeasePauseReason = nil
+        }
+        leaseCountersStorage.pauses += 1
+        if reason != .awaitingFirstLease { say("darko: input paused (\(reason))") }
+        onInputLeasePaused?(reason)
+        // What the person holds goes up now (stamped releases still go), so nothing stays down on either side.
+        if reason != .awaitingFirstLease { controller?.releaseHeldInput() }
+    }
+
+    private func leaseResumed() {
+        let wasPaused = inputLeasePaused
+        inputLeaseOpen = true
+        inputLeasePaused = false
+        inputLeasePauseReason = nil
+        if wasPaused { say("darko: input resumed") }
+        onInputLeaseResumed?()
+    }
+
+    private func leaseNeedsResync(_ resync: DarkoInputResync) {
+        leaseCountersStorage.resyncsSent += 1
+        sendToHost(.inputResync(resync))
+    }
+
+    private func resyncAckArrived(_ ack: DarkoInputResyncAck) {
+        leaseCountersStorage.resyncAcksReceived += 1
+        if lease.receiveResyncAck(ack, nowUS: leaseClock()) { leaseCountersStorage.resyncAcksAccepted += 1 }
+    }
+
+    private func startHousekeeping() {
+        stopHousekeeping()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.housekeep() }
+        }
+        timer.resume()
+        housekeeping = timer
+        housekeepingTicks = 0
+    }
+
+    private func stopHousekeeping() {
+        housekeeping?.cancel()
+        housekeeping = nil
+    }
+
+    /// Every 100 ms (main): "Connection paused" the moment the lease ages out, before the person touches anything;
+    /// every second, the link's round trip for the sound.
+    private func housekeep() {
+        guard isAttached else { return }
+        if activeFeatures.contains(.inputLease) { lease.pollExpiry(nowUS: leaseClock()) }
+        housekeepingTicks += 1
+        if housekeepingTicks % 10 == 0, let controller {
+            updateTransportRTT(controller.transportRTTMedianUS)
+        }
+    }
+
     // MARK: - Engine queue
 
     /// Every HELLO, on the engine's queue, before the engine answers it.
@@ -391,20 +927,19 @@ public final class DarkoViewerSession {
             s.sentSet = s.set
             s.sentAudio = s.audio
             s.extensionsSent += 3
-            return ([.extHello(DarkoExtHello()), .fidelitySet(s.set), .audioSet(s.audio)], s.mode, poll)
+            return ([.extHello(DarkoExtHello(features: s.features)), .fidelitySet(s.set), .audioSet(s.audio)], s.mode,
+                    poll)
         }
         guard let plan else { return }
         // Ahead of HELLO_OK: the engine sends it right after this returns.
         for message in plan.messages { engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload()) }
         // QUALITY at the handshake (`initialQualityPolicy` goes out with the session's start): Strict on a stock
-        // Host asks for sharpness, Compressed anywhere for smooth motion.
-        if plan.mode == .compressed || (!darko && plan.mode == .strictLossless) {
-            let fb = StockHostFallbackPolicy.fallback(for: plan.mode)
-            engine.initialQualityPolicy = (Int(fb.qualityFloor),
-                                           fb.motionPreference == StockHostFallback.MotionPreference.preferSharpness,
-                                           fb.motionPreference == StockHostFallback.MotionPreference.preferSmoothMotion)
+        // Host asks for sharpness, Compressed anywhere for smooth motion; otherwise the app's own stands.
+        let quality = Self.qualityPrefs(for: plan.mode, hostSupportsDarko: darko)
+        if let quality {
+            engine.initialQualityPolicy = (quality.floor, quality.prefersSharpness, quality.prefersSmoothMotion)
         }
-        onMain { $0.hostHello(darko: darko, generation: generation) }
+        onMain { $0.hostHello(darko: darko, handshakeQuality: quality, generation: generation) }
         if plan.poll { pollKeyframes(engine: engine, queue: queue, generation: generation) }
     }
 
@@ -433,7 +968,9 @@ public final class DarkoViewerSession {
     /// `DARKO_EXT` from the Host (engine queue).
     private nonisolated func hostSent(sub: UInt8, body: [UInt8], generation: UInt64) {
         guard let message = DarkoExtMessage.decode(sub: sub, payload: body[...]) else {
-            onMain { $0.say("darko: malformed DARKO_EXT sub \(sub) (\(body.count) B) dropped") }
+            let line = sub == DarkoWire.Sub.unlockRequest ? "darko: malformed UNLOCK_REQUEST dropped"
+                : "darko: malformed DARKO_EXT sub \(sub) (\(body.count) B) dropped"
+            onMain { $0.say(line) }
             return
         }
         onMain { $0.hostMessage(message, generation: generation) }
@@ -452,19 +989,47 @@ public final class DarkoViewerSession {
 
     private var generation: UInt64 { shared.withLock { $0.generation } }
 
-    private func hostHello(darko: Bool, generation: UInt64) {
+    private func hostHello(darko: Bool, handshakeQuality: QualityPrefs?, generation: UInt64) {
         guard isAttached, generation == self.generation else { return }
         hostCapsKnown = true
         hostSupportsDarko = darko
         lastHostSupportsDarko = darko
         keyframeAppliedSinceHello = false
+        // What the handshake's QUALITY said: the mode's, else the app's own (a re-HELLO repeats the last one sent).
+        qualityInForce = handshakeQuality ?? qualityInForce ?? appQuality
+        syncQuality()   // the mode changed while the HELLO hopped here
         if darko {
             stockFallback = nil
             needsReconnectForStockFallback = false
         } else {
             updateStockFallback()
             say("darko: stock Glass Act Host — \(mode.title) is best effort")
+            askForTileOnlyReconnectIfNeeded(generation: generation)   // last: the app may detach and dial here
         }
+    }
+
+    /// Strict Lossless on a dial that offered video, to a stock Host (main): that Host streams video and may never
+    /// send a lossless keyframe, so the app is asked once to dial again without video. The picture stays hidden
+    /// for at most `tileOnlyReconnectGraceSeconds` meanwhile; with no handler it shows, best effort.
+    private func askForTileOnlyReconnectIfNeeded(generation: UInt64) {
+        guard mode == .strictLossless, dialedOffersVideo, !tileOnlyReconnectAsked, !tileOnlyDialPending else { return }
+        tileOnlyReconnectAsked = true
+        guard let reconnect = onStockHostNeedsTileOnlyReconnect else {
+            say("darko: stock Glass Act Host offers video; reconnect without video for Strict Lossless")
+            return
+        }
+        awaitingTileOnlyReconnect = true
+        tileOnlyDialPending = true
+        say("darko: stock Glass Act Host — reconnecting without video for Strict Lossless")
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(tileOnlyReconnectGraceSeconds, 0)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isAttached, generation == self.generation,
+                      self.awaitingTileOnlyReconnect else { return }
+                self.awaitingTileOnlyReconnect = false
+                self.say("darko: no reconnect without video came; showing the picture, best effort")
+            }
+        }
+        reconnect()
     }
 
     private func keyframeApplied(generation: UInt64) {
@@ -477,15 +1042,51 @@ public final class DarkoViewerSession {
         switch message {
         case .extHello(let hello):
             hostExtHello = hello
+            hostFeatures = hello.features
+            activeFeatures = features.intersection(hello.features)
+            if !activeFeatures.contains(.inputLease) {
+                inputLeaseOpen = true
+                inputLeasePaused = false
+                inputLeasePauseReason = nil
+            } else if !lease.isOpen {
+                inputLeaseOpen = false
+            }
         case .fidelityState(let state):
             fidelityState = state
             onFidelityStateChange?(state)
         case .audioState(let state):
             audioState = state
             onAudioStateChange?(state)
-        case .fidelitySet, .audioSet, .unknown:
+        case .lockState(let state):
+            lockState = state
+            onLockState?(state)
+        case .unlockResult(let result):
+            lastUnlockResult = result
+            onUnlockResult?(result)
+        case .overviewState(let state):
+            lastOverviewState = state
+            onOverviewState?(state)
+        case .windowAaCaps(let caps):
+            windowAaCaps = caps
+            onWindowAaCaps?(caps)
+        case .windowAaState(let state):
+            windowAaState = state
+            onWindowAaState?(state)
+        case .inputLease(let newLease):
+            guard activeFeatures.contains(.inputLease) else { return }
+            leaseArrived(newLease)
+        case .inputResyncAck(let ack):
+            guard activeFeatures.contains(.inputLease) else { return }
+            resyncAckArrived(ack)
+        case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
+             .inputResync, .inputLeaseAck, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
+    }
+
+    private func thumbnailArrived(_ thumbnail: OverviewThumbAssembler.Thumbnail, generation: UInt64) {
+        guard isAttached, generation == self.generation else { return }
+        onOverviewThumb?(thumbnail)
     }
 
     private func say(_ line: String) {
@@ -495,9 +1096,17 @@ public final class DarkoViewerSession {
 
     // MARK: - Pictures and sound
 
-    /// A picture flipped (main; `ViewerController.onPicturePresented` when attached to a controller).
+    /// A picture flipped (main; `ViewerController.onPicturePresented` when attached to a controller): lip sync, and
+    /// the lease's presented surface.
     public func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
         playback?.picturePresented(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS)
+        if !lease.isOpen { noteSurfacePresented() }
+    }
+
+    /// Real content reached the canvas (`ViewerController.onPictureReady`): a presented surface for the lease.
+    private func pictureReady() {
+        guard isAttached, !lease.isOpen else { return }
+        noteSurfacePresented()
     }
 
     /// Bytes of the darko stream with their arrival time (Viewer mach µs), for a session attached with
@@ -511,10 +1120,27 @@ public final class DarkoViewerSession {
         streamReset(generation: shared.withLock { $0.generation })
     }
 
+    /// Bytes of the bulk stream (`0xDB`), for a session attached with `attach(engine:queue:)`. Any thread; the work
+    /// moves to the bulk queue at once.
+    public nonisolated func receiveDarkoBulkStream(_ data: Data) {
+        bulkBytes(data, generation: shared.withLock { $0.generation })
+    }
+
+    /// The bulk stream ended mid-session: any snapshot in progress is dropped. Any thread.
+    public nonisolated func darkoBulkStreamDidReset() {
+        bulkReset(generation: shared.withLock { $0.generation })
+    }
+
     /// What the audio queue made of the darko stream. Blocks briefly on the audio queue; not for a hot path.
     public nonisolated var streamCounters: StreamCounters {
         let pump = pump
         return audioQueue.sync { pump.counters }
+    }
+
+    /// What the bulk queue made of the bulk stream. Blocks briefly on the bulk queue; not for a hot path.
+    public nonisolated var bulkCounters: BulkCounters {
+        let bulkPump = bulkPump
+        return bulkQueue.sync { bulkPump.counters }
     }
 
     private nonisolated func streamBytes(_ data: Data, arrivalUS: UInt64, generation: UInt64) {
@@ -527,6 +1153,16 @@ public final class DarkoViewerSession {
         audioQueue.async { pump.reset(generation: generation) }
     }
 
+    private nonisolated func bulkBytes(_ data: Data, generation: UInt64) {
+        let bulkPump = bulkPump
+        bulkQueue.async { bulkPump.feed(data, generation: generation) }
+    }
+
+    private nonisolated func bulkReset(generation: UInt64) {
+        let bulkPump = bulkPump
+        bulkQueue.async { bulkPump.reset(generation: generation) }
+    }
+
     /// The darko stream, as the audio queue saw it.
     public struct StreamCounters: Equatable, Sendable {
         public var bytes = 0
@@ -535,6 +1171,22 @@ public final class DarkoViewerSession {
         public var skippedUnknown = 0
         public var resets = 0
         /// Streams that broke the framing (a peer bug); the rest of that stream is dropped until it resets.
+        public var malformed = 0
+    }
+
+    /// The bulk stream, as the bulk queue saw it.
+    public struct BulkCounters: Equatable, Sendable {
+        public var bytes = 0
+        /// `OVERVIEW_THUMB` chunks that decoded.
+        public var chunks = 0
+        /// Chunks that broke a bound.
+        public var badChunks = 0
+        /// Whole snapshots delivered.
+        public var thumbnails = 0
+        /// Partial snapshots dropped (reset, superseded, timed out, out of order…).
+        public var partialsDropped = 0
+        public var skippedUnknown = 0
+        public var resets = 0
         public var malformed = 0
     }
 }
@@ -587,5 +1239,99 @@ private final class StreamPump: @unchecked Sendable {
             malformedSeen = true
             counters.malformed += 1
         }
+    }
+}
+
+/// The bulk stream's deframer and the snapshots' assembler, apart from the audio's. Confined to the session's bulk
+/// queue.
+private final class BulkPump: @unchecked Sendable {
+    private var generation: UInt64 = 0
+    private var deframer = DarkoStreamDeframer()
+    private var assembler = OverviewThumbAssembler()
+    private var deliver: (@Sendable (OverviewThumbAssembler.Thumbnail) -> Void)?
+    private var malformedSeen = false
+    private var dropsSeen = 0
+    var counters = DarkoViewerSession.BulkCounters()
+
+    func begin(generation: UInt64, deliver: @escaping @Sendable (OverviewThumbAssembler.Thumbnail) -> Void) {
+        self.generation = generation
+        self.deliver = deliver
+        fresh()
+    }
+
+    func end(generation: UInt64) {
+        self.generation = generation
+        deliver = nil
+        fresh()
+    }
+
+    func reset(generation: UInt64) {
+        guard generation == self.generation else { return }
+        fresh()
+        counters.resets += 1
+    }
+
+    func cancelAll(generation: UInt64) {
+        guard generation == self.generation else { return }
+        assembler.reset()
+        countDrops()
+    }
+
+    private func fresh() {
+        deframer = DarkoStreamDeframer()
+        assembler.reset()
+        countDrops()
+        malformedSeen = false
+    }
+
+    private func countDrops() {
+        // `drops` keeps the newest 32; count what was added since the last look.
+        let total = assembler.drops.count
+        if total >= dropsSeen {
+            counters.partialsDropped += total - dropsSeen
+        } else {
+            counters.partialsDropped += total
+        }
+        dropsSeen = total
+    }
+
+    func feed(_ data: Data, generation: UInt64) {
+        guard generation == self.generation, let deliver else { return }
+        counters.bytes += data.count
+        deframer.append(data)
+        let now = ProcessInfo.processInfo.systemUptime
+        while let (type, body) = deframer.next() {
+            guard type == DarkoStreamType.overviewThumb.rawValue else {
+                counters.skippedUnknown += 1
+                continue
+            }
+            guard let chunk = OverviewThumbChunk.decode(body: body) else {
+                counters.badChunks += 1
+                continue
+            }
+            counters.chunks += 1
+            if let thumbnail = assembler.receive(chunk, now: now) {
+                counters.thumbnails += 1
+                deliver(thumbnail)
+            }
+        }
+        countDrops()
+        if deframer.isMalformed, !malformedSeen {
+            malformedSeen = true
+            counters.malformed += 1
+        }
+    }
+}
+
+/// Encoded secret bytes on their way to the engine queue: one owner, wiped in place once sent.
+private final class SecretBytes: @unchecked Sendable {   // confined: main, then the engine queue
+    private(set) var bytes: [UInt8]
+
+    init(_ bytes: [UInt8]) {
+        self.bytes = bytes
+    }
+
+    func wipe() {
+        DarkoSecret.wipe(&bytes)
     }
 }

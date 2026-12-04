@@ -158,6 +158,30 @@ struct FidelityTests {
         #expect(CompressedParams(maxTileKbps: 1000).tileBudgetKbps(hostSettingKbps: 800) == 800)
     }
 
+    /// Astra #6: Compressed's default carries real weak-link ceilings; `automatic` (all zeros) caps nothing.
+    @Test func compressedDefaultCarriesWeakLinkCeilings() {
+        let d = CompressedParams.default
+        #expect(d == CompressedParams(maxVideoKbps: 3500, maxTileKbps: 1500, captureScalePct: 75, holdVideo: true))
+        #expect(d.maxVideoKbps > 0 && d.maxTileKbps > 0 && d.captureScaleRequest == 75 && d != .automatic)
+        #expect(d.tileBudgetKbps(hostSettingKbps: nil) == 1500 && d.tileBudgetKbps(hostSettingKbps: 800) == 800)
+        let knobs = HostFidelityKnobs.knobs(for: DarkoFidelitySet(mode: .compressed, params: d))
+        #expect(knobs.encoderCeilingKbps == 3500 && knobs.tileCapKbps == 1500)
+        #expect(knobs.captureScalePct == 75 && knobs.holdVideo)
+        // Compressed asked for with no parameters caps at the default; the other modes still send zeros.
+        let darkoCaps: UInt32 = DarkoWire.capsBit
+        #expect(StockHostFallbackPolicy.application(for: .compressed, hostCaps: darkoCaps)
+                == .darko(DarkoFidelitySet(mode: .compressed, params: d)))
+        #expect(StockHostFallbackPolicy.application(for: .hybridAuto, hostCaps: darkoCaps)
+                == .darko(DarkoFidelitySet(mode: .hybridAuto, params: .automatic)))
+
+        // Explicit 0 (automatic: no cap) and 100 (native) still hold.
+        let explicit = CompressedParams(maxVideoKbps: 0, maxTileKbps: 0, captureScalePct: 100)
+        #expect(explicit.maxVideoKbps == 0 && explicit.maxTileKbps == 0 && explicit.captureScalePct == 100)
+        #expect(explicit.captureScaleRequest == nil && CompressedParams.automatic.captureScaleRequest == nil)
+        let unlimited = HostFidelityKnobs.knobs(for: DarkoFidelitySet(mode: .compressed, params: explicit))
+        #expect(unlimited.encoderCeilingKbps == nil && unlimited.tileCapKbps == nil && unlimited.captureScalePct == nil)
+    }
+
     @Test func hostKnobMap() {
         let hybrid = HostFidelityKnobs.knobs(for: DarkoFidelitySet(mode: .hybridAuto))
         #expect(!hybrid.videoSuppressed && hybrid.lossyFirstPaintEnabled && hybrid.allowsAutoScale)

@@ -7,3 +7,25 @@ This package is licensed under the Apache License, Version 2.0 (see LICENSE).
 Sill ships no NOTICE file of its own, so none is carried forward. Every source
 file derived from Sill names the Sill file it came from, carries Sill's
 copyright notice, and states the changes made to it (Apache-2.0 §4(b), §4(c)).
+
+SillWindowResize (the Mac Host's per-window Aa, sizing and restore; macOS only)
+adds these files derived from Sill's Sources/SillHost and Tests/checks:
+
+  Sources/SillWindowResize/WindowRestore.swift       from Sources/SillHost/WindowRestore.swift
+  Sources/SillWindowResize/WindowSizer.swift         from Sources/SillHost/WindowSizer.swift
+  Sources/SillWindowResize/VirtualDisplaySize.swift  from Sources/SillHost/CaptureScale.swift
+  Sources/SillWindowResize/WindowStage.swift         from Sources/SillHost/VirtualStage.swift
+  Sources/SillWindowResize/StageRelease.swift        from Sources/SillHost/StageRelease.swift
+  Sources/SillWindowResize/WindowAaShutdown.swift    from Sources/SillHost/HostShutdown.swift
+                                                     (and VirtualStage.swift's emergency restore)
+  Tests/SillDerivedTests/WindowRestoreTests.swift    from Tests/checks/window-restore/main.swift
+  Tests/SillDerivedTests/StageReleaseTests.swift     from Tests/checks/stage-release/main.swift
+
+and these files written for darko-display (Apache-2.0, no Sill code):
+
+  Sources/SillWindowResize/WindowAaSystem.swift
+  Sources/SillWindowResize/WindowLedgerStore.swift
+  Sources/SillWindowResize/WindowAaResizer.swift
+  Tests/SillDerivedTests/WindowAaFakes.swift
+  Tests/SillDerivedTests/WindowLedgerStoreTests.swift
+  Tests/SillDerivedTests/WindowAaResizerTests.swift

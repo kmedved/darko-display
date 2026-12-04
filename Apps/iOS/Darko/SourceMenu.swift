@@ -3,6 +3,8 @@
 // window. View is how this device shows it: Fit, or Follow Pointer (zoomed, centred on the pointer). The rules are
 // DarkoCore's `SourceViewRules`: Follow Pointer moves Fit to Screen to Scale; picking a monitor moves Fit to Screen to
 // that monitor at Scale (the virtual display mirrors them all); Strict Lossless never asks for Scale.
+// M2 (extras blueprint §3.2): with two or more screens on the Mac, "All Screens…" opens the map of them
+// (`AllScreensSheet`), where a tap shows that screen.
 import DarkoCore
 import GlassActSession
 import SwiftUI
@@ -33,6 +35,12 @@ struct SourceMenu: View {
                 }
             }
             monitors
+            if model.multiScreen.offersAllScreens {
+                Section {
+                    Button("All Screens…", systemImage: "rectangle.3.group") { model.multiScreen.openOverview() }
+                        .accessibilityIdentifier("darko.allScreensItem")
+                }
+            }
             Section {
                 Button("Single Window…", systemImage: "macwindow") {
                     model.chooseSingleWindow()

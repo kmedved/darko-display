@@ -1,0 +1,28 @@
+# darko-display relay signaling. Deploy: see README.md.
+name = "darko-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+# TURN credential lifetime (seconds). Cloudflare's maximum is 172800 (48 h). A dropped
+# signaling socket does not revoke TURN (only `bye` and allowlist removal do), so this
+# bounds how long a detached session's credentials stay usable. It also caps a relayed
+# session's length, because TURN allocations can't be refreshed past it.
+TURN_TTL_S = "14400"
+
+# Secrets, set with `npx wrangler secret put …` (never in this file):
+#   TURN_KEY_ID          Cloudflare Realtime TURN key ID
+#   TURN_KEY_API_TOKEN   that key's API token
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+# SQLite-backed Durable Objects: the only kind on the Workers free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

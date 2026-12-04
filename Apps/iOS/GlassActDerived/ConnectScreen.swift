@@ -6,7 +6,10 @@
 // ID / Touch ID / Optic ID / Passcode required (DuoDerived's `AppLock`, asking before it turns on or off) and how long
 // away before it locks again (Immediately, 1, 5 or 15 minutes; 1 by default); one column on a compact width (iPhone,
 // the Duo's cover); the download link points at darko-display; accessibility identifiers for the UI tests.
+// M2: the settings sheet's Zero-VPN Relay section (this device's switch and its signaling server, `RelayDefaults`);
+// turning the app lock off deletes every saved Mac password (Auto-Unlock reads them only through the lock).
 import DarkoCore
+import DarkoRelay
 import DuoDerived
 import GlassActCore
 import GlassActSession
@@ -492,6 +495,7 @@ struct SettingsSheet: View {
                          : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon and macOS 27.")
                 }
                 lockSection
+                RelaySettingsSection(defaults: model.settingsDefaults)
                 Section {
                     LabeledContent("This device’s key") {
                         Text(QUICIdentity.abbreviatedKeyString(model.viewerFingerprint))
@@ -542,9 +546,66 @@ struct SettingsSheet: View {
         }
         .alert(method.turnOffAlertTitle, isPresented: $confirmingTurnOff) {
             Button("Cancel", role: .cancel) {}
-            Button("Turn Off", role: .destructive) { Task { await lock.setRequired(false) } }
+            Button("Turn Off", role: .destructive) {
+                // Off: saved Mac passwords could no longer be read only after a fresh unlock, so they all go
+                // (`AppLock.onDisabled`, wired by `WindowState`).
+                Task { await lock.setRequired(false) }
+            }
         } message: {
-            Text("Anyone holding this device unlocked could then see and use your Macs.")
+            Text("Anyone holding this device unlocked could then see and use your Macs. Passwords saved for Unlock Automatically are deleted.")
+        }
+    }
+}
+
+/// The Zero-VPN relay on this device (transport blueprint §3.4): whether saved Macs may be reached through it, and the
+/// signaling server to use when a Mac's entry names none (`RelayDefaults`). A Mac's own switch is in its settings.
+struct RelaySettingsSection: View {
+    let defaults: UserDefaults
+
+    @State private var enabled = true
+    @State private var url = ""
+    @State private var problem: String?
+
+    var body: some View {
+        Section {
+            Toggle("Enable Zero-VPN Relay", isOn: Binding(get: { enabled }, set: { on in
+                enabled = on
+                defaults.set(on, forKey: RelayDefaults.relayEnabledKey)
+            }))
+            .accessibilityIdentifier("darko.relayToggle")
+            TextField("Signaling Server URL", text: $url, prompt: Text("wss://relay.example.com"))
+                .textContentType(.URL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .onSubmit(saveURL)
+                .disabled(!enabled)
+                .accessibilityIdentifier("darko.relayURL")
+            if let problem {
+                Text(problem).font(.footnote).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Zero-VPN Relay")
+        } footer: {
+            Text("When a saved Mac can’t be reached on this network or Tailscale, Darko connects through the relay. The picture stays end-to-end encrypted to the Mac’s key. Left empty, a Mac’s own server or this build’s default is used (with neither, the relay stays off).")
+        }
+        .onAppear(perform: load)
+        .onDisappear(perform: saveURL)
+    }
+
+    private func load() {
+        enabled = defaults.object(forKey: RelayDefaults.relayEnabledKey) == nil
+            || defaults.bool(forKey: RelayDefaults.relayEnabledKey)
+        url = defaults.string(forKey: RelayDefaults.signalingURLOverrideKey) ?? ""
+    }
+
+    private func saveURL() {
+        if RelayDefaults.setSignalingURLOverride(url, defaults: defaults) {
+            problem = nil
+            url = defaults.string(forKey: RelayDefaults.signalingURLOverrideKey) ?? ""
+        } else {
+            problem = "Use a wss:// or https:// address."
         }
     }
 }

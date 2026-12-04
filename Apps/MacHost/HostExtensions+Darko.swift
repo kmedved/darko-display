@@ -9,48 +9,141 @@ import DarkoHostEngine
 @MainActor
 func makeHostExtensions() -> [any HostExtension] { [DarkoHostExtension()] }
 
-/// darko-display on the Host: the session bridge (`DarkoHostBridge`), AAC-ELD warmed at launch, the screen lock for
-/// the sound, and what the status menu says about the picture and the sound.
+/// darko-display on the Host: the session bridge (`DarkoHostBridge`), per-window Aa's resizer and its crash safety
+/// (`HostWindowAa`), AAC-ELD warmed at launch, the screen lock and wake for the sound, the input lease and per-window
+/// Aa, Auto-Unlock (`HostUnlockService`), the Zero-VPN relay (`HostRelay`), and what the status menu says about all of
+/// it.
 @MainActor
 final class DarkoHostExtension: HostExtension {
+    /// "Allow Darko Devices to Unlock This Mac" (default on).
+    static let allowUnlockKey = "darko.host.allowUnlock"
+
     private let bridge = DarkoHostBridge()
+    private var windowAa: HostWindowAa?
     private var lockMonitor: ScreenLockMonitor?
-    private var defaultsObserver: (any NSObjectProtocol)?
+    private let relay = HostRelay()
+    private var observers: [any NSObjectProtocol] = []
+    private var workspaceObservers: [any NSObjectProtocol] = []
 
     var session: (any HostSessionExtension)? { bridge }
 
     func hostDidLaunch(_ controller: HostController) {
+        let log: @MainActor (String) -> Void = { [weak controller] line in controller?.onStatus(line) }
+        // First, before anything can move a window: what a crash left moved goes back (the ledger), then Quit and
+        // the signals put every window back. The stage display is Glass Act's `VirtualDisplay`, never mirrored.
+        let windowAa = HostWindowAa(log: log)
+        windowAa.recoverAndArmShutdown()
+        self.windowAa = windowAa
+
         // The first AAC-ELD encoder of a process loads the codec: 13–53 ms, but 1.9–3.3 s on a loaded Mac. In the
         // background now, so the first viewer doesn't wait for it.
         DarkoHostSession.warmUpAudio()
-        let darko = bridge.launch(controls: controller) { [weak controller] line in controller?.onStatus(line) }
-        // Sound stops while the screen is locked and follows the wanted source again at the unlock.
+        let darko = bridge.launch(controls: controller, windowAa: windowAa) { [weak controller] line in
+            controller?.onStatus(line)
+        }
+
+        // Sound stops while the screen is locked and follows the wanted source again at the unlock; `LOCK_STATE`
+        // follows it; per-window Aa retries a way back that a lock held up.
         let monitor = ScreenLockMonitor()
-        monitor.onChange = { [weak darko] locked in darko?.screenLockChanged(locked) }
+        monitor.onChange = { [bridge, weak windowAa] locked in
+            bridge.screenLockChanged(locked)
+            windowAa?.screenLockChanged(locked)
+        }
         monitor.start()
-        if monitor.isLocked { darko.screenLockChanged(true) }
+        if monitor.isLocked {
+            bridge.screenLockChanged(true)
+            windowAa.screenLockChanged(true)
+        }
         lockMonitor = monitor
+
+        // A wake: input from before the sleep is never injected after it (a new lease generation).
+        workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [bridge] _ in
+            bridge.invalidateInputGeneration(reason: .wake)
+        })
+
+        // Auto-Unlock: never for agents or view-only keys (the Host's own verdict as well as the key's), never with
+        // the setting off.
+        UserDefaults.standard.register(defaults: [Self.allowUnlockKey: true])
+        darko.unlockService = HostUnlockService(environment: .live(
+            settingEnabled: { UserDefaults.standard.bool(forKey: DarkoHostExtension.allowUnlockKey) },
+            isViewOnly: { [weak controller] _ in
+                // Any denial for plain (non-agent) input: view only, or no session loaded. Fails closed.
+                guard let controller else { return true }
+                return controller.agentAccess.admit(agentInput: false) != nil
+            }))
+
+        // The Zero-VPN relay, when on and a signaling Worker is configured.
+        relay.start(controller: controller)
+
         // Options › Bandwidth is a default (`HostController.bandwidthLimitMbit`): its setter stores it, which posts
         // this synchronously, then queues its own engine update. Ours goes from the next main-queue turn, behind it.
         // Any defaults write re-applies the same limit, which costs one engine-queue hop.
-        defaultsObserver = NotificationCenter.default.addObserver(
+        observers.append(NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil
         ) { [bridge] _ in
             DispatchQueue.main.async { bridge.bandwidthSettingChanged() }
-        }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.relay.stop() }
+        })
     }
+
+    // MARK: Status menu
 
     func statusMenuItems() -> [NSMenuItem] {
         guard let darko = bridge.darko else { return [] }
         let status = DarkoHostStatus(inSession: bridge.inSession, speaksDarko: darko.viewerSpeaksDarko,
                                      mode: darko.fidelity.mode, state: darko.lastSentFidelityState,
-                                     audio: darko.audioState)
-        return [
+                                     relayed: darko.isRelayedPath, audio: darko.audioState)
+        var items: [NSMenuItem] = [
             .separator(),
             .sectionHeader(title: "Darko Display"),
             Self.item(status.fidelityTitle, symbol: status.fidelitySymbol, subtitle: status.fidelityDetail),
             Self.item(status.soundTitle, symbol: status.soundSymbol, subtitle: status.soundDetail),
         ]
+        if let aa = windowAa?.menuStatus {
+            items.append(Self.item(aa.title, symbol: "textformat.size", subtitle: aa.detail))
+        }
+        if let lease = darko.inputLeaseStatus, bridge.inSession, lease.awaitingResync {
+            items.append(Self.item("Input: Paused", symbol: "pause.circle",
+                                   subtitle: "Waiting for the viewer to catch up (generation \(lease.generation))"))
+        }
+
+        let relayStatus = relay.menuStatus
+        items.append(Self.item(relayStatus.title, symbol: relayStatus.symbol, subtitle: relayStatus.detail))
+        items.append(ActionMenuItem(title: "Use Zero-VPN Relay", isOn: HostRelay.deviceSettingOn) { [relay] in
+            HostRelay.setDeviceSetting(!HostRelay.deviceSettingOn)
+            relay.settingsChanged()
+        })
+        items.append(ActionMenuItem(title: "Set Signaling Server URL…") { [relay] in
+            relay.promptForSignalingURL()
+        })
+
+        let unlockOn = UserDefaults.standard.bool(forKey: Self.allowUnlockKey)
+        let unlock = ActionMenuItem(title: "Allow Darko Devices to Unlock This Mac", isOn: unlockOn) { [weak darko] in
+            UserDefaults.standard.set(!unlockOn, forKey: DarkoHostExtension.allowUnlockKey)
+            // `LOCK_STATE.canUnlock` follows the setting at the next lock reading.
+            darko?.unlockService?.refresh()
+        }
+        unlock.toolTip = "Lets a Darko device you approved type this Mac’s password at its lock screen. Never for "
+            + "view-only keys or agents."
+        items.append(unlock)
+
+        if let windowAa {
+            let stage = ActionMenuItem(title: "Per-Window Aa on a Separate Display", isOn: windowAa.prefersStage) {
+                [weak windowAa] in
+                guard let windowAa else { return }
+                windowAa.prefersStage.toggle()
+            }
+            stage.toolTip = "A shared window sized for the viewer moves to a display of its own, so this Mac’s own "
+                + "windows stay as they are. Off: the window is resized where it is."
+            items.append(stage)
+        }
+        return items
     }
 
     /// A line of status: no action, so clicking it does nothing.
@@ -62,6 +155,28 @@ final class DarkoHostExtension: HostExtension {
     }
 }
 
+/// A menu item that runs a closure, optionally with a checkmark.
+@MainActor
+final class ActionMenuItem: NSMenuItem {
+    private let handler: @MainActor () -> Void
+
+    init(title: String, isOn: Bool? = nil, handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(ActionMenuItem.fire(_:)), keyEquivalent: "")
+        target = self
+        if let isOn { state = isOn ? .on : .off }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("ActionMenuItem is made in code")
+    }
+
+    @objc private func fire(_ sender: Any?) {
+        handler()
+    }
+}
+
 /// What the status menu says about the session, from `DarkoHostSession`'s readings. Pure.
 struct DarkoHostStatus: Equatable {
     var inSession: Bool
@@ -70,6 +185,8 @@ struct DarkoHostStatus: Equatable {
     var mode: FidelityMode
     /// The last `FIDELITY_STATE` sent to the Viewer.
     var state: FidelityState?
+    /// The session's packet path is relayed (TURN): Hybrid and Compressed are capped.
+    var relayed = false
     /// The last `AUDIO_STATE` sent to the Viewer.
     var audio: DarkoAudioState?
 
@@ -91,13 +208,14 @@ struct DarkoHostStatus: Equatable {
     var fidelityDetail: String {
         guard inSession else { return "No viewer connected" }
         guard speaksDarko else { return "Glass Act viewer: Glass Act’s own picture" }
-        guard let state else { return "Settling…" }
+        let relay = relayed ? " · Relayed" : ""
+        guard let state else { return "Settling…" + relay }
         let size = "\(state.captureWidth)×\(state.captureHeight)"
-        if state.exact { return "Exact: every pixel as captured · \(size)" }
-        if state.status == .partial { return "Not exact yet: returning to full size · \(size)" }
-        if state.rungHalved { return "Not exact: half size on a slow link · \(size)" }
-        if state.videoActive { return "Not exact: video for motion · \(size)" }
-        return "Settling to exact · \(size)"
+        if state.exact { return "Exact: every pixel as captured · \(size)" + relay }
+        if state.status == .partial { return "Not exact yet: returning to full size · \(size)" + relay }
+        if state.rungHalved { return "Not exact: half size on a slow link · \(size)" + relay }
+        if state.videoActive { return "Not exact: video for motion · \(size)" + relay }
+        return "Settling to exact · \(size)" + relay
     }
 
     var soundTitle: String {

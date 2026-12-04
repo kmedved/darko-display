@@ -8,9 +8,16 @@
 // pointer at that edge); on the cover, Vertical moves the picture up and down with one finger and Free drags on the
 // Mac with one finger and moves the picture with two; a dead band (the book pose's fold) takes no touches; every
 // event goes through the session's `InputGate` instead of straight to the controller; the pointer the trackpad deck
-// puts down is drawn at once (`showLocalPointer`); the display link can be paused (the app lock) and the picture
+// puts down is drawn at once (`showLocalPointer`), and one this view's touch puts down is handed to the deck
+// (`onPointerPlaced`); the display link can be paused (the app lock) and the picture
 // hidden until the first exact keyframe (Strict Lossless on a stock host); the simulator reports the picture and the
 // pointer as its accessibility value (`darko.picture`); upstream's `ClickCounter` now comes from DuoDerived.
+// M2 / Carbon fixes: the display link asks the presenter first (`wantsBlit`) and makes no queue hop while the picture is
+// idle (B.6); a finger's scroll is divided by `canvasPxPerMacPt`, so it is 1:1 on a 2× display (B.4); the Mac's full
+// display width (HOST_DISPLAY) sizes the touch's scroll and the cover's Mac (B.4); a pointer's hover and clicks hand
+// the deck their place (`onPointerPlaced`, B.4); the KeyBar's Hide Keyboard is reported (`onSoftwareKeyboardHidden`,
+// B.5); the screen's refresh rate goes to the sound (`onDisplayRefresh`, B.2); a screen switch from the trackpad's
+// edge crossing slides the new picture in (`crossingSlide`, cross-fading under Reduce Motion).
 import DarkoCore
 import DuoDerived
 import GlassActCore
@@ -61,6 +68,23 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     var onTouchedPicture: (() -> Void)?
     /// The host reported its pointer (CURSOR_POS), in canvas pixels: the trackpad deck starts from there.
     var onHostCursor: ((Int, Int) -> Void)?
+    /// The picture's touch (a tap, a drag, an edge swipe) or a pointer's hover or click over it put the Mac's pointer
+    /// here, in canvas pixels: the trackpad deck carries on from it (`TrackpadEngine.adopt`).
+    var onPointerPlaced: ((Int, Int) -> Void)?
+    /// The on-screen keyboard went down without being asked to here (the KeyBar's Hide Keyboard).
+    var onSoftwareKeyboardHidden: (() -> Void)?
+    /// The view's screen: its maximum refresh rate (Hz), for the sound's timing.
+    var onDisplayRefresh: ((Double) -> Void)?
+    /// The Mac's full display width (HOST_DISPLAY), canvas pixels; nil: the canvas's own.
+    var fullWidth: Int? {
+        didSet {
+            guard fullWidth != oldValue else { return }
+            touch.setCanvas(width: grid.width, height: grid.height, fullWidth: fullWidth)
+            relayout()
+        }
+    }
+    /// A screen switch's slide waiting for the new screen's first picture: direction and when it was asked for.
+    private var pendingSlide: (dx: Int, dy: Int, at: CFTimeInterval)?
 
     /// Local zoom (1 = fit) and the zoomed picture's offset from centred, in view points (`.fit` only).
     private var zoom: CGFloat = 1
@@ -107,7 +131,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         cursorLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "contents": NSNull()]
         contentLayer.addSublayer(cursorLayer)
         touch.setCanvas(width: grid.width, height: grid.height)
-        touch.onPointer = { [weak self] x, y in self?.showLocalPointer(x: x, y: y) }
+        touch.onPointer = { [weak self] x, y in self?.pointerPlaced(x: x, y: y) }
         controller.onCursorUpdate = { [weak self] in
             guard let self else { return }
             self.onHostCursor?(self.controller.cursorX, self.controller.cursorY)
@@ -138,7 +162,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         grid = newGrid
         presenter = SurfacePresenter(grid: newGrid)
         presenterGeneration += 1
-        touch.setCanvas(width: newGrid.width, height: newGrid.height)
+        touch.setCanvas(width: newGrid.width, height: newGrid.height, fullWidth: fullWidth)
         relayout()
     }
 
@@ -161,11 +185,12 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func present() {
-        guard !blitInFlight, !paused else { return }
+        let engine = controller.engine
+        // Nothing new and nothing owed: no queue hop at all while the picture is idle (Carbon B.6).
+        guard !blitInFlight, !paused, presenter.wantsBlit(from: engine) else { return }
         blitInFlight = true
         let presenter = self.presenter
         let generation = presenterGeneration
-        let engine = controller.engine
         let controller = self.controller
         controller.queue.async { [weak self] in
             let frame = presenter.blit(from: engine)
@@ -182,6 +207,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int) {
         blitInFlight = false
         guard generation == presenterGeneration, let frame else { return }
+        if let slide = pendingSlide {
+            pendingSlide = nil
+            if CACurrentMediaTime() - slide.at < Self.slideWindow { addSlide(dx: slide.dx, dy: slide.dy) }
+        }
         contentLayer.contents = frame.surface
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
@@ -203,8 +232,35 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// The Mac screen in Mac points (the cover's 1:1 picture).
     private var macSize: CGSize {
-        CoverWindow.macSize(gridWidth: grid.width, gridHeight: grid.height, fullWidth: nil,
+        CoverWindow.macSize(gridWidth: grid.width, gridHeight: grid.height, fullWidth: fullWidth,
                             canvasPxPerMacPt: canvasPxPerMacPt)
+    }
+
+    // MARK: - Screen switches (extras blueprint §3.3)
+
+    /// How long a switch's slide waits for the new screen's first picture.
+    private static let slideWindow: CFTimeInterval = 1
+    private static let slideDuration: CFTimeInterval = 0.25
+
+    /// The trackpad crossed to the screen on side (dx, dy) (-1/0/1): the next picture slides in from that side
+    /// (0.25 s), or cross-fades under Reduce Motion.
+    func crossingSlide(dx: Int, dy: Int) {
+        guard dx != 0 || dy != 0 else { return }
+        pendingSlide = (dx, dy, CACurrentMediaTime())
+    }
+
+    private func addSlide(dx: Int, dy: Int) {
+        let t = CATransition()
+        t.duration = Self.slideDuration
+        t.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        if UIAccessibility.isReduceMotionEnabled {
+            t.type = .fade
+        } else {
+            // Pushed right, the content moves left: the new screen comes in from the right.
+            t.type = .push
+            t.subtype = dx > 0 ? .fromRight : dx < 0 ? .fromLeft : dy > 0 ? .fromTop : .fromBottom
+        }
+        contentLayer.add(t, forKey: "darko.crossing")
     }
 
     /// The picture's frame in view points for the current presentation.
@@ -294,6 +350,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     // MARK: - On-screen keyboard
 
     @objc private func keyboardFrameChanged(_ note: Notification) {
+        if note.name == UIResponder.keyboardWillHideNotification {
+            // The KeyBar's Hide Keyboard resigns the proxy itself: tell the session's Keyboard toggles (Carbon B.5).
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.keyboard.isFirstResponder else { return }
+                    self.onSoftwareKeyboardHidden?()
+                }
+            }
+        }
         var inset: CGFloat = 0
         if note.name != UIResponder.keyboardWillHideNotification,
            let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect, let window {
@@ -358,6 +423,12 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// This view's own input moved the pointer: drawn at once, and the trackpad deck told.
+    private func pointerPlaced(x: Int, y: Int) {
+        showLocalPointer(x: x, y: y)
+        onPointerPlaced?(x, y)
+    }
+
     private func cursorMoved() {
         if case .follow = presentation { layoutContent() }
         updateCursorLayer()
@@ -392,7 +463,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private func inDeadBand(_ p: CGPoint) -> Bool { deadBand?.contains(p) ?? false }
 
     private func send(_ kind: UInt8, _ p: (Int, Int), a: Int = 0, b: Int = 0) {
-        if kind <= InputKind.buttonUp { showLocalPointer(x: p.0, y: p.1) }
+        if kind <= InputKind.buttonUp { pointerPlaced(x: p.0, y: p.1) }
         sink.sendInput(kind: kind, x: p.0, y: p.1, a: a, b: b)
     }
 
@@ -577,9 +648,19 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Scroll by a view-point delta: the engine takes picture pixels.
+    /// Scroll by a view-point delta: the engine takes picture pixels and sends Mac points, so the canvas's pixels
+    /// per Mac point come off first (1:1 on a 2× display, Carbon B.4).
     private func scrollBy(dx: CGFloat, dy: CGFloat) {
-        touch.scroll(dx: dx * pixelsPerPoint, dy: dy * pixelsPerPoint)
+        touch.scroll(dx: Self.scrollDelta(dx, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt),
+                     dy: Self.scrollDelta(dy, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt))
+    }
+
+    /// A view-point scroll delta in the picture pixels `DirectTouchEngine.scroll` takes, divided by the canvas's
+    /// pixels per Mac point (the engine sends the result as Mac points).
+    nonisolated static func scrollDelta(_ viewDelta: CGFloat, pixelsPerPoint: CGFloat,
+                                        canvasPxPerMacPt: CGFloat) -> CGFloat {
+        let k = canvasPxPerMacPt.isFinite && canvasPxPerMacPt > 0 ? canvasPxPerMacPt : 1
+        return viewDelta * pixelsPerPoint / k
     }
 
     /// A one-finger swipe that starts within 16 pt of the picture's top or bottom edge, heading inwards.
@@ -774,7 +855,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil { becomeFirstResponder() }
+        guard let window else { return }
+        becomeFirstResponder()
+        onDisplayRefresh?(Double(window.screen.maximumFramesPerSecond))
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {

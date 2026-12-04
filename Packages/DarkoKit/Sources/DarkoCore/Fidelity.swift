@@ -22,8 +22,10 @@ public enum FidelityMode: UInt8, Codable, Sendable, CaseIterable {
     }
 }
 
-/// The Compressed mode's knobs (`FIDELITY_SET` fields). Zeros mean automatic. Preset numbers must come from
-/// `glassact-bench` measurements before they ship (engine blueprint §4e).
+/// The Compressed mode's knobs (`FIDELITY_SET` fields). Zeros mean automatic (no cap of ours) and a capture scale
+/// of 0 or 100 means native: both stay valid, in `init` and on the wire. Compressed starts from `default`, the
+/// weak-link ceilings, not from `automatic`, which caps nothing. Preset numbers must come from `glassact-bench`
+/// measurements before they ship (engine blueprint §4e).
 public struct CompressedParams: Equatable, Sendable, Codable {
     /// Video bitrate ceiling, kbit/s; 0 = the Host's own controller decides.
     public var maxVideoKbps: UInt32
@@ -42,7 +44,14 @@ public struct CompressedParams: Equatable, Sendable, Codable {
         self.holdVideo = holdVideo
     }
 
+    /// Every knob automatic (all zeros): what the other modes send. For Compressed it caps nothing at all.
     public static let automatic = CompressedParams()
+
+    /// Compressed's weak-link ceilings: 3.5 Mbit/s of video, 1.5 Mbit/s of tiles, a 75 % capture (the caps the
+    /// engines fill in for a zero: `DarkoViewerSession` / `DarkoHostSession.compressedDefaults`), and the lossless
+    /// settle held while video is live.
+    public static let `default` = CompressedParams(maxVideoKbps: 3500, maxTileKbps: 1500, captureScalePct: 75,
+                                                   holdVideo: true)
 
     public static let minCaptureScalePct: UInt8 = 50
 
@@ -201,7 +210,8 @@ public enum StockHostFallbackPolicy {
     }
 
     /// The whole decision: `FIDELITY_SET` when the Host advertises `DarkoWire.capsBit`, otherwise the fallback.
-    public static func application(for mode: FidelityMode, params: CompressedParams = .automatic, hostCaps: UInt32,
+    /// Compressed with no parameters given caps at `CompressedParams.default`.
+    public static func application(for mode: FidelityMode, params: CompressedParams = .default, hostCaps: UInt32,
                                    av1Available: Bool = false) -> FidelityApplication {
         if DarkoWire.hostSupportsExtensions(caps: hostCaps) {
             return .darko(DarkoFidelitySet(mode: mode, params: mode == .compressed ? params : .automatic))

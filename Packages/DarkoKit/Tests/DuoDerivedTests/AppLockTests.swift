@@ -16,6 +16,8 @@ final class MockAuthenticator: DeviceAuthenticator {
     private(set) var refreshes = 0
     private(set) var contexts: [MockContext] = []
     var hold = false
+    /// false: a device with no passcode (`canAuthenticate`).
+    var hasPasscode = true
     private var pending: CheckedContinuation<Void, Never>?
     var isWaiting: Bool { pending != nil }
 
@@ -41,6 +43,8 @@ final class MockAuthenticator: DeviceAuthenticator {
     }
 
     func refreshDevice() { refreshes += 1 }
+
+    func canAuthenticate() -> Bool { hasPasscode }
 }
 
 @MainActor
@@ -86,6 +90,67 @@ struct AppLockTests {
         #expect(!lock.takeAutoAsk(sceneActive: false))
         #expect(lock.takeAutoAsk(sceneActive: true))
         #expect(!lock.takeAutoAsk(sceneActive: true)) // spent
+    }
+
+    @Test func passcodeDeviceLaunchesLockedAsBefore() {
+        auth.hasPasscode = true
+        let lock = makeLock()
+        #expect(lock.required && lock.state == .locked(.launch) && lock.access == .locked)
+        #expect(lock.takeAutoAsk(sceneActive: true))
+    }
+
+    /// Carbon B.1: a device with no passcode must never be locked. `unlock()` could only fail (`passcodeNotSet`)
+    /// and `setRequired(false)` refuses while locked, so the owner would be shut out for good.
+    @Test func passcodeLessDeviceLaunchesUnlockedAndUsable() async {
+        auth.hasPasscode = false
+        let lock = makeLock()
+        #expect(!lock.required && !lock.locked && lock.state == .disabled)
+        #expect(lock.access == .open)
+        #expect(!lock.takeAutoAsk(sceneActive: true))
+        #expect(defaults.object(forKey: AppLock.settingKey) == nil, "the stored setting is kept for later")
+        await lock.unlock() // nothing to unlock: no request
+        lock.lockNow()
+        lock.scenePhaseChanged(to: .background)
+        clock.advance(86_400)
+        lock.scenePhaseChanged(to: .active)
+        #expect(lock.state == .disabled && lock.access == .open)
+        #expect(auth.reasons.isEmpty)
+
+        // Turning it on is refused at once, with words saying what to do (no request that could only fail).
+        await lock.setRequired(true)
+        #expect(!lock.required && lock.state == .disabled && auth.reasons.isEmpty)
+        #expect(lock.message == "This device has no passcode, so Touch ID can’t be used. Set up a passcode and Touch ID in Settings.")
+        // A passcode set (Settings in Split View): now it can be turned on, asking first as usual.
+        auth.hasPasscode = true
+        auth.succeedNext()
+        await lock.setRequired(true)
+        #expect(lock.required && lock.state == .unlocked && lock.message == nil)
+        #expect(defaults.object(forKey: AppLock.settingKey) as? Bool == true)
+
+        // Screenshots still show the lock on and passed.
+        auth.hasPasscode = false
+        #expect(makeLock(passedForPicture: true).state == .unlocked)
+    }
+
+    @Test func passcodeRemovedWhileAwayNeverRelocks() async {
+        let lock = await unlocked()
+        lock.scenePhaseChanged(to: .background)
+        auth.hasPasscode = false // turned off in Settings
+        clock.advance(120)
+        lock.scenePhaseChanged(to: .active)
+        #expect(lock.state == .disabled && lock.access == .open && lock.authContext == nil)
+        #expect(!lock.takeAutoAsk(sceneActive: true))
+        #expect(lock.autoUnlockContext == nil)
+    }
+
+    @Test func passcodeGoneWhileLockedOpensInsteadOfShuttingOut() async {
+        let lock = makeLock()
+        #expect(lock.state == .locked(.launch))
+        auth.hasPasscode = false
+        auth.failNext(.passcodeNotSet)
+        await lock.unlock()
+        #expect(lock.state == .disabled && lock.access == .open)
+        #expect(lock.message == "Set up a passcode and Touch ID in Settings to use the lock.")
     }
 
     @Test func unlockSucceeds() async {
@@ -269,6 +334,57 @@ struct AppLockTests {
         #expect(lock.state == .disabled)
         // A new launch starts unlocked.
         #expect(makeLock().state == .disabled)
+    }
+
+    /// `onDisabled` (saved Mac passwords are deleted with it) fires once each time the requirement goes from on to
+    /// off: the setting turned off, or the passcode gone (while unlocked or while locked). Never for a refused or
+    /// cancelled change, a lock that was already off, or turning it on.
+    @Test func onDisabledFiresWheneverTheRequirementGoesOff() async {
+        // setRequired(false): only on success.
+        var lock = await unlocked()
+        var fired = 0
+        lock.onDisabled = { fired += 1 }
+        auth.failNext(.userCancel)
+        await lock.setRequired(false)
+        #expect(lock.required && fired == 0)
+        auth.succeedNext()
+        await lock.setRequired(false)
+        #expect(!lock.required && fired == 1)
+        await lock.setRequired(false) // already off: no request, no second call
+        auth.succeedNext()
+        await lock.setRequired(true)
+        #expect(lock.required && fired == 1)
+
+        // openWithoutPasscode, unlocked: the passcode removed while away.
+        lock = await unlocked()
+        fired = 0
+        lock.onDisabled = { fired += 1 }
+        lock.scenePhaseChanged(to: .background)
+        auth.hasPasscode = false
+        lock.scenePhaseChanged(to: .active)
+        #expect(!lock.required && lock.state == .disabled && fired == 1)
+        lock.scenePhaseChanged(to: .background) // every later return finds no passcode: still once
+        lock.scenePhaseChanged(to: .active)
+        #expect(fired == 1)
+
+        // openWithoutPasscode, locked: a failed unlock finds the passcode gone.
+        auth.hasPasscode = true
+        lock = makeLock()
+        fired = 0
+        lock.onDisabled = { fired += 1 }
+        #expect(lock.state == .locked(.launch))
+        auth.hasPasscode = false
+        auth.failNext(.passcodeNotSet)
+        await lock.unlock()
+        #expect(!lock.required && lock.state == .disabled && fired == 1)
+
+        // A lock that starts off (no passcode at launch) never reports going off.
+        lock = makeLock()
+        fired = 0
+        lock.onDisabled = { fired += 1 }
+        lock.scenePhaseChanged(to: .background)
+        lock.scenePhaseChanged(to: .active)
+        #expect(lock.state == .disabled && fired == 0)
     }
 
     @Test func turningTheLockOnAsksFirst() async {

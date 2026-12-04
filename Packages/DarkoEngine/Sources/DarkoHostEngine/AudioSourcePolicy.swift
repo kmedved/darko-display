@@ -31,11 +31,15 @@ public struct AudioSourceInputs: Equatable, Sendable {
     /// whole Mac's sound whatever the address (a Viewer on this Mac may dial its LAN, Bonjour or Tailscale address);
     /// this only matters under `LoopbackRule.disable`.
     public var isLoopbackPeer: Bool
+    /// The Host is waiting for the person to pick a window (single-window mode's `choosingWindow`: `windowID` still
+    /// 0). Following the shared content, nothing is shared yet, so there is no sound: never the whole Mac's, which
+    /// the full-display rule would otherwise pick (Carbon A.6).
+    public var awaitingWindowSelection: Bool
 
     public init(enabled: Bool, requestSource: AudioRequestSource = .followSharedContent, windowID: UInt32 = 0,
                 appPID: pid_t? = nil, appName: String? = nil, sharedDisplayID: CGDirectDisplayID? = nil,
                 virtualDisplayID: CGDirectDisplayID? = nil, isScreenLocked: Bool = false, isAgentPeer: Bool = false,
-                isLoopbackPeer: Bool = false) {
+                isLoopbackPeer: Bool = false, awaitingWindowSelection: Bool = false) {
         self.enabled = enabled
         self.requestSource = requestSource
         self.windowID = windowID
@@ -46,6 +50,7 @@ public struct AudioSourceInputs: Equatable, Sendable {
         self.isScreenLocked = isScreenLocked
         self.isAgentPeer = isAgentPeer
         self.isLoopbackPeer = isLoopbackPeer
+        self.awaitingWindowSelection = awaitingWindowSelection
     }
 }
 
@@ -95,6 +100,13 @@ public enum AudioSourcePolicy {
     /// Viewer beside this Host (its bundle ID with `.host` replaced by `.viewer`, the projects' convention).
     public static let knownViewerBundleIDs: Set<String> = ["com.kmedved.darko-display.viewer", "app.glassact.viewer"]
 
+    /// The decision's `reason` while a shared window's app is unknown (rule 6): no sound, and the caller looks the
+    /// window's owner up again.
+    public static let windowAppUnknownReason = "the shared window’s app is not known yet"
+
+    /// The decision's `reason` while the Host waits for a window to be picked (rule 5): no sound until one is.
+    public static let awaitingWindowSelectionReason = "no window is picked yet"
+
     /// `knownViewerBundleIDs` and the Viewer beside the Host `hostBundleID`.
     public static func defaultViewerBundleIDs(hostBundleID: String? = Bundle.main.bundleIdentifier) -> Set<String> {
         var ids = knownViewerBundleIDs
@@ -109,11 +121,14 @@ public enum AudioSourcePolicy {
     /// 2. an agent peer: off (agents never get sound);
     /// 3. the screen locked: locked (Sill parity; the source comes back at the unlock);
     /// 4. a loopback Viewer under `.disable`: off;
-    /// 5. `testTone` (a synthetic Host): the test tone;
-    /// 6. following the shared content in single-window mode, with the window's app known: that app's sound
-    ///    (ScreenCaptureKit filters audio per app: "App audio: Safari (all windows)"), built on the shared display
-    ///    unless that is the virtual one;
-    /// 7. otherwise the whole Mac's sound, built on the shared display when it is physical (else on one the filter
+    /// 5. following the shared content while the Host waits for a window to be picked (`awaitingWindowSelection`):
+    ///    off (`awaitingWindowSelectionReason`), never the whole Mac's sound;
+    /// 6. `testTone` (a synthetic Host): the test tone;
+    /// 7. following the shared content in single-window mode: that window's app's sound (ScreenCaptureKit filters
+    ///    audio per app: "App audio: Safari (all windows)"), built on the shared display unless that is the virtual
+    ///    one; while the window's app is unknown, none (`windowAppUnknownReason`): never the whole Mac, which would
+    ///    play every other app's sound to a Viewer shown one window;
+    /// 8. otherwise the whole Mac's sound, built on the shared display when it is physical (else on one the filter
     ///    picks, never the virtual display), without the Viewer apps.
     ///
     /// The Viewer apps left out are `viewerBundleIDs` and `knownViewerBundleIDs`, whatever the caller passes: a
@@ -136,6 +151,10 @@ public enum AudioSourcePolicy {
             return AudioSourceDecision(key: nil, status: .off, reason: "the Viewer is on this Mac",
                                        problem: "Sound is off for a Viewer on the same Mac")
         }
+        if inputs.awaitingWindowSelection, inputs.requestSource == .followSharedContent {
+            return AudioSourceDecision(key: nil, status: .off, reason: Self.awaitingWindowSelectionReason,
+                                       problem: "Pick a window to hear its app")
+        }
         let avoiding: Set<CGDirectDisplayID> = inputs.virtualDisplayID.map { [$0] } ?? []
         let physical = inputs.sharedDisplayID.flatMap { $0 == inputs.virtualDisplayID ? nil : $0 }
         let excluded = viewerBundleIDs.union(knownViewerBundleIDs)
@@ -143,7 +162,13 @@ public enum AudioSourcePolicy {
             return AudioSourceDecision(key: .test, status: .starting, excludedBundleIDs: excluded,
                                        avoidingDisplayIDs: avoiding, preferredDisplayID: physical)
         }
-        if inputs.requestSource == .followSharedContent, inputs.windowID != 0, let pid = inputs.appPID, pid > 0 {
+        if inputs.requestSource == .followSharedContent, inputs.windowID != 0 {
+            guard let pid = inputs.appPID, pid > 0 else {
+                // Privacy: one window shared means that app's sound and nothing else. Never the whole Mac (every
+                // other app's sound) while the window's app is unknown; the Host looks again until it is known.
+                return AudioSourceDecision(key: nil, status: .off, reason: Self.windowAppUnknownReason,
+                                           problem: "Waiting for the shared window’s app")
+            }
             let name = inputs.appName.flatMap { $0.isEmpty ? nil : $0 } ?? "App"
             return AudioSourceDecision(key: .app(pid: pid, display: physical ?? 0, name: name), status: .starting,
                                        excludedBundleIDs: excluded, avoidingDisplayIDs: avoiding,

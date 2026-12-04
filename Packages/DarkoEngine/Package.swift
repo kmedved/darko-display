@@ -3,8 +3,12 @@
 //
 // Two products, kept apart so an iOS app never links the Host's macOS-only half:
 // - DarkoHostEngine (macOS): DarkoHostSession (3-mode fidelity on the engine queue, Mac audio over the darko
-//   stream), BitrateCeilingEncoder, AudioStreamSender, AudioSourcePolicy. Built on the GlassAct product, which is
-//   macOS only, so the dependency is conditional and every source is `#if os(macOS)`.
+//   stream, the M2 extras: input freshness lease, Auto-Unlock, All Screens thumbnails on the bulk stream, the
+//   per-window Aa bridge), BitrateCeilingEncoder, AudioStreamSender, AudioSourcePolicy, HostUnlockService,
+//   OverviewThumbnailer, DarkoStreamBulkPacer. Built on the GlassAct product, which is macOS only, so the dependency
+//   is conditional and every source is `#if os(macOS)`. DuoDerived (MIT) brings the unlock typing gate and rate
+//   limiter. Never SillDerived (Apache-2.0): the per-window Aa resizer is the Host app's, behind
+//   `DarkoHostSession.onWindowAaSet`.
 // - DarkoViewerEngine (macOS + iOS): DarkoViewerSession, attached to a ViewerController before `start()`.
 //
 // vendor/glassact links its Rust static library from `.build/rust` (run `scripts/build-rust` there first). Its
@@ -43,6 +47,7 @@ let package = Package(
             dependencies: [
                 .product(name: "GlassAct", package: "glassact", condition: .when(platforms: [.macOS])),
                 .product(name: "DarkoCore", package: "DarkoKit"),
+                .product(name: "DuoDerived", package: "DarkoKit"),
                 .product(name: "DarkoAudioWire", package: "DarkoAudio"),
                 .product(name: "DarkoAudioHost", package: "DarkoAudio"),
             ],
@@ -65,6 +70,7 @@ let package = Package(
                 "DarkoViewerEngine",
                 .product(name: "GlassAct", package: "glassact", condition: .when(platforms: [.macOS])),
                 .product(name: "DarkoCore", package: "DarkoKit"),
+                .product(name: "DuoDerived", package: "DarkoKit"),
                 .product(name: "DarkoAudioWire", package: "DarkoAudio"),
                 .product(name: "DarkoAudioHost", package: "DarkoAudio"),
             ],

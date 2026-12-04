@@ -7,6 +7,10 @@
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
+	<!-- Inbound UDP to the relay path's ICE host candidates: the Host's connectivity checks (M2 transport
+	     blueprint §3.6, F12). -->
+	<key>com.apple.security.network.server</key>
+	<true/>
 	<!-- Sparkle's installer services, as upstream's Viewer. -->
 	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
 	<array>

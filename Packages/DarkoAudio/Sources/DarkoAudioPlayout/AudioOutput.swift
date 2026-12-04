@@ -286,9 +286,12 @@ public final class AudioOutput: @unchecked Sendable {
 
     /// Glass Act's presented picture (ViewerController `onPicturePresented`, from `recordGlassToGlass`):
     /// the capture stamps the picture carried (Host mach µs) and when it was presented (Viewer mach µs).
+    /// Glass Act reports one stamp per tile record the flip newly shows, so one picture is one frame of
+    /// the picture's window (`AudioPlayout.presentedFrame`), however many tiles it repainted.
     public func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
-        let presented = ViewerClock.seconds(fromUS: presentedUS)
-        for us in captureTimestampsUS where us > 0 { frame(stamp: ViewerClock.seconds(fromUS: us), arrival: presented) }
+        guard let picture = AudioPlayout.presentedFrame(captureTimestampsUS: captureTimestampsUS,
+                                                        presentedUS: presentedUS) else { return }
+        frame(stamp: picture.stamp, arrival: picture.arrival)
     }
 
     /// One audio message of the darko stream and when it arrived (Viewer mach µs, stamped on the network

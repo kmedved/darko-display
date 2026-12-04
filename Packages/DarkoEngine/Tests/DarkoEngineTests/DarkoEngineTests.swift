@@ -85,7 +85,8 @@ struct DarkoEngineTests {
         let exact = await waitUntil(pair) { viewer.fidelityState?.exact == true }
         #expect(exact, "FIDELITY_STATE reports the settled picture exact")
         #expect(viewer.hostSupportsDarko)
-        #expect(viewer.hostExtHello?.features == [.fidelity, .audio])
+        #expect(viewer.hostExtHello?.features == DarkoFeatures.all)
+        #expect(viewer.activeFeatures == DarkoFeatures.all && host.activeFeatures == DarkoFeatures.all)
         #expect(viewer.hostExtHello?.codecs == [DarkoWire.Codec.aacELD])
         #expect(viewer.fidelityState?.mode == .strictLossless)
         #expect(viewer.fidelityState?.status == .applied)
@@ -558,12 +559,19 @@ struct DarkoEngineTests {
         let unnamed = decide(AudioSourceInputs(enabled: true, windowID: 7, appPID: 42, appName: "",
                                                sharedDisplayID: 1))
         #expect(unnamed.key == .app(pid: 42, display: 1, name: "App"))
-        // …unless the Viewer asked for the whole Mac, or the window's app is unknown.
+        // …unless the Viewer asked for the whole Mac.
         let whole = decide(AudioSourceInputs(enabled: true, requestSource: .wholeMac, windowID: 7, appPID: 42,
                                              sharedDisplayID: 1))
         #expect(whole.key == .desktop(display: 1))
-        let unknownApp = decide(AudioSourceInputs(enabled: true, windowID: 7, sharedDisplayID: 1))
-        #expect(unknownApp.key == .desktop(display: 1))
+        // The window's app unknown (Astra #1b): no sound at all, never the whole Mac's (every other app's).
+        for pid: pid_t? in [nil, 0, -1] {
+            let unknownApp = decide(AudioSourceInputs(enabled: true, windowID: 7, appPID: pid, sharedDisplayID: 1))
+            #expect(unknownApp.key == nil && !unknownApp.hasSound && unknownApp.status == .off, "pid \(String(describing: pid))")
+            #expect(unknownApp.reason == AudioSourcePolicy.windowAppUnknownReason && !unknownApp.problem.isEmpty)
+        }
+        let unknownAppWholeMac = decide(AudioSourceInputs(enabled: true, requestSource: .wholeMac, windowID: 7,
+                                                          sharedDisplayID: 1))
+        #expect(unknownAppWholeMac.key == .desktop(display: 1), "the whole Mac asked for: the whole Mac")
         let fullDisplay = decide(AudioSourceInputs(enabled: true, windowID: 0, appPID: 42, sharedDisplayID: 1))
         #expect(fullDisplay.key == .desktop(display: 1))
 
@@ -618,6 +626,233 @@ struct DarkoEngineTests {
             #expect(!AudioSourcePolicy.isLoopback(address: address), "\(address)")
         }
     }
+    // MARK: 6
+
+    /// Astra #1b: one window shared, its app not known yet. The Host captures nothing (never the whole Mac, every
+    /// other app's sound), says so, looks the window's owner up again, and captures that app once it is known.
+    @Test func singleWindow_unknownApp_noSoundUntilItsAppIsKnown() async {
+        let queue = DispatchQueue(label: "test.engine.window-audio")
+        let pair = queue.sync { DarkoPair(queue: queue, width: 320, height: 240, video: false) }
+        let stream = TestDarkoStream()
+        let owners = WindowOwners()
+        let made = MadeSources()
+        let options = DarkoHostSession.Options(stateDebounceSeconds: 0.08, statePollSeconds: 0.02,
+                                               captureTargetDebounceSeconds: 0, testTone: false,
+                                               watchesScreenLock: false, windowOwnerRetrySeconds: 0.05)
+        let host = DarkoHostSession(encodeQueue: queue, options: options, makeAudioSource: { key, decision, queue in
+            made.keys.append(key)
+            made.decisions.append(decision)
+            guard case .app = key else { return .failed("unexpected source \(key)") }
+            return .source(SyntheticAudio(queue: queue, environment: [:], isolatedStarts: true),
+                           line: "Audio: the window's app (test).")
+        }, windowOwner: { owners.lookup($0) })
+        host.sessionBegan(darkoStream: stream, peer: DarkoPeer())
+        queue.sync { host.configure(engine: pair.host, darkoStream: stream) { _ in } }
+        host.captureTargetChanged(windowID: 7, sharedDisplayID: 1, virtualDisplayID: nil)
+        let viewer = DarkoViewerSession(fidelityMode: .hybridAuto, audioEnabled: true, playback: RecordingPlayback())
+        viewer.attach(engine: pair.viewer, queue: queue)
+        queue.sync { pair.start() }
+
+        let waiting = await waitUntil(pair) { viewer.audioState?.status == .off }
+        #expect(waiting, "AUDIO_STATE: off while the window's app is unknown")
+        #expect(viewer.audioState?.problem.isEmpty == false)
+        #expect(host.audioState?.status == .off)
+        let lookupsBefore = owners.lookups
+        try? await Task.sleep(for: .milliseconds(300))
+        await drainMain()
+        #expect(made.keys.isEmpty, "nothing captured: never the whole Mac (\(made.keys))")
+        #expect(owners.lookups > lookupsBefore, "the window's owner is looked up again")
+
+        owners.set(7, owner: (pid: 42, name: "Safari"))
+        let capturing = await waitUntil(pair, timeout: 20) { viewer.audioState?.status == .capturing }
+        #expect(capturing, "the app's sound once its app is known")
+        #expect(made.keys == [.app(pid: 42, display: 1, name: "Safari")])
+        #expect(!made.keys.contains { if case .desktop = $0 { true } else { false } })
+        let lookupsAtCapture = owners.lookups
+        try? await Task.sleep(for: .milliseconds(200))
+        await drainMain()
+        #expect(owners.lookups == lookupsAtCapture, "no more lookups once the app is known")
+        viewer.detach()
+        host.sessionEnded()
+    }
+
+    // MARK: 7
+
+    /// Astra #2: the first dial in Strict Lossless to a Host not seen before offers video (it may be a darko Host);
+    /// a stock Glass Act Host then streams video and may never send a lossless keyframe. The session asks the app
+    /// once to dial again without video, keeps the picture (and input) closed meanwhile, and the tile-only dial
+    /// shows from its first lossless keyframe. Without a handler, or past the grace, the picture is never left
+    /// black.
+    @Test func stockHost_strictFirstDial_asksForTileOnlyReconnect() async {
+        let queue = DispatchQueue(label: "test.engine.stock-strict")
+        let viewer = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
+                                        playback: RecordingPlayback())
+        var asked = 0
+        viewer.onStockHostNeedsTileOnlyReconnect = { asked += 1 }
+        let firstDecoders = viewer.videoDecoders(base: DarkoPair.mockDecoders)
+        #expect(firstDecoders.caps == DarkoPair.mockDecoders.caps, "a Host not seen yet: dialed with video")
+        let first = queue.sync {
+            DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: firstDecoders)
+        }
+        viewer.attach(engine: first.viewer, queue: queue)
+        queue.sync { first.start() }
+        await drainMain()
+        #expect(viewer.hostCapsKnown && !viewer.hostSupportsDarko)
+        #expect(asked == 1, "the app is asked to dial again without video")
+        #expect(viewer.awaitingTileOnlyReconnect)
+        #expect(viewer.shouldHidePictureUntilExactKeyframe && viewer.shouldBlockInput, "closed while it dials")
+        #expect(viewer.lastHostSupportsDarko == false)
+
+        // The app's reconnect: no video offered, whatever it knows of the Host.
+        viewer.detach()
+        let decoders = viewer.videoDecoders(base: DarkoPair.mockDecoders, knownStockHost: false)
+        #expect(decoders.caps == 0, "the tile-only dial")
+        let second = queue.sync {
+            DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: decoders)
+        }
+        viewer.attach(engine: second.viewer, queue: queue)
+        queue.sync { second.start() }
+        await drainMain()
+        #expect(asked == 1, "asked once: the tile-only dial needs nothing more")
+        #expect(!viewer.awaitingTileOnlyReconnect)
+        #expect(!viewer.needsReconnectForStockFallback)
+        #expect(viewer.shouldHidePictureUntilExactKeyframe && viewer.shouldBlockInput,
+                "hidden until the first lossless keyframe")
+        queue.sync {
+            second.frame.fillGradient()
+            second.encodeFrame()
+        }
+        let revealed = await waitUntil(second) { !viewer.shouldHidePictureUntilExactKeyframe }
+        #expect(revealed, "the first lossless keyframe reveals the picture")
+        #expect(!viewer.shouldBlockInput, "input opens with the picture")
+        let (video, kf) = queue.sync { (second.host.stats.videoColdStarts, second.viewer.stats.keyframesApplied) }
+        #expect(video == 0 && kf >= 1)
+        viewer.detach()
+
+        // No handler: the dial with video shows its picture (best effort) and says a reconnect would apply Strict.
+        let plain = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
+                                       playback: RecordingPlayback())
+        let plainDecoders = plain.videoDecoders(base: DarkoPair.mockDecoders)
+        let third = queue.sync {
+            DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: plainDecoders)
+        }
+        plain.attach(engine: third.viewer, queue: queue)
+        queue.sync { third.start() }
+        await drainMain()
+        #expect(plain.isBestEffortStrictLossless && !plain.awaitingTileOnlyReconnect)
+        #expect(!plain.shouldHidePictureUntilExactKeyframe && !plain.shouldBlockInput, "never black for good")
+        #expect(plain.needsReconnectForStockFallback)
+        plain.detach()
+
+        // A handler that never dials again: the picture shows once the grace has passed.
+        let stuck = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
+                                       playback: RecordingPlayback())
+        stuck.tileOnlyReconnectGraceSeconds = 0.2
+        var stuckAsked = 0
+        stuck.onStockHostNeedsTileOnlyReconnect = { stuckAsked += 1 }
+        let stuckDecoders = stuck.videoDecoders(base: DarkoPair.mockDecoders)
+        let fourth = queue.sync {
+            DarkoPair(queue: queue, width: 320, height: 240, video: true, viewerDecoders: stuckDecoders)
+        }
+        stuck.attach(engine: fourth.viewer, queue: queue)
+        queue.sync { fourth.start() }
+        await drainMain()
+        #expect(stuckAsked == 1 && stuck.shouldHidePictureUntilExactKeyframe)
+        let shown = await waitFor(timeout: 5) { !stuck.shouldHidePictureUntilExactKeyframe }
+        #expect(shown, "past the grace the picture shows, best effort")
+        #expect(!stuck.awaitingTileOnlyReconnect && !stuck.shouldBlockInput)
+        stuck.detach()
+    }
+
+    // MARK: 8
+
+    /// Astra #6: a live switch from Hybrid to Compressed with automatic parameters caps video and tiles (and scales
+    /// the capture), and sends QUALITY with smooth motion at once; back to Hybrid restores the balanced QUALITY. A
+    /// Viewer that sends zeros in Compressed gets the same caps from the Host.
+    @Test func liveSwitch_hybridToCompressed_capsAndSmoothMotion() async {
+        #expect(DarkoHostSession.compressedDefaults == DarkoViewerSession.compressedDefaults,
+                "the Host and the Viewer fill in the same caps")
+        let defaults = DarkoViewerSession.compressedDefaults
+        #expect(defaults.maxVideoKbps > 0 && defaults.maxTileKbps > 0 && defaults.captureScalePct > 0)
+        #expect(DarkoViewerSession.effectiveCompressedParams(.automatic) == defaults)
+        #expect(DarkoHostSession.compressedParamsWithFloor(.automatic) == defaults)
+        let explicit = CompressedParams(maxVideoKbps: 2500, maxTileKbps: 0, captureScalePct: 100, holdVideo: true)
+        #expect(DarkoViewerSession.effectiveCompressedParams(explicit)
+                == CompressedParams(maxVideoKbps: 2500, maxTileKbps: defaults.maxTileKbps, captureScalePct: 100,
+                                    holdVideo: true), "a cap chosen stays; 100 % stays native")
+        #expect(DarkoHostSession.compressedParamsWithFloor(explicit) == DarkoViewerSession.effectiveCompressedParams(explicit))
+        #expect(DarkoViewerSession.fidelitySet(mode: .hybridAuto, params: explicit).params == .automatic)
+
+        let queue = DispatchQueue(label: "test.engine.compressed-quality")
+        let box = HostSessionBox()
+        let pair = queue.sync {
+            DarkoPair(queue: queue, width: 320, height: 240, video: true) { box.session?.wrapEncoder($0) ?? $0 }
+        }
+        let scales = ScaleRequests()
+        let stream = TestDarkoStream()
+        let host = hostSession(for: pair, stream: stream, scales: scales)
+        box.session = host
+        let viewer = DarkoViewerSession(fidelityMode: .hybridAuto, audioEnabled: false, playback: RecordingPlayback())
+        #expect(viewer.compressedParams == .automatic)
+        viewer.attach(engine: pair.viewer, queue: queue)
+        queue.sync { pair.start() }
+        await drainMain()
+        #expect(viewer.hostSupportsDarko)
+        #expect(viewer.qualityInForce == .balanced)
+        func qualities() -> [(floor: UInt8, pref: UInt8)] {
+            queue.sync {
+                pair.hostReceived.compactMap {
+                    if case .quality(_, let floor, let pref) = $0 { (floor: floor, pref: pref) } else { nil }
+                }
+            }
+        }
+        #expect(qualities().isEmpty, "Hybrid's handshake leaves the app's QUALITY")
+
+        // → Compressed, live.
+        viewer.fidelityMode = .compressed
+        let applied = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .compressed }
+        #expect(applied)
+        #expect(host.fidelity.params == defaults, "non-zero ceilings, not unlimited")
+        #expect(host.encoderCeilingBitsPerSecond == Int(defaults.maxVideoKbps) * 1000)
+        #expect(queue.sync { pair.host.rateLimit } == .capped(bytesPerSecond: Int(defaults.maxTileKbps) * 125))
+        let smooth = await waitUntil(pair) { qualities().last?.pref == 2 }
+        #expect(smooth, "QUALITY with smooth motion, live")
+        #expect(qualities().count == 1 && qualities().last?.floor == 0)
+        #expect(viewer.qualityInForce == DarkoViewerSession.QualityPrefs(floor: 0, motionPreference: 2))
+        #expect(viewer.qualityPoliciesSent == 1)
+        let policy = queue.sync { pair.viewer.initialQualityPolicy }
+        #expect(policy?.floor == 0 && policy?.preferSharpness == false && policy?.preferSmoothness == true,
+                "a re-HELLO repeats it")
+        await drainMain()
+        #expect(scales.requests.last == Int(defaults.captureScalePct), "the Host is asked for the default scale")
+
+        // A parameter change inside Compressed: FIDELITY_SET again, QUALITY unchanged.
+        viewer.compressedParams = CompressedParams(maxVideoKbps: 2000)
+        let capped = await waitUntil(pair, stepMS: 1) { host.fidelity.params.maxVideoKbps == 2000 }
+        #expect(capped)
+        #expect(host.fidelity.params.maxTileKbps == defaults.maxTileKbps)
+        #expect(viewer.qualityPoliciesSent == 1)
+
+        // → Hybrid: the balanced QUALITY again, no caps.
+        viewer.fidelityMode = .hybridAuto
+        let hybrid = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .hybridAuto }
+        #expect(hybrid)
+        let balanced = await waitUntil(pair) { qualities().count == 2 }
+        #expect(balanced)
+        #expect(qualities().last.map { $0.floor == 0 && $0.pref == 0 } == true)
+        #expect(viewer.qualityInForce == .balanced && viewer.qualityPoliciesSent == 2)
+        #expect(host.encoderCeilingBitsPerSecond == nil)
+
+        // A Viewer that sends Compressed with zeros (an older one): the Host fills in the same caps.
+        let zeros = DarkoExtMessage.fidelitySet(DarkoFidelitySet(mode: .compressed, params: .automatic))
+        queue.sync { pair.viewer.sendDarkoExtension(sub: zeros.sub, body: zeros.encodePayload()) }
+        let floored = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .compressed }
+        #expect(floored)
+        #expect(host.fidelity.params == defaults)
+        #expect(host.encoderCeilingBitsPerSecond == Int(defaults.maxVideoKbps) * 1000)
+        viewer.detach()
+        host.sessionEnded()
+    }
 }
 
 // MARK: - Helpers
@@ -625,6 +860,32 @@ struct DarkoEngineTests {
 /// The Host session, for an encoder factory made before it.
 private final class HostSessionBox: @unchecked Sendable {
     var session: DarkoHostSession?
+}
+
+/// Window owners for a Host session's `windowOwner` lookup, and how often it was asked.
+private final class WindowOwners: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners: [UInt32: (pid: pid_t, name: String)] = [:]
+    private var count = 0
+
+    func set(_ windowID: UInt32, owner: (pid: pid_t, name: String)?) {
+        lock.lock()
+        owners[windowID] = owner
+        lock.unlock()
+    }
+
+    func lookup(_ windowID: UInt32) -> (pid: pid_t, name: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return owners[windowID]
+    }
+
+    var lookups: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
 }
 
 /// The sources a test's maker was asked for (main actor).

@@ -1,8 +1,10 @@
 // Darko Host: Glass Act's per-session seam (`HostSessionExtension`, vendor/glassact Apps/Host/HostExtensionPoint.swift)
-// forwarded to DarkoEngine's `DarkoHostSession`, which does the work: 3-mode fidelity on the engine queue and the
-// Mac's sound on the darko stream.
+// forwarded to DarkoEngine's `DarkoHostSession`, which does the work: 3-mode fidelity on the engine queue, the Mac's
+// sound on the darko stream, and the M2 extras (the input freshness lease, Auto-Unlock, All Screens, per-window Aa).
+// Per-window Aa's resizer is the app's (`HostWindowAa`), so DarkoEngine never links SillDerived.
 
 import CoreGraphics
+import DarkoCore
 import DarkoHostEngine
 import Foundation
 import GlassActCore
@@ -23,6 +25,8 @@ final class DarkoHostBridge: HostSessionExtension {
         var inSession = false
         /// That session's transport: the only one `configure` hands on.
         weak var transport: QUICTransport?
+        /// Per-window Aa's resizer glue (main actor).
+        weak var windowAa: HostWindowAa?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -32,9 +36,11 @@ final class DarkoHostBridge: HostSessionExtension {
     /// A viewer's session is up. Any thread (main writes it, the engine queue reads it too).
     var inSession: Bool { state.withLock { $0.inSession } }
 
-    /// Makes the session on the Host's engine queue. Main thread, once (`hostDidLaunch`).
+    /// Makes the session on the Host's engine queue, with per-window Aa's resizer behind its `onWindowAaSet`. Main
+    /// thread, once (`hostDidLaunch`).
     @MainActor
-    func launch(controls: any HostControls, onLog: @escaping @Sendable (String) -> Void) -> DarkoHostSession {
+    func launch(controls: any HostControls, windowAa: HostWindowAa,
+                onLog: @escaping @Sendable (String) -> Void) -> DarkoHostSession {
         if let darko { return darko }
         // The app owns the screen-lock monitor (`DarkoHostExtension`) and reports it.
         let options = DarkoHostSession.Options(watchesScreenLock: false)
@@ -47,8 +53,22 @@ final class DarkoHostBridge: HostSessionExtension {
         state.withLock {
             $0.darko = session
             $0.controls = controls
+            $0.windowAa = windowAa
         }
+        windowAa.attach(darko: session, controls: controls)
         return session
+    }
+
+    /// The screen locked or unlocked (`ScreenLockMonitor`, the app's): the sound pauses, `LOCK_STATE` follows. Main.
+    @MainActor
+    func screenLockChanged(_ locked: Bool) {
+        darko?.screenLockChanged(locked)
+    }
+
+    /// The Mac woke: every input token outstanding stops counting, and what this session holds is let go of. Any
+    /// thread.
+    func invalidateInputGeneration(reason: HostInputLeaseGate.InvalidationReason) {
+        darko?.invalidateInputGeneration(reason: reason)
     }
 
     /// Options › Bandwidth may have changed. `HostController` sets the live engine's `rateLimit` to its new setting
@@ -70,7 +90,12 @@ final class DarkoHostBridge: HostSessionExtension {
     func configure(engine: HostEngine, transport: QUICTransport, controls: any HostControls) {
         let live = state.withLock { $0.inSession && $0.transport === transport }
         guard live else { return }
+        // The lease's releases (a generation invalidated, a blackout) go past `onFilterInput`, as the Viewer's own
+        // release would, and only for what this session holds.
         darko?.configure(engine: engine, transport: transport, baseRateLimit: controls.baseRateLimit,
+                         injectSyntheticRelease: { [weak controls] kind, x, y, a, b in
+                             controls?.injectSyntheticRelease(kind: kind, x: x, y: y, a: a, b: b)
+                         },
                          requestScaleChange: { [weak controls] pct in controls?.setCaptureScale(pct) })
     }
 
@@ -82,11 +107,14 @@ final class DarkoHostBridge: HostSessionExtension {
     func sessionBegan(transport: QUICTransport) {
         // At the transport's `.ready`: `DarkoPeer(transport:)` reads its peer certificate (agents, and a peer with
         // none, get no sound) and the address it dialed from (loopback: a Viewer on this Mac).
-        state.withLock {
-            $0.inSession = true
-            $0.transport = transport
+        let windowAa = state.withLock { s -> HostWindowAa? in
+            s.inSession = true
+            s.transport = transport
+            return s.windowAa
         }
         darko?.sessionBegan(transport: transport)
+        // Accessibility may have been granted since launch: the caps go with this session's `EXT_HELLO`.
+        windowAa?.refreshCaps()
     }
 
     @MainActor
@@ -103,11 +131,25 @@ final class DarkoHostBridge: HostSessionExtension {
         darko?.allowsAutoScale() ?? true
     }
 
+    /// The sound follows the new target (and a window or display switch starts a new input generation); per-window
+    /// Aa puts back every window but the shared one, and its stage goes when Glass Act's own virtual display comes.
     @MainActor
     func captureTargetChanged(_ target: HostCaptureTarget) {
-        state.withLock { $0.target = target }
+        let (inSession, windowAa) = state.withLock { s -> (Bool, HostWindowAa?) in
+            s.target = target
+            return (s.inSession, s.windowAa)
+        }
         darko?.captureTargetChanged(windowID: target.windowID, sharedDisplayID: target.sharedDisplayID,
-                                    virtualDisplayID: target.virtualDisplayID)
+                                    virtualDisplayID: target.virtualDisplayID,
+                                    awaitingWindowSelection: Self.awaitingWindowSelection(target, inSession: inSession))
+        windowAa?.captureTargetChanged(target)
+    }
+
+    /// In a session, no window shared and nothing captured: the Host waits for the person to pick a window
+    /// (single-window mode's picker). `HostCaptureTarget` has no flag of its own for it; a full-display session always
+    /// captures its display (`sharedDisplayID`). No sound of the shared content until one is picked.
+    static func awaitingWindowSelection(_ target: HostCaptureTarget, inSession: Bool) -> Bool {
+        inSession && target.windowID == 0 && target.sharedDisplayID == nil
     }
 
     // MARK: Window owner

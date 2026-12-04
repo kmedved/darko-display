@@ -3,10 +3,14 @@
 
 import AppKit
 import DarkoCore
+import DarkoRelay
+import DarkoSync
 import DarkoViewerEngine
+import DuoDerived
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import GlassActWire
 import Observation
 import SwiftUI
 
@@ -14,29 +18,54 @@ import SwiftUI
 func makeViewerExtensions() -> [any ViewerExtension] { [DarkoViewerExtension()] }
 
 /// darko-display on the Mac Viewer: the fidelity mode and the Mac's sound (`DarkoViewerSession`, attached to each
-/// dial before it starts), their settings and View menu items, and the host directory in the connect window.
+/// dial before it starts), the Zero-VPN path a saved Mac's Connect races for (`ViewerRelayDial`), All Screens and
+/// Next / Previous Screen (`AllScreensPanel`), Auto-Unlock (`MacAutoUnlock`), the input lease's pause
+/// (`InputLeaseHUD`), their settings and View menu items, and the host directory in the connect window.
 @MainActor
 final class DarkoViewerExtension: ViewerExtension {
     let settings: DarkoViewerSettings
     let directory: HostDirectoryModel
+    /// The session's path and round trip (Settings › Picture, the View menu).
+    let live = DarkoLiveConnection()
+    let screens: AllScreensPanel
+    private let leaseHUD = InputLeaseHUD()
+    /// Auto-Unlock for the dial in progress (a pinned dial to a Mac with it on).
+    private(set) var autoUnlock: MacAutoUnlock?
     private var session: DarkoViewerSession { settings.session }
     /// The dial in progress, from `sessionWillStart` to `sessionDidEnd`.
     private var dial: (controller: ViewerController, host: String, port: UInt16)?
+    /// What `makeController(for:)` was last asked for: the dial's pin ("" = trust on first use) and identity.
+    private var lastTarget: ViewerDialTarget?
+    /// The dial's controller reported a lost connection (the Viewer redials), as opposed to an ended session.
+    private var dialFailed = false
     /// Bumped at every dial's start and end: a HELLO watch for an older dial is dropped.
     private var dialGeneration = 0
-    private lazy var menu = DarkoViewMenu(settings: settings)
+    /// Stock Hosts this Viewer already redialed without video by itself (address keys): once each, never a loop.
+    private var tileOnlyRedials: Set<String> = []
+    private var observers: [any NSObjectProtocol] = []
+    private lazy var menu = DarkoViewMenu(settings: settings, live: live, screens: screens,
+                                          autoUnlockNotice: { [weak self] in self?.autoUnlock?.notice })
 
     init() {
         settings = DarkoViewerSettings()
         directory = HostDirectoryModel()
+        screens = AllScreensPanel(darko: settings.session)
         session.onLog = { line in
             print("darko-viewer: \(line)")
             SessionLog.shared.text("darko", line)
         }
+        wireSession()
     }
 
     func viewerDidLaunch(_ app: any ViewerAppControls) {
         directory.start(app: app)
+        // The sound's timing follows the panel's refresh rate: ProMotion, or the window moved to another display.
+        for name in [NSApplication.didChangeScreenParametersNotification, NSWindow.didChangeScreenNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.displayRefreshChanged() }
+            })
+        }
     }
 
     func connectSection() -> AnyView? {
@@ -44,7 +73,7 @@ final class DarkoViewerExtension: ViewerExtension {
     }
 
     func settingsPictureSection() -> AnyView? {
-        AnyView(DarkoPictureSettings(settings: settings))
+        AnyView(DarkoPictureSettings(settings: settings, live: live))
     }
 
     func viewMenuItems() -> [NSMenuItem] {
@@ -53,24 +82,129 @@ final class DarkoViewerExtension: ViewerExtension {
 
     /// Strict Lossless against a stock Glass Act Host offers no video, so that Host sends lossless tiles only. Which
     /// Hosts are stock is remembered per address from their HELLOs; an address not seen yet is dialed as a darko
-    /// Host, and the session asks for a reconnect if it turns out stock.
+    /// Host, and if it turns out stock in Strict Lossless the session asks for one redial without video
+    /// (`onStockHostNeedsTileOnlyReconnect`, `redialWithoutVideo`).
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders {
         let known = settings.hostSpeaksDarko(host: host, port: port)
         return session.videoDecoders(base: decoders, knownStockHost: known.map { !$0 } ?? false)
     }
 
+    /// A saved Mac's Connect that the relay won (`HostDirectoryModel.connect`): its controller over the ICE path.
+    /// Every other dial is the Viewer's own `ViewerController(host:)`.
+    func makeController(for target: ViewerDialTarget) -> ViewerController? {
+        lastTarget = target
+        directory.relayDial.noteIdentity(target.identity)
+        return directory.relayDial.takeController(for: target)
+    }
+
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {
-        // Before `start()`: the engine's HELLO hook carries the mode and the sound ahead of HELLO_OK.
-        session.attach(to: controller)
         dialGeneration += 1
+        let generation = dialGeneration
         dial = (controller, host, port)
-        watchForHello(generation: dialGeneration)
+        dialFailed = false
+        // Carbon B.2: the sound's away from what the app knows (a Tailscale, MagicDNS or WAN address; an ICE or
+        // relayed path), then from every path change. Set before `attach`, which chains it.
+        controller.onPathChange = { [weak self] info in
+            self?.pathChanged(info, generation: generation)
+        }
+        // Before `start()`: the engine's HELLO hook carries the mode and the sound ahead of HELLO_OK.
+        session.attach(to: controller, away: Self.isAway(host: host, path: controller.pathInfo))
+        displayRefreshChanged()
+        // After the Viewer's own: a lost connection (the relay pre-warms again for the redial), and the display list.
+        let failed = controller.onConnectionFailed
+        controller.onConnectionFailed = { [weak self, weak controller] in
+            if let self, let controller, self.dial?.controller === controller { self.dialFailed = true }
+            failed?()
+        }
+        let pickerChanged = controller.onDisplayPickerChanged
+        controller.onDisplayPickerChanged = { [weak self] in
+            pickerChanged?()
+            self?.screens.displaysChanged()
+        }
+        // Upstream's screen-lock notice: a Host that never follows it with `LOCK_STATE` can't auto-unlock.
+        let hostNotice = controller.onHostNotice
+        controller.onHostNotice = { [weak self] code in
+            hostNotice?(code)
+            guard code == HostNotice.screenLocked || code == HostNotice.none else { return }
+            self?.autoUnlock?.screenLockNoticeArrived(locked: code == HostNotice.screenLocked)
+        }
+        live.begin(controller, host: host)
+        screens.attach(controller)
+        autoUnlock = makeAutoUnlock(controller, host: host, port: port)
+        watchForHello(generation: generation)
     }
 
     func sessionDidEnd() {
+        let failed = dialFailed
+        dialFailed = false
         dialGeneration += 1
         dial = nil
         session.detach()
+        live.end()
+        screens.sessionEnded()
+        leaseHUD.hide()
+        autoUnlock?.sessionEnded()
+        autoUnlock = nil
+        directory.relayDial.sessionEnded(failed: failed, deviceName: lastTarget?.deviceName ?? ViewerSession.computerName)
+    }
+
+    // MARK: The session's callbacks (set once; each reads the dial in progress)
+
+    private func wireSession() {
+        let session = self.session
+        session.onStockHostNeedsTileOnlyReconnect = { [weak self] in self?.redialWithoutVideo() }
+        session.onInputLeasePaused = { [weak self] _ in self?.leasePauseChanged() }
+        session.onInputLeaseResumed = { [weak self] in self?.leasePauseChanged() }
+        session.onOverviewState = { [weak self] state in self?.screens.overviewStateArrived(state) }
+        session.onOverviewThumb = { [weak self] thumbnail in self?.screens.thumbnailArrived(thumbnail) }
+        session.onWindowAaCaps = { [weak self] _ in self?.screens.displaysChanged() }
+        session.onLockState = { [weak self] state in self?.lockStateArrived(state) }
+        session.onUnlockResult = { [weak self] result in self?.autoUnlock?.unlockResultArrived(result) }
+    }
+
+    /// Carbon B.2: Tailscale, MagicDNS and any WAN or relayed path are away for the sound's jitter target.
+    static func isAway(host: String, path: PacketPathInfo) -> Bool {
+        DarkoViewerSession.isAwayPath(path) || RelayPathLabel.inferredKind(forHost: host) != .lan
+    }
+
+    private func pathChanged(_ info: PacketPathInfo, generation: Int) {
+        guard generation == dialGeneration, let dial else { return }
+        session.setAway(Self.isAway(host: dial.host, path: info))
+    }
+
+    private func displayRefreshChanged() {
+        guard dial != nil else { return }
+        session.setDisplayRefresh(Double(NSScreen.main?.maximumFramesPerSecond ?? 60))
+    }
+
+    /// "Connection paused" / "Resyncing with the Mac…" while the input lease holds input back.
+    private func leasePauseChanged() {
+        if session.inputLeasePaused, let reason = session.inputLeasePauseReason {
+            leaseHUD.show(reason)
+        } else {
+            leaseHUD.hide()
+        }
+    }
+
+    // MARK: Auto-Unlock
+
+    /// Only for a pinned dial (never trust on first use) to a Mac whose Auto-Unlock is on here.
+    private func makeAutoUnlock(_ controller: ViewerController, host: String, port: UInt16) -> MacAutoUnlock? {
+        guard let target = lastTarget, target.host == host, target.port == port, !target.fingerprint.isEmpty,
+              AutoUnlockRules.isOn(target.fingerprint, in: .standard) else { return nil }
+        let fp = HostRecordV1.canonicalFingerprint(target.fingerprint)
+        let name = directory.hosts.first { $0.fp == fp }?.name ?? HostDirectoryModel.defaultName(for: host)
+        return MacAutoUnlock(fingerprint: fp, hostName: name, darko: session, viewer: controller) { [weak self] line in
+            self?.session.onLog?(line)
+        }
+    }
+
+    private var unlockPath: AutoUnlockRules.Path {
+        dial?.controller.pathInfo.route == .relayed ? .relayed : .direct
+    }
+
+    private func lockStateArrived(_ state: DarkoLockState) {
+        autoUnlock?.lockStateArrived(state, features: session.activeFeatures, path: unlockPath)
     }
 
     // MARK: The Host's HELLO
@@ -90,8 +224,30 @@ final class DarkoViewerExtension: ViewerExtension {
         guard generation == dialGeneration, let dial else { return }
         guard session.hostCapsKnown else { return watchForHello(generation: generation) }
         settings.noteHost(host: dial.host, port: dial.port, speaksDarko: session.hostSupportsDarko)
-        if let fingerprint = dial.controller.observedHostFingerprint {
-            directory.sessionVerified(host: dial.host, port: dial.port, fingerprint: fingerprint)
+        let observed = dial.controller.observedHostFingerprint
+        if let observed {
+            directory.sessionVerified(host: dial.host, port: dial.port, fingerprint: observed)
+        }
+        autoUnlock?.sessionReady(features: session.activeFeatures, path: unlockPath, observedFingerprint: observed)
+    }
+
+    /// Carbon A.1: Strict Lossless's first dial to a Host not seen before offered video, and the Host turned out to be
+    /// stock (the session asks, at most once a dial). The address is noted stock, so the Viewer's own redial
+    /// (`onConnectionFailed`, its only redial seam) gets no video decoders from `videoDecoders`: lossless tiles only.
+    /// Once per address, so it can never loop; a live switch to Strict keeps the "Reconnect to apply" hint instead.
+    private func redialWithoutVideo() {
+        guard let dial else { return }
+        settings.noteHost(host: dial.host, port: dial.port, speaksDarko: false)
+        guard tileOnlyRedials.insert(KnownHosts.key(host: dial.host, port: dial.port)).inserted else { return }
+        session.onLog?("darko: stock Glass Act Host in Strict Lossless: reconnecting once without video")
+        let generation = dialGeneration
+        let controller = dial.controller
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                // Still that dial (the Viewer may have ended it meanwhile).
+                guard let self, self.dialGeneration == generation else { return }
+                controller.onConnectionFailed?()
+            }
         }
     }
 }
@@ -120,7 +276,7 @@ final class DarkoViewerSettings {
         let mode = (defaults.object(forKey: Key.fidelityMode) as? Int).flatMap { UInt8(exactly: $0) }
             .flatMap(FidelityMode.init(rawValue:)) ?? .default
         let params = defaults.data(forKey: Key.compressedParams)
-            .flatMap { try? JSONDecoder().decode(CompressedParams.self, from: $0) } ?? .automatic
+            .flatMap { try? JSONDecoder().decode(CompressedParams.self, from: $0) } ?? .default
         let source = (defaults.object(forKey: Key.audioSource) as? Int).flatMap { UInt8(exactly: $0) }
             .flatMap(AudioRequestSource.init(rawValue:)) ?? .followSharedContent
         // AV1 is the Viewer's own setting (Settings › Use AV1 video), offered on every dial when it is on; the
@@ -139,8 +295,8 @@ final class DarkoViewerSettings {
         }
     }
 
-    /// Compressed mode's caps. Automatic until measured presets ship (engine blueprint §4e); stored so a tuned
-    /// value survives relaunch.
+    /// Compressed mode's caps: the measured default (3.5 Mbit/s video, 1.5 Mbit/s tiles, 75 % scale) until tuned;
+    /// stored so a tuned value survives relaunch.
     var compressedParams: CompressedParams {
         get { session.compressedParams }
         set {
@@ -191,12 +347,16 @@ final class DarkoViewerSettings {
 
 // MARK: - Settings › Picture
 
-/// The rows at the end of Settings › Picture: the fidelity mode and the sound.
+/// The rows at the end of Settings › Picture: the fidelity mode, the sound, the session's path, and the Zero-VPN
+/// relay.
 struct DarkoPictureSettings: View {
     let settings: DarkoViewerSettings
+    let live: DarkoLiveConnection
 
     var body: some View {
         FidelityPicker(settings: settings)
         AudioSettingsRows(settings: settings)
+        ConnectionStatusRows(live: live, session: settings.session)
+        RelaySettingsRows()
     }
 }

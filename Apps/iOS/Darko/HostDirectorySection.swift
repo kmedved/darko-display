@@ -1,11 +1,15 @@
 // darko-display (MIT). The host directory in the app (UI blueprint §13): `CloudHostDirectory` (DarkoSync, CKSyncEngine
 // in the user's private database) in team-signed builds, which carry the iCloud entitlement and `DARKO_CLOUDKIT`;
 // `LocalHostDirectory` (this device only) in unsigned and Simulator builds. A directory entry always connects with its
-// pinned key (never trust on first use); a different key pinned on this device is "Key changed", confirmed here and
+// pinned key (never trust on first use), at each of its saved addresses in turn (LAN, Tailscale, MagicDNS: the one
+// that last worked first, `DirectoryDial`); a different key pinned on this device is "Key changed", confirmed here and
 // never re-pinned by itself, and a session verifying an address another entry holds under another key (compared by
 // `pinKey`, as the Mac Viewer) is never saved over it. Syncing starts at the first unlock and fetches on every
 // unlocked return (`fetchNow`). The connect screen's section, the cover display's list, and the confirmation alert.
+// M2: each saved Mac's Settings… (`MacSettingsSheet`: Unlock Automatically, the Zero-VPN relay for it); removing a Mac
+// deletes its saved Mac password too.
 import DarkoSync
+import DuoDerived
 import Foundation
 import GlassActSession
 import Observation
@@ -24,6 +28,9 @@ final class HostDirectoryModel {
     @ObservationIgnored private(set) var started = false
     /// A start or an iCloud look is under way (another one now would only repeat it).
     @ObservationIgnored private var syncing = false
+    /// Where Mac passwords are kept, and their switches: a removed Mac's go with it (`AutoUnlockSetting.turnOff`).
+    @ObservationIgnored var passwordVault: any MacPasswordKeeping = MacPasswordVault.shared
+    @ObservationIgnored var passwordDefaults: UserDefaults = .standard
 
     init(backend: (any HostDirectoryBackend)?, syncs: Bool = false, problem: String? = nil) {
         self.backend = backend
@@ -113,12 +120,10 @@ final class HostDirectoryModel {
 
     // MARK: Addresses
 
-    /// The address to dial: a LAN one first, then Tailscale, then MagicDNS.
+    /// The address a Connect tries first (a LAN one, then Tailscale, then MagicDNS); the dial goes on to the others
+    /// (`SessionModel.connect(to:)`, `DirectoryDial`).
     static func preferredAddress(of record: HostRecordV1) -> HostAddress? {
-        for kind in [HostAddress.Kind.lan, .tailscale, .magicDNS] {
-            if let a = record.addrs.first(where: { $0.kind == kind }) { return a }
-        }
-        return record.addrs.first
+        DirectoryDial.ordered(record.addrs, lastWorking: nil).first
     }
 
     /// The kind of a typed or discovered address: Tailscale's 100.64/10 range, a MagicDNS name, else the LAN.
@@ -186,8 +191,27 @@ final class HostDirectoryModel {
         reload()
     }
 
+    /// Removes the Mac, and its saved Mac password and Auto-Unlock switch on this device.
     func remove(_ record: HostRecordV1) {
         try? backend?.remove(fingerprint: record.fp, at: Date())
+        AutoUnlockSetting.turnOff(fingerprint: record.fp, vault: passwordVault, defaults: passwordDefaults)
+        reload()
+    }
+
+    /// The Zero-VPN relay for one Mac (`HostRecordV1.relay`, synced with it): `enabled` false turns it off for
+    /// this Mac (nil: on, the default), `url` its own signaling server (nil: this device's). No override at all
+    /// leaves the record without `relay`, as an M1 record.
+    func setRelay(for fingerprint: String, enabled: Bool?, url: String?) {
+        let fp = HostRecordV1.canonicalFingerprint(fingerprint)
+        guard let backend, var record = backend.record(fingerprint: fp) else { return }
+        var relay = record.relay ?? RelayConfig()
+        relay.enabled = enabled
+        relay.url = url
+        let new: RelayConfig? = relay.url == nil && relay.room == nil && relay.enabled == nil ? nil : relay
+        guard new != record.relay else { return }
+        record.relay = new
+        record.editedAt = HostRecordV1.quantized(Date())
+        try? backend.save(record)
         reload()
     }
 }
@@ -199,6 +223,7 @@ struct HostDirectorySection: View {
     let model: SessionModel
     @State private var renaming: HostRecordV1?
     @State private var newName = ""
+    @State private var settingsFor: HostRecordV1?
 
     var body: some View {
         let directory = model.directory
@@ -232,12 +257,13 @@ struct HostDirectorySection: View {
                         ForEach(directory.hosts, id: \.recordName) { record in
                             HostRow(record: record) { model.connect(to: record) }
                                 .contextMenu {
+                                    Button("Settings…", systemImage: "gearshape") { settingsFor = record }
                                     Button("Rename…", systemImage: "pencil") {
                                         newName = record.name
                                         renaming = record
                                     }
                                     Button("Remove from My Hosts", systemImage: "trash", role: .destructive) {
-                                        withAnimation { directory.remove(record) }
+                                        withAnimation { model.removeHost(record) }
                                     }
                                 }
                         }
@@ -252,6 +278,9 @@ struct HostDirectorySection: View {
                 if let r = renaming { directory.rename(r, to: newName) }
                 renaming = nil
             }
+        }
+        .sheet(isPresented: Binding(get: { settingsFor != nil }, set: { if !$0 { settingsFor = nil } })) {
+            if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
         }
         .accessibilityIdentifier("darko.hostDirectory")
     }
@@ -273,7 +302,8 @@ private struct HostRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(record.name).font(.headline).lineLimit(1)
                     Text(HostDirectoryModel.preferredAddress(of: record).map { address in
-                        address.port == 4433 ? address.host : "\(address.host):\(address.port)"
+                        (address.port == 4433 ? address.host : "\(address.host):\(address.port)")
+                            + (record.addrs.count > 1 ? " +\(record.addrs.count - 1)" : "")
                     } ?? "No address")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -291,7 +321,10 @@ private struct HostRow: View {
             .contentShape(.rect(cornerRadius: 22))
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+        // Not `.interactive()`: on iOS 27.2 the interactive glass's touch-down animation races the row's
+        // `.contextMenu` as it opens; SwiftUI updates the menu mid-presentation and UIKit aborts the app
+        // ("UICollectionView dataSource is not set"). The plain button keeps its own highlight.
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
         .accessibilityLabel("Connect to \(record.name)")
     }
 }

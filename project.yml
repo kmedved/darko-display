@@ -1,5 +1,7 @@
 # darko-display's Xcode project (UI blueprint §3). Generate it with `just gen` (`xcodegen generate`, XcodeGen 2.49+):
-# DarkoDisplay.xcodeproj is git-ignored and never edited by hand.
+# DarkoDisplay.xcodeproj is git-ignored and never edited by hand. `just gen` first builds
+# Packages/DarkoRelay/Binaries/DarkoICE.xcframework (`just ice`): SwiftPM validates binary targets when it resolves
+# packages, before any build phase, so a bare `xcodegen generate` on a fresh clone leaves DarkoRelay unresolvable.
 #
 # Build settings live in Config/ (xcconfig). Layering, lowest to highest precedence: Config/Project.xcconfig
 # (project level) → XcodeGen's project presets → Config/<Target>.xcconfig (target level) → XcodeGen's target
@@ -41,6 +43,10 @@ packages:
     path: Packages/DarkoAudio
   DarkoEngine:
     path: Packages/DarkoEngine
+  # The zero-VPN internet path (M2 Option B): signaling, ICE under Glass Act's QUIC, the path race. Its binary
+  # target DarkoICE.xcframework (Go/DarkoICE, git-ignored) comes from `just ice` / scripts/build-ice.sh.
+  DarkoRelay:
+    path: Packages/DarkoRelay
   # Upstream's pin (vendor/glassact/Apps/GlassActApps.xcodeproj), Mac apps only.
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
@@ -50,6 +56,15 @@ fileGroups:
   - Config
   - Licenses
   - scripts
+  - Go
+  # Server/SignalingWorker piece by piece: the folder itself would pull in node_modules (13k files).
+  - Server/SignalingWorker/src
+  - Server/SignalingWorker/test
+  - Server/SignalingWorker/README.md
+  - Server/SignalingWorker/package.json
+  - Server/SignalingWorker/tsconfig.json
+  - Server/SignalingWorker/vitest.config.ts
+  - Server/SignalingWorker/wrangler.toml
   - project.yml
   - Justfile
 
@@ -79,12 +94,20 @@ targets:
         product: Sparkle
       - package: DarkoKit
         product: DarkoCore
+      # Also linked through DarkoHostEngine; explicit so Apps/MacHost can import it.
+      - package: DarkoKit
+        product: DuoDerived
       - package: DarkoAudio
         product: DarkoAudioWire
       - package: DarkoAudio
         product: DarkoAudioHost
       - package: DarkoEngine
         product: DarkoHostEngine
+      # Per-window Aa (Apache-2.0, Darko Host only; the GlassAct glue stays in Apps/MacHost).
+      - package: SillDerived
+        product: SillWindowResize
+      - package: DarkoRelay
+        product: DarkoRelay
     preBuildScripts:
       - name: Rust AV1 library
         # The AV1 encoder's CPU half and the decoder (rust/av1, rust/quic), which the glassact package links, and
@@ -124,12 +147,17 @@ targets:
         product: DarkoCore
       - package: DarkoKit
         product: DarkoSync
+      # DisplayMap / EdgeCrossingResolver (All Screens) and MacPasswordVault (Auto-Unlock).
+      - package: DarkoKit
+        product: DuoDerived
       - package: DarkoAudio
         product: DarkoAudioWire
       - package: DarkoAudio
         product: DarkoAudioPlayout
       - package: DarkoEngine
         product: DarkoViewerEngine
+      - package: DarkoRelay
+        product: DarkoRelay
     preBuildScripts:
       - name: Rust AV1 library
         # The AV1 decoder (rust/av1) and QUIC (rust/quic), which the glassact package links.
@@ -173,6 +201,8 @@ targets:
         product: SillTextScaleUI
       - package: DarkoEngine
         product: DarkoViewerEngine
+      - package: DarkoRelay
+        product: DarkoRelay
     preBuildScripts:
       - name: Rust AV1 library
         # iphoneos / iphonesimulator → vendor/glassact/.build/rust/$(PLATFORM_NAME) (LIBRARY_SEARCH_PATHS, G8).

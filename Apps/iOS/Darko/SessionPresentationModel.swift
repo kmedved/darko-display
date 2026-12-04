@@ -1,8 +1,13 @@
 // darko-display (MIT). How the session is shown on this device right now (UI blueprint §6, §8): the layout the posture
 // gives, the picture's `PresentationMode`, the input deck's engines (DuoDerived's `TrackpadEngine` and
-// `DirectTouchEngine`, the app's `MacKeyboardEngine`, all sending through the session's `InputGate`), and what a layout
+// `DirectTouchEngine`, the app's `MacKeyboardEngine`, all sending through the session's `InputGate`; a pointer the
+// picture's touch puts down becomes the trackpad's too), and what a layout
 // change asks for (`LayoutTransition`): held input released, geometry frozen on the cover and the inner presentation
 // kept for the unfold, then a pane-sized request once the layout has settled for half a second.
+// M2: the trackpad's push past a screen's edge goes to `MultiScreenModel` (and the deck carries on from the Host's
+// answer); the input lease's pause lifts everything held here; the cover opens on a locked Mac's password field
+// (unless it is expected to unlock by itself) and keeps the place last tapped above the keyboard; the Mac's full
+// display width (HOST_DISPLAY) sizes the cover's Mac.
 import CoreGraphics
 import DarkoCore
 import DuoDerived
@@ -53,6 +58,17 @@ final class SessionPresentationModel {
         self.layout = layout ?? model.layout
         model.layout = self.layout
         model.geometryFrozen = self.layout.isCover
+        // Edge crossing (extras blueprint §3.3): the push asks the session, the Host's answer places the pointer.
+        let multiScreen = model.multiScreen
+        trackpad.onPushPastEdge = { [weak multiScreen] x, y, w, h in
+            multiScreen?.pushPastEdge(x: x, y: y, width: w, height: h) ?? false
+        }
+        let pad = trackpad
+        multiScreen.onSwitchEnded = { [weak pad] point in pad?.switchEnded(at: point) }
+        multiScreen.onCrossingSlide = { [weak self] dx, dy in self?.canvas?.crossingSlide(dx: dx, dy: dy) }
+        // The input lease paused (a stalled link, or the Mac resyncing): nothing held here survives it.
+        model.darko.onInputLeasePaused = { [weak self] _ in self?.inputLeasePaused() }
+        model.onReleaseHeldInput = { [weak self] in self?.releaseLocalInput() }
     }
 
     // MARK: Presentation
@@ -77,7 +93,7 @@ final class SessionPresentationModel {
     /// The cover's Mac screen size and the dialog spot need the canvas; nil before a picture.
     private var coverMacSize: CGSize? {
         guard let grid = model.grid else { return nil }
-        return CoverWindow.macSize(gridWidth: grid.width, gridHeight: grid.height, fullWidth: nil,
+        return CoverWindow.macSize(gridWidth: grid.width, gridHeight: grid.height, fullWidth: model.hostDisplayWidth,
                                    canvasPxPerMacPt: model.canvasPxPerMacPt)
     }
 
@@ -121,30 +137,81 @@ final class SessionPresentationModel {
         model.paneSettled(size)
     }
 
+    /// The picture's touch (or a pointer's hover or click over it) put the Mac's pointer at (x, y), canvas pixels:
+    /// the trackpad deck carries on from there (`adopt`; the Mac's own reports are stale from then), so its next
+    /// click lands where the pointer is now, not where the pad last left it. Not while the pad holds a button, drags
+    /// or is switching screens: its own pointer leads then. On the cover, the place is kept above the keyboard.
+    func picturePointerPlaced(x: Int, y: Int) {
+        lastTapMacY = CGFloat(y) / max(1, model.canvasPxPerMacPt)
+        guard !trackpad.dragging, trackpad.heldButtons.isEmpty, !trackpad.switching else { return }
+        trackpad.adopt(x: x, y: y)
+    }
+
     /// Lift everything held on the Mac: the deck's buttons and drags, the picture's touch, the band's modifiers, the
     /// canvas's keys, and whatever the session still holds.
     func releaseHeldInput() {
+        releaseLocalInput()
+        model.controller?.releaseHeldInput()
+    }
+
+    /// Everything this device's side holds: the deck, the picture's touch and gesture, the band, the canvas's keys.
+    func releaseLocalInput() {
         trackpad.releaseAll()
         touch.releaseAll()
         keyboard.releaseAll()
         canvas?.releaseHeldInput()
-        model.controller?.releaseHeldInput()
+    }
+
+    /// The input lease paused (DarkoEngine: no fresh lease, or the Mac's generation changed): the deck, the band's
+    /// modifiers and the picture's gesture let go at once (the session lifts the Mac's side). Nothing is replayed.
+    func inputLeasePaused() {
+        releaseLocalInput()
     }
 
     // MARK: The cover
 
-    func coverGeometryChanged(_ g: CoverGeometry) {
-        let first = coverGeometry.display == .zero
-        coverGeometry = g
-        if first { coverHome() } else { clampCover() }
+    /// The Mac y (points) last tapped on the picture: kept above the keyboard when it comes up on the cover.
+    @ObservationIgnored private var lastTapMacY: CGFloat?
+
+    /// The cover opens on the Mac's password field: its screen is locked (HOST_NOTICE or LOCK_STATE) and it isn't
+    /// expected to unlock by itself (Auto-Unlock).
+    var coverOpensOnPassword: Bool {
+        model.macScreenLocked && !(model.autoUnlock?.autoUnlockExpected ?? false)
     }
 
-    /// Back to the dialog spot (on appearing, on each return, on choosing Vertical).
+    func coverGeometryChanged(_ g: CoverGeometry) {
+        let first = coverGeometry.display == .zero
+        let old = coverGeometry.keyboardTop
+        coverGeometry = g
+        if first { return coverHome() }
+        // The keyboard came up (or grew): the password field rests on it, or the place last tapped stays above it.
+        if let top = g.keyboardTop, old.map({ top < $0 }) ?? true, coverMode == .vertical, let mac = coverMacSize {
+            if coverOpensOnPassword {
+                coverOrigin = CoverWindow.passwordSpot(mac: mac, display: g.display, touchable: g.touchable,
+                                                       keyboardTop: top)
+            } else if let tapY = lastTapMacY {
+                coverOrigin = CoverWindow.keepVisible(coverOrigin, tapY: tapY, keyboardTop: top)
+            }
+        }
+        clampCover()
+    }
+
+    /// Back to the dialog spot (on appearing, on each return, on choosing Vertical), or a locked Mac's password field.
     func coverHome() {
         guard let mac = coverMacSize, coverGeometry.display != .zero else { return }
-        coverOrigin = CoverWindow.dialogSpot(mac: mac, display: coverGeometry.display,
-                                             touchable: coverGeometry.touchable)
+        let g = coverGeometry
+        coverOrigin = coverOpensOnPassword
+            ? CoverWindow.passwordSpot(mac: mac, display: g.display, touchable: g.touchable, keyboardTop: g.keyboardTop)
+            : CoverWindow.dialogSpot(mac: mac, display: g.display, touchable: g.touchable)
         if coverMode == .vertical { clampCover() }
+    }
+
+    /// The Mac locked or unlocked while on the cover: a locked one opens on its password field with the keyboard up
+    /// (unless it unlocks by itself).
+    func macLockChanged() {
+        guard layout.isCover else { return }
+        coverHome()
+        if coverOpensOnPassword, !typing { setTyping(true) }
     }
 
     /// The canvas moved the cover's picture.
@@ -163,5 +230,11 @@ final class SessionPresentationModel {
     func setTyping(_ on: Bool) {
         typing = on
         canvas?.setSoftwareKeyboard(on)
+    }
+
+    /// The keyboard went down by itself (the KeyBar's Hide Keyboard, a hardware keyboard attached): the Keyboard
+    /// toggles follow (Carbon B.5).
+    func softwareKeyboardHidden() {
+        if typing { typing = false }
     }
 }

@@ -7,6 +7,9 @@
 // lock-gated); `-DarkoNoLock` (DEBUG) bypasses the lock for UI tests; an app-hosted unit test run gets an empty
 // window (the tests build their own views); the Session menu adds nothing new but keeps upstream's ⌃⌘ shortcuts;
 // under `DARKO_CLOUDKIT` the app registers for remote notifications at launch (CKSyncEngine's pushes).
+// M2: a DEBUG launch fake (`LaunchFakes`: `--darko-fake-displays`, `--darko-fake-locked-stays`,
+// `--darko-fake-window-min`) shows the session screen with no connection; the lock going off (turned off, or the
+// passcode gone) deletes every saved Mac password (`AppLock.onDisabled`).
 import DuoDerived
 import GlassActSession
 import SillPosture
@@ -70,6 +73,11 @@ final class WindowState {
         // Per window: each window's `RootRouter` feeds this lock to its own session (no process-wide AppAccess, which
         // the iOS app never reads and two iPad windows would overwrite).
         lock = AppLock(defaults: .standard, authenticator: LocalDeviceAuthenticator(), bypass: bypass)
+        // Saved Mac passwords are only ever read with the lock's context: when the lock goes off, however it goes
+        // (the Security switch, or the device's passcode removed), they all go with it.
+        lock.onDisabled = { [model] in
+            AutoUnlockSetting.appLockTurnedOff(vault: model.vault, defaults: model.settingsDefaults)
+        }
     }
 }
 
@@ -85,13 +93,23 @@ struct SessionWindow: View {
 
     var body: some View {
         let model = state.model
-        RootRouter(model: model, presentation: state.presentation, lock: state.lock)
+        RootRouter(model: model, presentation: state.presentation, lock: state.lock,
+                   canvasOverride: Self.canvasOverride)
             .layoutHarness()
             .readsDuoPosture()
             .focusedSceneValue(\.sessionModel, model)
             .background(SceneTitle(title: model.phase == .inSession ? model.sessionName : nil))
             .onChange(of: scenePhase) { old, new in scenePhaseChanged(from: old, to: new) }
             .onDisappear { model.windowClosed() }
+    }
+
+    /// A DEBUG launch fake's session screen, with no connection (nil otherwise).
+    private static var canvasOverride: CGSize? {
+        #if DEBUG
+        LaunchFakes.canvasOverride
+        #else
+        nil
+        #endif
     }
 
     /// The lock hears every phase first (it may lock on a return), then the session (which never redials behind it).

@@ -1,0 +1,61 @@
+{
+  "generator" : "DarkoRelayTests.RelaySignerVectorTests",
+  "vectors" : [
+    {
+      "der" : "MEQCIFmCkW0pEvE9xRmps1N81Beoahl69uZDohSRwRLni2hgAiByuJ71CyGKLpNOEcb0kW+xjfMyPI+r4jbMLYdBvypGgg==",
+      "fingerprint" : "b1eb29519fddbeb9650f6bd934a8c8cd0ec9abaf92da9d7ecffcfe19bfa1dc2f",
+      "message" : "darko-display.relay.v1|auth|host|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|n7Si86xjB+hWHiDdQfO87N+ndUWAS1rR+p+turI1pfs=|1764763200000",
+      "name" : "SecIdentity (QUICIdentity.loadOrCreate) host hello",
+      "pub" : "BIpBPBDU3eMxpqJBVQplGDp3YmalVb1skj9seilnnb0EJrCe8Myi2eEjtS7KsycS1Rdb/tnw4651yCl69kVlb28=",
+      "room" : "ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474"
+    },
+    {
+      "der" : "MEUCIQDTLnKjEM44x6l457h+YQTyIqFVT8CruRhAbsttdqHSFQIgaEqG4WwRQqeZwE1h/ntFp7NtbuEgLVR7ymFsV8kAg5k=",
+      "fingerprint" : "b781005c8c969a7a53b5ac73c9be7e8f0d4a9f526d1097f8110a96714038909d",
+      "message" : "darko-display.relay.v1|auth|viewer|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|uRyTTrH/NMRtJ2nwzZFwAUpCap9O4lZHBeCN3CFjsdE=|1764763200000",
+      "name" : "SecKeyCreateSignature viewer hello",
+      "pub" : "BCO5lBEdV/S0xQzTcpCBFDSKorzZfYSt2y4MbJP1Mg0hO4Xu9FgJgCZdp4cQ9jES65g2Ytx2UX5eSeUc/QNLFck=",
+      "room" : "06f11f455fcbd8ee89e48cafcb01dff812c45a7545078e5f8dcd52f8bf9ff430"
+    },
+    {
+      "der" : "MEUCIQCAgq7qEGdnn/Q4D/xBJzgMW4UKIuZC0vRHkOxPllr33wIgQwYZ8TrnKfhzlyF4d7xjLot8648HQO5Lfgs/TIeMkOI=",
+      "fingerprint" : "b781005c8c969a7a53b5ac73c9be7e8f0d4a9f526d1097f8110a96714038909d",
+      "message" : "darko-display.relay.v1|auth|viewer|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|VXdfaa2pIysflNQx4tSUsTqJ3WTOEpF4Lz8M04sZI4A=|1764763200001",
+      "name" : "r has a leading 0x00",
+      "pub" : "BCO5lBEdV/S0xQzTcpCBFDSKorzZfYSt2y4MbJP1Mg0hO4Xu9FgJgCZdp4cQ9jES65g2Ytx2UX5eSeUc/QNLFck=",
+      "room" : "06f11f455fcbd8ee89e48cafcb01dff812c45a7545078e5f8dcd52f8bf9ff430"
+    },
+    {
+      "der" : "MEUCIArxankbRlDmeFhwELSzC85tWt/hECbhJJwU601lvnCtAiEAwvjLzPURjd+dWOfpOgoqbUJcDk7OTdAh1GtOiqr5PtM=",
+      "fingerprint" : "b1eb29519fddbeb9650f6bd934a8c8cd0ec9abaf92da9d7ecffcfe19bfa1dc2f",
+      "message" : "darko-display.relay.v1|auth|host|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|74ZIWc/OSuOtXp1I6fkzSkdtt6DhyAA+c6D9j5ZeNE8=|1764763200002",
+      "name" : "s has a leading 0x00",
+      "pub" : "BIpBPBDU3eMxpqJBVQplGDp3YmalVb1skj9seilnnb0EJrCe8Myi2eEjtS7KsycS1Rdb/tnw4651yCl69kVlb28=",
+      "room" : "ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474"
+    },
+    {
+      "der" : "MEYCIQDyTlxVgNx0NKS7zuuNgtwzuxun4Ac0dVmzVL1dKcwotwIhANex1b1Lzv4fAlg6BRZ+7sEv7LQMYuT0AucJbJFKX1cI",
+      "fingerprint" : "80660743b8390a4bf98f4494fdeeead79852636064c8e1911ece2b77867018c2",
+      "message" : "darko-display.relay.v1|auth|viewer|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|FS6PkH/0Vk2PyOrR+N5Ai6sovHNFn5C1Kx1ii7iOYMc=|1764763200006",
+      "name" : "r and s both have a leading 0x00",
+      "pub" : "BBj6P0BK7KOInzkzthvl0C4ftcPNFh9nW8zKAZso4R1KIzNMpCohU+2vw3zrgtjhDNOa6VvT/MzJ/n5oN9E3LRc=",
+      "room" : "52391143844f9df973238493a8a626b1d631353148e8f4ca58ce329d929eda51"
+    },
+    {
+      "der" : "MEQCHy/bLH6o+wgipWucD4PLjWD00B+V55fXQQzwgnO+SgkCIQCav8vsTzU8hVHekRmojVnfpy7uT7T9kjzC2CyNQtI9JQ==",
+      "fingerprint" : "80660743b8390a4bf98f4494fdeeead79852636064c8e1911ece2b77867018c2",
+      "message" : "darko-display.relay.v1|auth|viewer|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|Q43zaYJUNDFPZuDk54ORGQDf9SXl9KK6KTb2w9lcEts=|1764763200122",
+      "name" : "r encodes in 31 bytes or fewer",
+      "pub" : "BBj6P0BK7KOInzkzthvl0C4ftcPNFh9nW8zKAZso4R1KIzNMpCohU+2vw3zrgtjhDNOa6VvT/MzJ/n5oN9E3LRc=",
+      "room" : "52391143844f9df973238493a8a626b1d631353148e8f4ca58ce329d929eda51"
+    },
+    {
+      "der" : "MEQCIQCGzmw/58p+GY0qFj5XN1zqUr8Fc9/AYTf4e4FnrkPZRQIfJJM+HQ4dB7QkknjGrdZh6MMSRQuBTB2ykk08M2S12g==",
+      "fingerprint" : "80660743b8390a4bf98f4494fdeeead79852636064c8e1911ece2b77867018c2",
+      "message" : "darko-display.relay.v1|auth|viewer|ce560098182a29aa8c19315f49a116ff2175477a0b957b6cede72e8eb7921474|abVCNdsiKguufTdt/0SZN7BmMH6ewziFeQ83aIbd8Ag=|1764763200283",
+      "name" : "s encodes in 31 bytes or fewer",
+      "pub" : "BBj6P0BK7KOInzkzthvl0C4ftcPNFh9nW8zKAZso4R1KIzNMpCohU+2vw3zrgtjhDNOa6VvT/MzJ/n5oN9E3LRc=",
+      "room" : "52391143844f9df973238493a8a626b1d631353148e8f4ca58ce329d929eda51"
+    }
+  ]
+}

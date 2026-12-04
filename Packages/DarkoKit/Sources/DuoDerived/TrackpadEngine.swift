@@ -1,6 +1,7 @@
 // Adapted from Duo Desktop app/DuoDesktop/Trackpad.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes: `@MainActor` for Swift 6 (Duo documents it as "Main thread"); public API; behaviour
-// unchanged.
+// darko-display changes: `@MainActor` for Swift 6 (Duo documents it as "Main thread"); public API; the Host's
+// pointer is followed whenever the pad is idle (Duo stops at the first touch), and `adopt` takes the pointer from a
+// touch or pointer on the picture, with an injected clock for the echo window.
 import CoreGraphics
 import Foundation
 
@@ -36,10 +37,29 @@ public final class TrackpadEngine {
     public private(set) var heldButtons: Set<Int> = []
     private var lastPress: (time: TimeInterval, count: Int, button: Int, x: Int, y: Int)?
     private var scrollRemainder = CGPoint.zero
-    /// The pad has been used: the Host's pointer reports no longer move the local pointer.
+    /// The pad has been used.
     public private(set) var touchedYet = false
 
-    public init(sink: any InputSink) { self.sink = sink }
+    /// How long after this device last placed the pointer (a pad move, click or drag, or `adopt`) the Host's reports
+    /// are taken as stale echoes of it and ignored. The picture draws its own pointer for as long (`CanvasView`).
+    public static let hostEchoWindow: TimeInterval = 1.0
+    /// When this device last placed the pointer (`now`'s clock).
+    private var localPointerAt: TimeInterval?
+    private let now: () -> TimeInterval
+
+    /// `now`: a monotonic clock in seconds (tests pass their own).
+    public init(sink: any InputSink, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.sink = sink
+        self.now = now
+    }
+
+    /// This device placed the pointer within `hostEchoWindow`: it leads, and the Host's reports may be stale.
+    public var localCursorActive: Bool {
+        guard let localPointerAt else { return false }
+        return now() - localPointerAt < Self.hostEchoWindow
+    }
+
+    private func placedLocally() { localPointerAt = now() }
 
     public var pixel: (Int, Int) { (Int(x.rounded(.down)), Int(y.rounded(.down))) }
 
@@ -55,10 +75,12 @@ public final class TrackpadEngine {
         clamp()
     }
 
-    /// The Host's pointer (CURSOR_POS): adopted until the pad is first used, so the pad starts where the Mac's
-    /// pointer is.
+    /// The Host's pointer (CURSOR_POS): followed whenever the pad isn't leading, so the pad carries on from wherever
+    /// the Mac's own mouse or trackpad left it, before or after the pad was used. Ignored while this device placed the
+    /// pointer within `hostEchoWindow` (the report is an echo of an older place), while a drag or a held button
+    /// leads, and during a screen switch (`switchEnded` places it).
     public func hostPointer(x hx: Int, y hy: Int) {
-        guard !touchedYet else { return }
+        guard !localCursorActive, !dragging, heldButtons.isEmpty, !switching else { return }
         x = Double(hx)
         y = Double(hy)
         clamp()
@@ -95,12 +117,19 @@ public final class TrackpadEngine {
         for up in ups { sink.sendInput(kind: InputKind.buttonUp, x: p.0, y: p.1, a: up.count, b: up.button) }
     }
 
-    /// The pointer was put here another way (touch on the picture): the pad carries on from it.
-    public func adopt(x px: Int, y py: Int) {
+    /// The pointer was put here another way (a touch on the picture, a pointer's hover or click), canvas pixels: the
+    /// pad carries on from it, used before or not. Nothing is sent, and no pad gesture runs across the jump: the last
+    /// tap no longer counts toward a double click or a tap-and-hold drag. The Host's older reports are now stale.
+    public func adopt(x px: CGFloat, y py: CGFloat) {
+        guard px.isFinite, py.isFinite else { return }
         x = Double(px)
         y = Double(py)
         clamp()
+        lastTap = nil
+        placedLocally()
     }
+
+    public func adopt(x px: Int, y py: Int) { adopt(x: CGFloat(px), y: CGFloat(py)) }
 
     public static func gain(speed: Double) -> Double {
         let t = min(1, max(0, speed / fastSpeed))
@@ -115,6 +144,7 @@ public final class TrackpadEngine {
         if scrollHeld { return scroll(dx: dx, dy: dy) }
         // Moves pause while the Mac switches screens after an edge crossing.
         if switching { return }
+        placedLocally()
         let speed = dt > 0 ? hypot(dx, dy) / dt : 0
         let g = Self.gain(speed: speed) * Double(canvasWidth) / Double(max(1, fullWidth))
         x += dx * g
@@ -143,6 +173,7 @@ public final class TrackpadEngine {
             count = last.count % 3 + 1
         }
         lastTap = (padPoint, time, count, button)
+        placedLocally()
         let p = pixel
         let sink = sink
         modifierWrap {
@@ -163,6 +194,7 @@ public final class TrackpadEngine {
         touchedYet = true
         dragging = true
         lastTap = nil
+        placedLocally()
         // The Left click button already holds the Mac's button down: nothing more to press.
         guard !heldButtons.contains(0) else { return }
         let p = pixel
@@ -192,6 +224,7 @@ public final class TrackpadEngine {
         guard !heldButtons.contains(button) else { return }
         touchedYet = true
         heldButtons.insert(button)
+        placedLocally()
         let p = pixel
         var count = 1
         if let last = lastPress, last.button == button, time - last.time <= Self.buttonMultiClickInterval,

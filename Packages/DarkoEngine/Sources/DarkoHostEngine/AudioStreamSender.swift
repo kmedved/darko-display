@@ -7,19 +7,37 @@ public import DarkoAudioWire
 public import GlassActTransport
 import os
 
-/// What the Host needs of a connection's darko stream: QUICTransport, or a stand-in in tests.
+/// What the Host needs of a connection's two darko lanes: QUICTransport, or a stand-in in tests.
+///
+/// - The darko stream (`0xDA`, control priority): audio only. `AUDIO_FORMAT` goes reliably (`sendDarkoStream(_:)`),
+///   `AUDIO_PACKETS` through the backlog cap (`sendDarkoStream(_:maxUnsentBytes:)`), so a stalled wireless link sheds
+///   fresh packets instead of queueing seconds of stale sound ahead of everything else.
+/// - The bulk stream (`0xDB`, bulk priority): `OVERVIEW_THUMB` chunks only (`DarkoStreamBulkPacer`), never on `0xDA`.
 public protocol DarkoStreamTransport: AnyObject, Sendable {
-    /// Bytes onto the stream (opened lazily, `0xDA` preamble written once). Any thread.
+    /// Bytes onto the darko stream (opened lazily, `0xDA` preamble written once). Any thread.
     func sendDarkoStream(_ data: Data)
+    /// `data` onto the darko stream unless its backlog is already past `maxUnsentBytes`: then it is dropped whole
+    /// and the result is false. `data` must be whole messages. Any thread.
+    @discardableResult
+    func sendDarkoStream(_ data: Data, maxUnsentBytes: Int) -> Bool
     /// What to call when the stream ends mid-session (the next `sendDarkoStream` reopens it). Set on the
     /// transport's own queue, where it fires, so it is safe once the transport runs. Any thread.
     func setOnDarkoStreamReset(_ handler: @escaping @Sendable () -> Void)
+    /// Bytes onto the bulk stream (opened lazily at bulk priority, `0xDB` preamble written once). Any thread.
+    func sendDarkoBulkStream(_ data: Data)
+    /// As `setOnDarkoStreamReset`, for the bulk stream.
+    func setOnDarkoBulkStreamReset(_ handler: @escaping @Sendable () -> Void)
+    /// What the connection's packet path is now (a relayed path gets the conservative ceilings). Any thread.
+    var pathInfo: PacketPathInfo { get }
 }
 
 extension QUICTransport: DarkoStreamTransport {}
 
 /// The Host's `AudioPacketSink`: each whole TLV the audio pipeline frames (`AUDIO_FORMAT`, `AUDIO_PACKETS`, by
-/// `AudioStreamFraming`) goes onto the darko stream as it is, in order.
+/// `AudioStreamFraming`) goes onto the darko stream as it is, in order. `AUDIO_FORMAT` always goes (the decoder
+/// can't start without it); `AUDIO_PACKETS` is dropped whole while the stream's backlog is past the cap
+/// (`QUICTransport.defaultDarkoAudioMaxUnsentBytes`, about a second of sound): the Viewer conceals a gap, which is
+/// better than sound heard seconds behind the picture (Carbon B.3).
 ///
 /// After the stream is reopened (`streamDidReset`) the Viewer's deframer starts empty, so the latest
 /// `AUDIO_FORMAT` is sent again ahead of the next packets (blueprint §3: "after a reopen, re-send the current
@@ -40,6 +58,8 @@ public final class AudioStreamSender: AudioPacketSink, @unchecked Sendable {   /
         public var streamResets = 0
         /// Sends dropped after `close()`.
         public var droppedAfterClose = 0
+        /// `AUDIO_PACKETS` dropped because the stream's backlog was past the cap (a stalled link).
+        public var packetsDroppedForBacklog = 0
     }
 
     private struct State {
@@ -50,17 +70,35 @@ public final class AudioStreamSender: AudioPacketSink, @unchecked Sendable {   /
         var counters = Counters()
     }
 
-    private let transmit: @Sendable (Data) -> Void
+    /// Where a TLV goes: `droppable` for `AUDIO_PACKETS` (true: it went; false: shed for the backlog).
+    private let transmit: @Sendable (_ data: Data, _ droppable: Bool) -> Bool
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
 
-    /// `send`: where the bytes go (the darko stream). For tests, a closure that keeps them.
+    /// `send`: where the bytes go (the darko stream), every message whole and never shed. For tests, a closure that
+    /// keeps them.
     public init(send: @escaping @Sendable (Data) -> Void) {
-        transmit = send
+        transmit = { data, _ in
+            send(data)
+            return true
+        }
     }
 
-    /// Onto `stream`'s darko stream (held weakly: the connection owns the transport).
-    public convenience init(stream: any DarkoStreamTransport) {
-        self.init { [weak stream] data in stream?.sendDarkoStream(data) }
+    /// `send`: where a message goes. `droppable` is true for `AUDIO_PACKETS`, which the closure may shed (returning
+    /// false); `AUDIO_FORMAT` must always go.
+    public init(transmit: @escaping @Sendable (_ data: Data, _ droppable: Bool) -> Bool) {
+        self.transmit = transmit
+    }
+
+    /// Onto `stream`'s darko stream (held weakly: the connection owns the transport): `AUDIO_FORMAT` reliably,
+    /// `AUDIO_PACKETS` shed while the stream's backlog is past `maxUnsentBytes`.
+    public convenience init(stream: any DarkoStreamTransport,
+                            maxUnsentBytes: Int = QUICTransport.defaultDarkoAudioMaxUnsentBytes) {
+        self.init(transmit: { [weak stream] data, droppable in
+            guard let stream else { return false }
+            if droppable { return stream.sendDarkoStream(data, maxUnsentBytes: maxUnsentBytes) }
+            stream.sendDarkoStream(data)
+            return true
+        })
     }
 
     // MARK: AudioPacketSink
@@ -88,9 +126,13 @@ public final class AudioStreamSender: AudioPacketSink, @unchecked Sendable {   /
     }
 
     private func emit(_ bytes: Data, _ s: inout State) {
+        let droppable = bytes.first != AudioStreamMessage.typeFormat
+        guard transmit(bytes, droppable) else {
+            s.counters.packetsDroppedForBacklog += 1
+            return
+        }
         s.counters.messagesSent += 1
         s.counters.bytesSent += bytes.count
-        transmit(bytes)
     }
 
     // MARK: The stream

@@ -1,0 +1,2 @@
+# `go build ./cmd/turnd` run in this directory
+/turnd

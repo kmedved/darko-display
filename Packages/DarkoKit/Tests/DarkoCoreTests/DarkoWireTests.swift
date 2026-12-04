@@ -50,6 +50,17 @@ struct DarkoWireTests {
         #expect(hybrid.encodeBody() == [0x02, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00])
     }
 
+    /// `CompressedParams.default` travels as is; explicit 0 (automatic) and 100 (native) survive the round trip.
+    @Test func fidelitySetCarriesDefaultAndExplicitValues() {
+        let d = DarkoExtMessage.fidelitySet(DarkoFidelitySet(mode: .compressed, params: .default))
+        #expect(d.encodeBody() == [0x02, 0x02, 0xAC, 0x0D, 0x00, 0x00, 0xDC, 0x05, 0x00, 0x00, 0x4B, 0x01])
+        #expect(DarkoExtMessage.decode(body: d.encodeBody()) == d)
+        let explicit = DarkoExtMessage.fidelitySet(DarkoFidelitySet(
+            mode: .compressed, params: CompressedParams(maxVideoKbps: 0, maxTileKbps: 0, captureScalePct: 100)))
+        #expect(explicit.encodeBody() == [0x02, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0x64, 0x00])
+        #expect(DarkoExtMessage.decode(body: explicit.encodeBody()) == explicit)
+    }
+
     @Test func fidelityStateBytes() {
         let exact = DarkoExtMessage.fidelityState(FidelityState(mode: .strictLossless, status: .applied, exact: true,
                                                                 captureWidth: 5120, captureHeight: 2880))
@@ -113,7 +124,9 @@ struct DarkoWireTests {
         let decoded = DarkoExtMessage.decode(body: [0x7E, 0x01, 0x02])
         #expect(decoded == .unknown(sub: 0x7E, body: [0x01, 0x02]))
         #expect(decoded?.encodeBody() == [0x7E, 0x01, 0x02])
-        #expect(DarkoExtMessage.decode(body: [0x20]) == .unknown(sub: 0x20, body: []))
+        // 0x20 is LOCK_STATE since M2 (an empty one is malformed); 0x23 is still unclaimed.
+        #expect(DarkoExtMessage.decode(body: [0x20]) == nil)
+        #expect(DarkoExtMessage.decode(body: [0x23]) == .unknown(sub: 0x23, body: []))
         #expect(DarkoExtMessage.decode(body: [0xFF, 9]) == .unknown(sub: 0xFF, body: [9]))
         #expect(DarkoWire.decodeControlTLV([0xDA, 0x02, 0x80, 0x05]) == .unknown(sub: 0x80, body: [0x05]))
     }

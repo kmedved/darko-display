@@ -3,6 +3,7 @@ import GlassActWire
 import GlassActCore
 import GlassActTransport
 import DarkoAudioWire
+import DarkoCore
 import DarkoHostEngine
 import DarkoViewerEngine
 
@@ -248,16 +249,25 @@ final class DarkoPair: @unchecked Sendable {
 
 // MARK: - Stand-ins for the transport and the output
 
-/// The darko stream, kept.
+/// The darko stream (`0xDA`) and the bulk stream (`0xDB`), kept apart. Droppable sends see a fake backlog
+/// (`backlogFull`); the packet path is settable.
 final class TestDarkoStream: DarkoStreamTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [Data] = []
+    private var bulkChunks: [Data] = []
+    private var droppedChunks = 0
     private var onReset: @Sendable () -> Void = {}
+    private var onBulkReset: @Sendable () -> Void = {}
+    private var path = PacketPathInfo.directUDP
+    private var full = false
     /// Where the bytes go too (the Viewer's end of the stream). Set before anything is sent.
     let forward: (@Sendable (Data) -> Void)?
+    /// Where the bulk stream's bytes go too.
+    let bulkForward: (@Sendable (Data) -> Void)?
 
-    init(forward: (@Sendable (Data) -> Void)? = nil) {
+    init(forward: (@Sendable (Data) -> Void)? = nil, bulkForward: (@Sendable (Data) -> Void)? = nil) {
         self.forward = forward
+        self.bulkForward = bulkForward
     }
 
     func sendDarkoStream(_ data: Data) {
@@ -267,10 +277,64 @@ final class TestDarkoStream: DarkoStreamTransport, @unchecked Sendable {
         forward?(data)
     }
 
+    @discardableResult
+    func sendDarkoStream(_ data: Data, maxUnsentBytes: Int) -> Bool {
+        lock.lock()
+        if full {
+            droppedChunks += 1
+            lock.unlock()
+            return false
+        }
+        chunks.append(data)
+        lock.unlock()
+        forward?(data)
+        return true
+    }
+
     func setOnDarkoStreamReset(_ handler: @escaping @Sendable () -> Void) {
         lock.lock()
         onReset = handler
         lock.unlock()
+    }
+
+    func sendDarkoBulkStream(_ data: Data) {
+        lock.lock()
+        bulkChunks.append(data)
+        lock.unlock()
+        bulkForward?(data)
+    }
+
+    func setOnDarkoBulkStreamReset(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        onBulkReset = handler
+        lock.unlock()
+    }
+
+    var pathInfo: PacketPathInfo {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return path
+        }
+        set {
+            lock.lock()
+            path = newValue
+            lock.unlock()
+        }
+    }
+
+    /// The stream's backlog is past every cap: droppable sends are refused.
+    var backlogFull: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return full
+        }
+        set {
+            lock.lock()
+            full = newValue
+            lock.unlock()
+        }
     }
 
     /// The stream broke (as `QUICTransport` reports it).
@@ -281,10 +345,31 @@ final class TestDarkoStream: DarkoStreamTransport, @unchecked Sendable {
         handler()
     }
 
+    /// The bulk stream broke.
+    func resetBulk() {
+        lock.lock()
+        let handler = onBulkReset
+        lock.unlock()
+        handler()
+    }
+
     var sent: [Data] {
         lock.lock()
         defer { lock.unlock() }
         return chunks
+    }
+
+    var bulkSent: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bulkChunks
+    }
+
+    /// Droppable sends refused for the backlog.
+    var dropped: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return droppedChunks
     }
 
     /// Everything sent, deframed.
@@ -299,15 +384,32 @@ final class TestDarkoStream: DarkoStreamTransport, @unchecked Sendable {
         }
         return out
     }
+
+    /// The bulk stream's `OVERVIEW_THUMB` chunks, deframed.
+    var thumbChunks: [OverviewThumbChunk] {
+        var deframer = DarkoStreamDeframer()
+        var out: [OverviewThumbChunk] = []
+        for chunk in bulkSent {
+            deframer.append(chunk)
+            while let (type, body) = deframer.next() {
+                if type == DarkoStreamType.overviewThumb.rawValue, let c = OverviewThumbChunk.decode(body: body) {
+                    out.append(c)
+                }
+            }
+        }
+        return out
+    }
 }
 
 /// The Viewer's output, recording what it is given.
 final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
     enum Event: Equatable {
         case started, ended, muted(Bool), foreground(Bool), picture(Int), message(AudioStreamMessage)
+        case away(Bool), refresh(Double), streamFPS(Int), rtt(Int?)
     }
     private let lock = NSLock()
     private var log: [Event] = []
+    private var startedAway: [Bool] = []
 
     private func add(_ e: Event) {
         lock.lock()
@@ -321,14 +423,30 @@ final class RecordingPlayback: DarkoAudioPlayback, @unchecked Sendable {
         return log
     }
 
+    /// `away` of each `sessionStarted`.
+    var startsAway: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return startedAway
+    }
+
     var messages: [AudioStreamMessage] {
         events.compactMap { if case .message(let m) = $0 { m } else { nil } }
     }
 
-    func sessionStarted(away: Bool) { add(.started) }
+    func sessionStarted(away: Bool) {
+        lock.lock()
+        startedAway.append(away)
+        lock.unlock()
+        add(.started)
+    }
     func sessionEnded() { add(.ended) }
     func setMuted(_ on: Bool) { add(.muted(on)) }
     func setSceneForeground(_ on: Bool) { add(.foreground(on)) }
+    func setAway(_ on: Bool) { add(.away(on)) }
+    func setRefresh(_ seconds: Double) { add(.refresh(seconds)) }
+    func setStreamFPS(_ fps: Int) { add(.streamFPS(fps)) }
+    func rtt(median ms: Int?) { add(.rtt(ms)) }
     func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) { add(.picture(captureTimestampsUS.count)) }
     func receive(_ message: AudioStreamMessage, arrivalUS: UInt64?) { add(.message(message)) }
 }

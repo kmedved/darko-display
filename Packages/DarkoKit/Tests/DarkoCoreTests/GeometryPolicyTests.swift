@@ -182,6 +182,36 @@ struct GeometryPolicyTests {
                 == .coverDialog(origin: spot, vertical: true))
     }
 
+    @Test func edgeCrossingOnlyOnAPhysicalDisplayOffTheCover() {
+        let physical = SourceSelection.display(.physical(displayID: 2, sizing: .scaleToFit))
+        let native = SourceSelection.display(.physical(displayID: nil, sizing: .native))
+        for layout in [ClientLayout.pad, .phonePortrait, .duoFlatPortrait, .duoBook(fold: .zero)] {
+            #expect(SourceViewRules.edgeCrossingAvailable(source: physical, layout: layout))
+            #expect(SourceViewRules.edgeCrossingAvailable(source: native, layout: layout))
+            #expect(!SourceViewRules.edgeCrossingAvailable(source: .display(.fitted(aa: 1)), layout: layout))
+            #expect(!SourceViewRules.edgeCrossingAvailable(source: .window(id: 7), layout: layout))
+            #expect(!SourceViewRules.edgeCrossingAvailable(source: .window(id: nil), layout: layout))
+        }
+        #expect(!SourceViewRules.edgeCrossingAvailable(source: physical, layout: .duoCover))
+    }
+
+    @Test func aaWithPerWindowAa() {
+        func aa(_ s: SourceSelection, vd: Bool, win: Bool) -> Bool {
+            SourceViewRules.aaEnabled(source: s, hostSupportsVirtualDisplay: vd, hostSupportsWindowAa: win)
+        }
+        let fitted = SourceSelection.display(.fitted(aa: 0.75))
+        #expect(aa(fitted, vd: true, win: false))
+        #expect(!aa(fitted, vd: false, win: true)) // window Aa doesn't make a virtual display
+        #expect(aa(.window(id: 42), vd: false, win: true))
+        #expect(!aa(.window(id: 42), vd: true, win: false))
+        #expect(!aa(.window(id: nil), vd: true, win: true)) // still picking: nothing to size
+        let physical = SourceSelection.display(.physical(displayID: nil, sizing: .scaleToFit))
+        #expect(!aa(physical, vd: true, win: true))
+        // The two-argument form is unchanged.
+        #expect(SourceViewRules.aaEnabled(source: fitted, hostSupportsVirtualDisplay: true))
+        #expect(!SourceViewRules.aaEnabled(source: .window(id: 42), hostSupportsVirtualDisplay: true))
+    }
+
     @Test func sourceSelectionIsCodable() throws {
         for s in Self.sources {
             let data = try JSONEncoderBox.encode(s)

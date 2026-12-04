@@ -1,0 +1,7 @@
+module DarkoICEC {
+    header "darko_ice.h"
+    link "resolv"
+    link framework "Security"
+    link framework "CoreFoundation"
+    export *
+}

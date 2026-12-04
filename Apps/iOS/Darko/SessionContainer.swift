@@ -12,6 +12,11 @@
 //                                 geometry frozen
 //
 // Every interactive part carries a frame probe (`darkoProbe`), which the app-hosted layout tests read.
+//
+// M2: the picture pane's size in each layout is one pure function (`pictureSlotSize`), which the connect screen's
+// estimate shares, so the handshake asks for the size the session shows (Carbon A.3); over the session, the input
+// lease's "Connection paused", Auto-Unlock's notice and Per-Window Aa's minimum-size line; All Screens as a sheet; a
+// Mac that locks while on the cover opens on its password field.
 import DarkoCore
 import DuoDerived
 import GlassActCore
@@ -34,19 +39,110 @@ struct SessionContainer: View {
                 cover
             } else {
                 // The whole display (the fold is in the display's own space); the insets are applied per layout.
-                GeometryReader { geo in
-                    content(size: geo.size, insets: geo.safeAreaInsets)
+                // They are measured, not read off the full-screen reader: a reader that ignores the safe area reports
+                // none (iPhone portrait's capsule sat under the clock and the battery). The outer reader keeps to the
+                // safe area, the inner one fills the display, and their frames' difference is the inset. The
+                // on-screen keyboard is no inset here (the canvas lifts the pointer above it itself).
+                GeometryReader { safe in
+                    let safeFrame = safe.frame(in: .global)
+                    let safeInsets = safe.safeAreaInsets
+                    GeometryReader { full in
+                        content(size: full.size,
+                                insets: Self.insets(safe: safeFrame, full: full.frame(in: .global),
+                                                    reported: [safeInsets, full.safeAreaInsets]))
+                    }
+                    .ignoresSafeArea()
                 }
-                .ignoresSafeArea()
+                .ignoresSafeArea(.keyboard)
             }
         }
+        .overlay(alignment: .bottom) { banners.padding(.bottom, 24).padding(.horizontal, 16) }
+        .animation(.smooth, value: model.darko.inputLeasePaused)
+        .animation(.smooth, value: model.autoUnlock?.notice)
+        .sheet(isPresented: Binding(get: { model.multiScreen.showsOverview },
+                                    set: { if !$0 { model.multiScreen.closeOverview() } })) {
+            AllScreensSheet(model: model)
+        }
+        .onChange(of: model.macScreenLocked) { presentation.macLockChanged() }
         .background(Color.black.ignoresSafeArea())
         .focusedSceneValue(\.sessionActions, SessionActions(
             showKeyboard: { presentation.setTyping(true) },
             actualSize: { presentation.canvas?.resetZoom() },
             showInfo: { presentation.showingInfo = true }))
         .keyChangedAlert(model: model)
+        // One container element: without `.contain` the identifier is pushed down onto the elements inside, where it
+        // replaced the banners' own (`darko.unlockNotice`, `darko.windowAaClamp`, `darko.inputPaused`).
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("darko.session")
+    }
+
+    /// What the session says over the picture without stopping it: the input lease's pause (never takes a touch),
+    /// Auto-Unlock's notice (closes with its button), Per-Window Aa's minimum size.
+    @ViewBuilder private var banners: some View {
+        VStack(spacing: 10) {
+            if let notice = model.autoUnlock?.notice {
+                UnlockNoticeBanner(text: notice) { model.autoUnlock?.dismissNotice() }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if let clamp = model.windowAaClampNotice {
+                SessionStatusBanner(text: clamp, symbol: "arrow.down.right.and.arrow.up.left",
+                                    id: "darko.windowAaClamp")
+            }
+            if model.darko.inputLeasePaused {
+                SessionStatusBanner(text: model.darko.inputLeasePauseReason ?? "Connection paused",
+                                    symbol: "pause.circle", id: "darko.inputPaused")
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    /// The picture pane in each layout (what `PictureSlot` gets): the whole display, less the controls bar, the
+    /// input deck and its band, the side column, the safe area and the fold, as the layouts below place them. The
+    /// connect screen's estimate is the same (`RootRouter.estimatedPane`), so a new dial asks for this size.
+    static func pictureSlotSize(layout: ClientLayout, size: CGSize, insets: EdgeInsets, showsDeck: Bool) -> CGSize {
+        switch layout {
+        case .pad, .duoFlatLandscape, .duoBook, .duoCover:
+            return size
+        case .duoFlatPortrait:
+            return showsDeck ? stackedPictureSize(size: size, insets: insets, showsDeck: true) : size
+        case .phonePortrait:
+            return stackedPictureSize(size: size, insets: insets, showsDeck: showsDeck)
+        case .phoneLandscape:
+            let column = SessionControls.barHeight + 12
+            return CGSize(width: max(0, size.width - column - max(insets.trailing, 4) - insets.leading),
+                          height: size.height)
+        case let .duoLaptop(fold):
+            return CGSize(width: size.width, height: max(0, fold.minY))
+        }
+    }
+
+    /// Controls, picture, deck, band, top to bottom: the deck's and the picture's heights.
+    static func stackedHeights(size: CGSize, insets: EdgeInsets, showsDeck: Bool)
+        -> (band: CGFloat, deck: CGFloat, picture: CGFloat) {
+        let gap = KeyLook.gap
+        let width = size.width - 2 * gap
+        let bandHeight = showsDeck ? ModifierBand.height(width: width) : 0
+        let available = size.height - insets.top - insets.bottom - SessionControls.barHeight - bandHeight - 4 * gap
+        let deckHeight = showsDeck ? max(ClickColumn.minHeight(), min(240, available * 0.4)) : 0
+        return (bandHeight, deckHeight, max(0, available - deckHeight))
+    }
+
+    private static func stackedPictureSize(size: CGSize, insets: EdgeInsets, showsDeck: Bool) -> CGSize {
+        CGSize(width: size.width, height: stackedHeights(size: size, insets: insets, showsDeck: showsDeck).picture)
+    }
+
+    /// The display's safe-area insets: how far the safe area's frame sits inside the whole display's, or what a
+    /// reader reports, whichever is larger on each edge (never less than the real inset).
+    static func insets(safe: CGRect, full: CGRect, reported: [EdgeInsets]) -> EdgeInsets {
+        var e = EdgeInsets(top: max(0, safe.minY - full.minY), leading: max(0, safe.minX - full.minX),
+                           bottom: max(0, full.maxY - safe.maxY), trailing: max(0, full.maxX - safe.maxX))
+        for r in reported {
+            e.top = max(e.top, r.top)
+            e.leading = max(e.leading, r.leading)
+            e.bottom = max(e.bottom, r.bottom)
+            e.trailing = max(e.trailing, r.trailing)
+        }
+        return e
     }
 
     @ViewBuilder
@@ -88,12 +184,9 @@ struct SessionContainer: View {
     private func stacked(size: CGSize, insets: EdgeInsets) -> some View {
         let gap = KeyLook.gap
         let width = size.width - 2 * gap
-        let bandHeight = presentation.showsDeck ? ModifierBand.height(width: width) : 0
         let controlsHeight = SessionControls.barHeight
-        let available = size.height - insets.top - insets.bottom - controlsHeight - bandHeight - 4 * gap
-        let deckHeight = presentation.showsDeck
-            ? max(ClickColumn.minHeight(), min(240, available * 0.4)) : 0
-        let pictureHeight = max(0, available - deckHeight)
+        let heights = Self.stackedHeights(size: size, insets: insets, showsDeck: presentation.showsDeck)
+        let bandHeight = heights.band, deckHeight = heights.deck, pictureHeight = heights.picture
         return VStack(spacing: gap) {
             SessionControls(model: model, presentation: presentation)
                 .frame(height: controlsHeight)
@@ -119,7 +212,8 @@ struct SessionContainer: View {
         let leading = insets.leading
         return HStack(spacing: 0) {
             PictureSlot(presentation: presentation,
-                        size: CGSize(width: max(0, size.width - column - trailing - leading), height: size.height),
+                        size: Self.pictureSlotSize(layout: .phoneLandscape, size: size, insets: insets,
+                                                   showsDeck: false),
                         canvasOverride: canvasOverride)
                 .padding(.leading, leading)
             SessionControls(model: model, presentation: presentation, axis: .vertical)
@@ -267,6 +361,7 @@ struct PictureSlot: View {
                 .position(x: probe.midX, y: probe.midY)
         }
         .frame(width: size.width, height: size.height)
+        .darkoProbe("darko.pictureSlot", interactive: false)
         .clipped()
         .overlay {
             if let notice = model.hostNotice { HostNoticeCard(text: notice).padding(24) }
@@ -308,9 +403,15 @@ struct CanvasRepresentable: UIViewRepresentable {
         view.onSizeSettled = { [weak presentation] size in presentation?.paneSettled(size) }
         view.onCoverOriginChanged = { [weak presentation] origin in presentation?.coverMoved(to: origin) }
         let trackpad = presentation.trackpad
-        trackpad.setCanvas(width: grid.width, height: grid.height)
+        // The Mac's full display width (HOST_DISPLAY) sets the deck's speed and the scroll's scale (Carbon B.4).
+        trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)
+        view.fullWidth = model.hostDisplayWidth
         trackpad.onPointer = { [weak view] x, y in view?.showLocalPointer(x: x, y: y) }
         view.onHostCursor = { [weak trackpad] x, y in trackpad?.hostPointer(x: x, y: y) }
+        // A tap or drag on the picture, or a pointer's hover or click, moved the pointer: the deck carries on there.
+        view.onPointerPlaced = { [weak presentation] x, y in presentation?.picturePointerPlaced(x: x, y: y) }
+        view.onSoftwareKeyboardHidden = { [weak presentation] in presentation?.softwareKeyboardHidden() }
+        view.onDisplayRefresh = { [weak model] hz in model?.noteDisplayRefresh(hz) }
         context.coordinator.generation = generation
         presentation.canvas = view
         apply(to: view)
@@ -322,7 +423,8 @@ struct CanvasRepresentable: UIViewRepresentable {
         if context.coordinator.generation != generation {
             context.coordinator.generation = generation
             view.reconfigure(grid: grid)
-            presentation.trackpad.setCanvas(width: grid.width, height: grid.height)
+            presentation.trackpad.setCanvas(width: grid.width, height: grid.height,
+                                            fullWidth: presentation.model.hostDisplayWidth)
         }
         apply(to: view)
     }
@@ -336,6 +438,10 @@ struct CanvasRepresentable: UIViewRepresentable {
         view.deadBand = deadBand
         view.hidesPicture = model.darko.shouldHidePictureUntilExactKeyframe
         view.paused = presentation.pictureLocked
+        if view.fullWidth != model.hostDisplayWidth {
+            view.fullWidth = model.hostDisplayWidth
+            presentation.trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)
+        }
     }
 
     static func dismantleUIView(_ view: CanvasView, coordinator: Coordinator) {

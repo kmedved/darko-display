@@ -1,13 +1,22 @@
 // Darko Viewer: the host directory (UI blueprint §13) in the connect window. Hosts are saved once a session with
 // them proves their key, and dialed pinned to that key, never trusting a new key on first use. A key that differs
 // from this Mac's pin, or from the directory's, is shown as "Key Changed" and changes only once confirmed here.
+// Connect tries every saved address (LAN, Tailscale, MagicDNS; the one that last worked here first): each is asked
+// at once, pinned to the key, and the first that answers is dialed (an address ahead of it gets a 200 ms Happy
+// Eyeballs grace), so a Mac saved at home is reachable away from it. With the Zero-VPN relay on, an ICE session
+// pre-warms over the relay meanwhile and carries the session when no address answers (`ConnectionPathSelector`).
+// Auto-Unlock is set per Mac from the context menu (`AutoUnlockSheet`).
 // Synced through the user's private CloudKit database in team-signed builds (`DARKO_CLOUDKIT`), else kept on
 // this Mac.
 
 import AppKit
+import DarkoRelay
 import DarkoSync
+import DuoDerived
 import Foundation
+import GlassActSession
 import GlassActTransport
+import GlassActWire
 import Observation
 import Security
 import SwiftUI
@@ -43,6 +52,10 @@ final class HostDirectoryModel {
     var pendingPinConflict: PinConflict?
     /// The "Key Changed" alert for a `keyConflicts` entry.
     var shownKeyConflict: KeyConflict?
+    /// "Auto-Unlock…" is open for this saved Mac.
+    var autoUnlockRecord: HostRecordV1?
+    /// Bumped when a Mac's Auto-Unlock may have changed (the rows read it from the defaults).
+    private(set) var autoUnlockRevision = 0
 
     @ObservationIgnored private var backend: (any HostDirectoryBackend)?
     @ObservationIgnored private weak var app: (any ViewerAppControls)?
@@ -144,7 +157,38 @@ final class HostDirectoryModel {
             return
         }
         keyConflicts.removeAll { $0.id == address.pinKey }
+        rememberWorkingAddress(address, fingerprint: fp)
         save(address: address, fingerprint: fp, name: nil)
+    }
+
+    // MARK: The address that worked
+
+    private static let workingAddressKey = "darko.viewer.workingAddress"
+
+    /// The `pinKey` of the address a saved Mac (by key) last connected at from this Mac.
+    func lastWorkingAddress(fingerprint: String) -> String? {
+        UserDefaults.standard.dictionary(forKey: Self.workingAddressKey)?[HostRecordV1.canonicalFingerprint(fingerprint)]
+            as? String
+    }
+
+    private func rememberWorkingAddress(_ address: HostAddress, fingerprint fp: String) {
+        var known = UserDefaults.standard.dictionary(forKey: Self.workingAddressKey) ?? [:]
+        guard known[fp] as? String != address.pinKey else { return }
+        known[fp] = address.pinKey
+        UserDefaults.standard.set(known, forKey: Self.workingAddressKey)
+    }
+
+    /// Dial order: the address that last worked here (by `pinKey`), then LAN, Tailscale, MagicDNS, then any other
+    /// kind, each kind in the record's own order; one per `pinKey`. (The iPhone and iPad app's `DirectoryDial`.)
+    static func dialOrder(_ addresses: [HostAddress], lastWorking: String?) -> [HostAddress] {
+        let rank: [HostAddress.Kind: Int] = [.lan: 0, .tailscale: 1, .magicDNS: 2]
+        let sorted = addresses.enumerated().sorted { a, b in
+            let ra = a.element.pinKey == lastWorking ? -1 : rank[a.element.kind] ?? 3
+            let rb = b.element.pinKey == lastWorking ? -1 : rank[b.element.kind] ?? 3
+            return ra == rb ? a.offset < b.offset : ra < rb
+        }.map(\.element)
+        var seen = Set<String>()
+        return sorted.filter { seen.insert($0.pinKey).inserted }
     }
 
     /// "Key Changed" confirmed: the address moves to the presented key (keeping the saved name); a record left with
@@ -158,6 +202,9 @@ final class HostDirectoryModel {
                 other.addrs.removeAll { $0.pinKey == conflict.id }
                 if other.addrs.isEmpty {
                     try backend.remove(fingerprint: other.fp, at: now)
+                    // Its saved Mac password belongs to a key nothing is dialed with any more.
+                    AutoUnlockSetting.turnOff(fingerprint: other.fp, vault: MacPasswordVault.shared)
+                    autoUnlockRevision += 1
                 } else {
                     other.editedAt = HostRecordV1.quantized(now)
                     try backend.save(other)
@@ -185,6 +232,21 @@ final class HostDirectoryModel {
             problem = "Couldn’t remove “\(record.name)”: \(error.localizedDescription)"
         }
         keyConflicts.removeAll { $0.savedFingerprint == record.fp }
+        // This Mac's saved password goes with it (Auto-Unlock is this device's own, never synced).
+        AutoUnlockSetting.turnOff(fingerprint: record.fp, vault: MacPasswordVault.shared)
+        autoUnlockRevision += 1
+    }
+
+    // MARK: Auto-Unlock
+
+    func autoUnlockOn(_ record: HostRecordV1) -> Bool {
+        _ = autoUnlockRevision
+        return AutoUnlockRules.isOn(record.fp, in: .standard)
+    }
+
+    func autoUnlockFinished() {
+        autoUnlockRecord = nil
+        autoUnlockRevision += 1
     }
 
     private func save(address: HostAddress, fingerprint fp: String, name: String?) {
@@ -204,8 +266,107 @@ final class HostDirectoryModel {
 
     // MARK: Connecting
 
-    /// Dials a directory host pinned to its key. An address with no pin here takes the directory's; one pinned
-    /// here to another key waits for "Key Changed" to be confirmed.
+    /// How long a saved Mac's addresses get to answer before the first is dialed anyway.
+    nonisolated static let probeTimeout = 2.5
+    /// Happy Eyeballs (Carbon #6): once an address answers, the addresses ahead of it in dial order still pending get
+    /// at most this long (from that answer) before the one that answered is dialed.
+    nonisolated static let happyEyeballsGrace = 0.2
+
+    /// The Zero-VPN relay's pre-warmed path, held for the dial it won (`DarkoViewerExtension.makeController`).
+    @ObservationIgnored let relayDial = ViewerRelayDial()
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var probeGeneration = 0
+    /// The saved Mac whose addresses are being asked (its row shows it), by record name.
+    private(set) var probingRecord: String?
+
+    /// Connect (the row's button, a double-click): every saved address of the Mac, raced against the Zero-VPN relay
+    /// when it is on (`ConnectionPathSelector`). One address and no relay is dialed at once. Otherwise every address is
+    /// asked at once, pinned to the record's key (a sign-in query: the TLS handshake proves the key, and nothing is
+    /// sent to a host that presents another), and the first in dial order (`dialOrder`) that answers is dialed,
+    /// pinned, as soon as every address ahead of it has failed or had its Happy Eyeballs grace. Meanwhile an ICE
+    /// session pre-warms over the relay; it wins only when no address answers. If nothing answers, the first address
+    /// is dialed anyway and the Viewer's own redials and messages take it from there.
+    func connect(_ record: HostRecordV1) {
+        let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp))
+        guard let first = addresses.first else { return }
+        let deviceName = ViewerSession.computerName
+        let relay = relayDial.configuration(for: record, deviceName: deviceName)
+        guard addresses.count > 1 || relay != nil else { return connect(record, via: first) }
+        probeTask?.cancel()
+        probeGeneration += 1
+        let generation = probeGeneration
+        probingRecord = record.recordName
+        let fp = record.fp
+        probeTask = Task { [weak self] in
+            let winner = await HostDirectoryModel.selectPath(addresses: addresses, fingerprint: fp,
+                                                             deviceName: deviceName, relay: relay)
+            guard let self, self.probeGeneration == generation else {
+                if case .relay(let session) = winner { session.close() }
+                return
+            }
+            self.probeTask = nil
+            self.probingRecord = nil
+            switch winner {
+            case .direct(let address):
+                self.connect(record, via: address)
+            case .relay(let session):
+                // The dial is made at the first address (the pin is checked there as for any dial); its controller
+                // runs over the relay path (`makeController(for:)`).
+                self.relayDial.hold(session, record: record, address: first)
+                self.connect(record, via: first)
+            case .unanswered:
+                self.connect(record, via: first)
+            }
+        }
+    }
+
+    /// The direct addresses (one probe for all of them, `firstAnswering`) against the relay's ICE pre-warm. Without a
+    /// relay, the probe alone.
+    nonisolated static func selectPath(addresses: [HostAddress], fingerprint: String, deviceName: String,
+                                       relay: RelayDialConfiguration?) async -> DirectoryPathWinner {
+        guard let relay, let lead = addresses.first else {
+            let answered = await firstAnswering(addresses, fingerprint: fingerprint, deviceName: deviceName)
+            return answered.map(DirectoryPathWinner.direct) ?? .unanswered
+        }
+        var racers = ConnectionPathSelector.viewerRacers(hostFingerprint: fingerprint, deviceName: deviceName,
+                                                         relay: relay)
+        racers.dialDirect = { _, _ in
+            await HostDirectoryModel.firstAnswering(addresses, fingerprint: fingerprint, deviceName: deviceName)
+        }
+        // One step for the whole parallel probe; its budget outlasts the probe's own deadline.
+        let budget = Duration.milliseconds(Int((probeTimeout + 0.5) * 1000))
+        switch await ConnectionPathSelector.select(plan: [.init(address: lead, budget: budget)], racers: racers) {
+        case .direct(_, let answered): return .direct(answered)
+        case .relay(let session): return .relay(session)
+        case .failed: return .unanswered
+        }
+    }
+
+    /// Every address asked at once, pinned to `fingerprint`; the one to dial by `AddressProbeRule` (nil: none
+    /// answered by `probeTimeout`).
+    nonisolated static func firstAnswering(_ addresses: [HostAddress], fingerprint: String,
+                                           deviceName: String) async -> HostAddress? {
+        guard !addresses.isEmpty else { return nil }
+        let fp = HostRecordV1.canonicalFingerprint(fingerprint)
+        let index: Int? = await withCheckedContinuation { (done: CheckedContinuation<Int?, Never>) in
+            let race = AddressRace(count: addresses.count, grace: happyEyeballsGrace) { done.resume(returning: $0) }
+            for (index, address) in addresses.enumerated() {
+                SignInClient.send(SignInRequest(op: .query, device: deviceName), host: address.host,
+                                  port: address.port, pinnedFingerprint: fp, identity: nil,
+                                  timeout: probeTimeout) { outcome in
+                    // The handshake saw the record's key at this address.
+                    let reached = !outcome.hostKeyMismatch
+                        && outcome.hostFingerprint.map(HostRecordV1.canonicalFingerprint) == fp
+                    race.answer(index, reached: reached)
+                }
+            }
+            race.armDeadline(after: probeTimeout)
+        }
+        return index.map { addresses[$0] }
+    }
+
+    /// Dials a directory host at one address, pinned to its key. An address with no pin here takes the directory's;
+    /// one pinned here to another key waits for "Key Changed" to be confirmed.
     func connect(_ record: HostRecordV1, via address: HostAddress) {
         guard let app else { return }
         let local = app.knownHosts.fingerprint(host: address.host, port: address.port)
@@ -256,6 +417,110 @@ final class HostDirectoryModel {
     }
 }
 
+// MARK: - The path race
+
+/// What a saved Mac's Connect found.
+enum DirectoryPathWinner: Sendable {
+    case direct(HostAddress)
+    /// The relay's ICE session, connected (its path carries the session).
+    case relay(ICESession)
+    /// Nothing answered in time: the first address is dialed anyway.
+    case unanswered
+}
+
+/// Which of a saved Mac's addresses a Connect dials, from the answers so far (in dial order). Pure.
+enum AddressProbeRule {
+    enum Verdict: Equatable {
+        /// An address ahead of the first that answered may still answer, within its grace.
+        case wait
+        case dial(Int)
+        /// Every address failed.
+        case noneAnswered
+    }
+
+    /// `answers`: per address, nil while it hasn't answered, else whether it reached the record's key. The first
+    /// address that answered is dialed once every address ahead of it has failed, or once `graceOver` (the Happy
+    /// Eyeballs grace since the first answer ran out) whatever those still pending do.
+    static func verdict(_ answers: [Bool?], graceOver: Bool) -> Verdict {
+        guard let first = answers.firstIndex(where: { $0 == true }) else {
+            return answers.contains(where: { $0 == nil }) ? .wait : .noneAnswered
+        }
+        let aheadPending = answers[..<first].contains { $0 == nil }
+        return aheadPending && !graceOver ? .wait : .dial(first)
+    }
+
+    /// At the probe's deadline: an address still pending failed.
+    static func verdictAtDeadline(_ answers: [Bool?]) -> Verdict {
+        verdict(answers.map { $0 ?? false }, graceOver: true)
+    }
+}
+
+/// One Connect's probe: answers as they come (any queue), decided once (`AddressProbeRule`), with the Happy Eyeballs
+/// grace armed at the first answer and a deadline.
+private final class AddressRace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [Bool?]
+    private var graceOver = false
+    private var graceArmed = false
+    private var decided = false
+    private let grace: Double
+    private let finish: @Sendable (Int?) -> Void
+
+    init(count: Int, grace: Double, finish: @escaping @Sendable (Int?) -> Void) {
+        answers = Array(repeating: nil, count: count)
+        self.grace = grace
+        self.finish = finish
+    }
+
+    func answer(_ index: Int, reached: Bool) {
+        settle(atDeadline: false) {
+            guard answers.indices.contains(index), answers[index] == nil else { return }
+            answers[index] = reached
+        }
+    }
+
+    func armDeadline(after seconds: Double) {
+        schedule(after: seconds) { $0.settle(atDeadline: true) {} }
+    }
+
+    /// Applies `change` and decides, under the lock; `finish` runs outside it, at most once.
+    private func settle(atDeadline: Bool, _ change: () -> Void) {
+        lock.lock()
+        guard !decided else { return lock.unlock() }
+        change()
+        let verdict = atDeadline ? AddressProbeRule.verdictAtDeadline(answers)
+            : AddressProbeRule.verdict(answers, graceOver: graceOver)
+        var armGrace = false
+        var finished = false
+        var chosen: Int?
+        switch verdict {
+        case .wait:
+            if !graceArmed, answers.contains(where: { $0 == true }) {
+                graceArmed = true
+                armGrace = true
+            }
+        case .dial(let index):
+            decided = true
+            finished = true
+            chosen = index
+        case .noneAnswered:
+            decided = true
+            finished = true
+        }
+        lock.unlock()
+        if armGrace {
+            schedule(after: grace) { race in
+                race.settle(atDeadline: false) { race.graceOver = true }
+            }
+        }
+        if finished { finish(chosen) }
+    }
+
+    private func schedule(after seconds: Double, _ work: @escaping @Sendable (AddressRace) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) { [self] in work(self) }
+    }
+}
+
 // MARK: - View
 
 /// "Your Macs" in the connect window, below Nearby: hidden until a Mac has been saved.
@@ -280,8 +545,15 @@ struct CloudHostsSection: View {
                         ForEach(Array(model.hosts.enumerated()), id: \.element.recordName) { index, record in
                             if index > 0 { Divider().padding(.leading, 50) }
                             DirectoryRow(record: record, conflict: model.keyConflict(for: record),
+                                         preferred: HostDirectoryModel.dialOrder(
+                                             record.addrs,
+                                             lastWorking: model.lastWorkingAddress(fingerprint: record.fp)).first,
+                                         probing: model.probingRecord == record.recordName,
+                                         autoUnlock: model.autoUnlockOn(record),
+                                         onConnectAll: { model.connect(record) },
                                          onConnect: { model.connect(record, via: $0) },
                                          onShowConflict: { model.shownKeyConflict = $0 },
+                                         onAutoUnlock: { model.autoUnlockRecord = record },
                                          onRemove: { removing = record })
                         }
                     }
@@ -307,12 +579,20 @@ struct CloudHostsSection: View {
             } message: { conflict in
                 Text(Self.keyConflictMessage(conflict))
             }
+            .sheet(isPresented: isPresented(\.autoUnlockRecord)) {
+                if let record = model.autoUnlockRecord {
+                    AutoUnlockSheet(record: record) { model.autoUnlockFinished() }
+                }
+            }
             .confirmationDialog(removing.map { "Remove “\($0.name)” from Your Macs?" } ?? "",
                                 isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                                 presenting: removing) { record in
                 Button("Remove", role: .destructive) { model.remove(record) }
             } message: { _ in
-                Text("It’s removed on every device that syncs Your Macs. Its key stays remembered on this Mac.")
+                Text("""
+                    It’s removed on every device that syncs Your Macs, and its saved password is deleted from this \
+                    Mac. Its key stays remembered on this Mac.
+                    """)
             }
         }
     }
@@ -355,12 +635,20 @@ struct CloudHostsSection: View {
     }
 }
 
-/// One saved Mac: double-click or Connect dials its first address; the context menu offers the others.
+/// One saved Mac: double-click or Connect tries every address (the first that answers); the context menu dials one.
 private struct DirectoryRow: View {
     let record: HostRecordV1
     let conflict: KeyConflict?
+    /// The address a Connect tries first.
+    let preferred: HostAddress?
+    /// Its addresses are being asked (or the relay tried).
+    let probing: Bool
+    /// Auto-Unlock is on for it on this Mac.
+    let autoUnlock: Bool
+    let onConnectAll: () -> Void
     let onConnect: (HostAddress) -> Void
     let onShowConflict: (KeyConflict) -> Void
+    let onAutoUnlock: () -> Void
     let onRemove: () -> Void
     @State private var hovering = false
 
@@ -380,6 +668,12 @@ private struct DirectoryRow: View {
                     .truncationMode(.middle)
             }
             Spacer()
+            if autoUnlock {
+                Image(systemName: "lock.open.fill")
+                    .foregroundStyle(.secondary)
+                    .help("Auto-Unlock is on for this Mac")
+                    .accessibilityLabel("Auto-Unlock on")
+            }
             if let conflict {
                 Button {
                     onShowConflict(conflict)
@@ -389,8 +683,13 @@ private struct DirectoryRow: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.orange)
             }
+            if probing {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Finding a way to reach this Mac")
+            }
             Button("Connect", action: connect)
-                .disabled(record.addrs.isEmpty)
+                .disabled(record.addrs.isEmpty || probing)
         }
         .padding(.horizontal, 12)
         .frame(height: 48)
@@ -403,6 +702,8 @@ private struct DirectoryRow: View {
                 Button("Connect via \(address.host)") { onConnect(address) }
             }
             Divider()
+            Button(autoUnlock ? "Auto-Unlock (On)…" : "Auto-Unlock…", action: onAutoUnlock)
+            Divider()
             Button("Remove from Your Macs…", role: .destructive, action: onRemove)
         }
         .accessibilityElement(children: .combine)
@@ -412,11 +713,12 @@ private struct DirectoryRow: View {
 
     private var subtitle: String {
         let more = record.addrs.count > 1 ? " +\(record.addrs.count - 1)" : ""
-        let address = record.addrs.first.map { "\($0.host)\(more) · " } ?? ""
+        let address = (preferred ?? record.addrs.first).map { "\($0.host)\(more) · " } ?? ""
         return address + "key " + QUICIdentity.abbreviatedKeyString(record.fp)
     }
 
     private func connect() {
-        if let address = record.addrs.first { onConnect(address) }
+        guard !record.addrs.isEmpty, !probing else { return }
+        onConnectAll()
     }
 }

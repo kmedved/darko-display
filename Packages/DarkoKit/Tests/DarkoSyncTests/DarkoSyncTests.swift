@@ -1,3 +1,4 @@
+import DarkoCore
 import DarkoSync
 import Foundation
 import Testing
@@ -248,3 +249,115 @@ struct CloudPayloadTests {
     }
 }
 #endif
+
+// MARK: - M2 relay overrides (transport blueprint §3.5)
+
+/// Today's M1 record shape (a copy of the M1 `CodingKeys` and decoder), to prove an M1 build reads M2 records.
+struct M1HostRecord: Codable, Equatable {
+    var v: Int
+    var fp: String
+    var keyAlg: String
+    var name: String
+    var addrs: [HostAddress]
+    var prefs: HostPrefs
+    var editedAt: Date
+    var removed: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decode(Int.self, forKey: .v)
+        fp = try c.decode(String.self, forKey: .fp)
+        keyAlg = try c.decodeIfPresent(String.self, forKey: .keyAlg) ?? HostRecordV1.keyAlgorithm
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        addrs = try c.decodeIfPresent([HostAddress].self, forKey: .addrs) ?? []
+        prefs = try c.decodeIfPresent(HostPrefs.self, forKey: .prefs) ?? .empty
+        editedAt = try c.decode(Date.self, forKey: .editedAt)
+        removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
+    }
+}
+
+@Suite("HostRecordV1 relay (M2)")
+struct HostRecordRelayTests {
+    /// Exactly what an M1 build writes for `studio()`: sorted keys, millisecond dates, no `relay`.
+    static let m1Fixture = #"{"addrs":[{"host":"studio.local","kind":"lan","port":4433},"#
+        + #"{"host":"100.64.1.2","kind":"tailscale","port":4433},"#
+        + #"{"host":"studio.tailnet.ts.net","kind":"magicdns","port":4433}],"#
+        + #""editedAt":"2026-12-03T12:00:00.000Z","fp":"\#(fpA)","keyAlg":"p256-spki-sha256","name":"Studio","#
+        + #""prefs":{"aa":1,"audio":true,"fidelity":0,"source":"display","view":"fit"},"removed":false,"v":1}"#
+
+    static let relay = RelayConfig(url: "https://signal.example.net/v1", room: "room-1", enabled: false)
+
+    static var m2Fixture: String {
+        m1Fixture.replacingOccurrences(of: #","removed":false"#, with: #","relay":{"enabled":false,"#
+            + #""room":"room-1","url":"https://signal.example.net/v1"},"removed":false"#)
+    }
+
+    @Test func m1JSONDecodesWithoutRelayAndReencodesByteForByte() throws {
+        let r = try HostRecordV1.decode(json: Data(Self.m1Fixture.utf8))
+        #expect(r.relay == nil)
+        #expect(r == studio())
+        #expect(String(decoding: try r.jsonData(), as: UTF8.self) == Self.m1Fixture)
+        #expect(try studio().jsonData() == Data(Self.m1Fixture.utf8)) // nil relay writes no key
+    }
+
+    @Test func m2JSONRoundTrips() throws {
+        var expected = studio()
+        expected.relay = Self.relay
+        let r = try HostRecordV1.decode(json: Data(Self.m2Fixture.utf8))
+        #expect(r == expected && r.relay == Self.relay)
+        #expect(String(decoding: try r.jsonData(), as: UTF8.self) == Self.m2Fixture)
+        #expect(try HostRecordV1.decode(json: r.jsonData()) == r)
+        // Partial overrides: each nil field stays absent.
+        var partial = studio()
+        partial.relay = RelayConfig(enabled: true)
+        let text = String(decoding: try partial.jsonData(), as: UTF8.self)
+        #expect(text.contains(#""relay":{"enabled":true}"#))
+        #expect(try HostRecordV1.decode(json: Data(text.utf8)).relay == RelayConfig(enabled: true))
+        let empty = try HostRecordV1.decode(json: Data(Self.m1Fixture.replacingOccurrences(
+            of: #""removed":false"#, with: #""relay":{},"removed":false"#).utf8))
+        #expect(empty.relay == RelayConfig())
+        // The initializer takes it too.
+        let made = HostRecordV1(fp: fpA, name: "Studio", editedAt: t0, relay: Self.relay)
+        #expect(made.relay == Self.relay)
+    }
+
+    @Test func anM1BuildReadsAnM2Record() throws {
+        let m1 = try HostRecordV1.makeDecoder().decode(M1HostRecord.self, from: Data(Self.m2Fixture.utf8))
+        #expect(m1.fp == fpA && m1.name == "Studio" && m1.addrs.count == 3 && m1.editedAt == t0 && !m1.removed)
+        // An M1 device that edits the record writes it back without `relay`.
+        let rewritten = try HostRecordV1.makeEncoder().encode(m1)
+        #expect(String(decoding: rewritten, as: UTF8.self) == Self.m1Fixture)
+    }
+
+    /// F8: an M1 device that edits an M2 record drops `relay`; the newest edit wins, and nil means the defaults,
+    /// so nothing breaks.
+    @Test func mergeWhenAnM1EditDropsRelay() throws {
+        var mine = studio(editedAt: t0)
+        mine.relay = Self.relay
+        // The M1 device reads it, renames the Host later, and writes it back.
+        var m1 = try HostRecordV1.makeDecoder().decode(M1HostRecord.self, from: mine.jsonData())
+        m1.name = "Renamed"
+        m1.editedAt = t0 + 10
+        let fromM1 = try HostRecordV1.decode(json: HostRecordV1.makeEncoder().encode(m1))
+        #expect(fromM1.relay == nil)
+        #expect(HostDirectoryRules.decide(local: mine, remote: fromM1) == .takeRemote)
+        let merged = HostDirectoryRules.merged(local: mine, remote: fromM1)
+        #expect(merged.name == "Renamed" && merged.relay == nil && merged.addrs == mine.addrs)
+        #expect(HostDirectoryRules.merge([mine], [fromM1]).map(\.relay) == [nil])
+        // An older M1 edit loses to the M2 record, relay and all.
+        m1.editedAt = t0 - 10
+        let stale = try HostRecordV1.decode(json: HostRecordV1.makeEncoder().encode(m1))
+        #expect(HostDirectoryRules.merged(local: mine, remote: stale).relay == Self.relay)
+        // A tombstone drops the overrides with the addresses.
+        #expect(HostDirectoryRules.tombstone(mine, at: t0 + 60).relay == nil)
+    }
+
+    @Test func fingerprintSpellingIsShared() {
+        #expect(HostRecordV1.canonicalFingerprint(" " + fpA.uppercased() + "\n") == HostFingerprint.canonical(fpA))
+        #expect(HostFingerprint.canonical(" AbC\t") == "abc")
+    }
+}

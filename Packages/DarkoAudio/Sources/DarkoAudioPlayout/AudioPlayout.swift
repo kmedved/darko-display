@@ -12,6 +12,8 @@
 //   half a refresh and nothing more. `.arrival` keeps Sill's numbers.
 // - Stamps are the Host's mach-uptime seconds (`captureUS` ÷ 10⁶) instead of the Mac's wall clock. As in
 //   Sill, the offset between the Host's and the Viewer's clocks is never needed (rule 1's floor).
+// - A presented picture counts once in rule 3's window, at the newest of its capture stamps
+//   (`presentedFrame`): Glass Act reports a stamp per tile record, Sill one per video frame.
 // - Public API (the types, the constants the checks read) for the DarkoAudioPlayout module; Sendable.
 // - Every rule, constant and decision is otherwise unchanged.
 
@@ -400,6 +402,20 @@ public struct AudioPlayout: Sendable {
         primingLeft = 0
         fadeNext = true
         return true
+    }
+
+    /// The one frame a presented picture is (rule 3), in seconds for `frame(stamp:arrival:)`, from what
+    /// Glass Act reports for it (`recordGlassToGlass`): its capture stamps (Host mach µs, one per tile
+    /// record the flip newly shows; 0 is no stamp) and when it was presented (Viewer mach µs). Nil for a
+    /// picture with no stamp. The stamp is the newest: the moment the picture shows the screen as of; an
+    /// older stamp in the same flip is a tile that came late (a repair, the tail of a burst) and would
+    /// only add its lateness. Counted per tile, one 240-tile repaint would be 240 frames and outvote the
+    /// last 2 s of ordinary pictures, so the median, and the delay with it, would jump to that one slow
+    /// picture (57 → 185 ms).
+    public static func presentedFrame(captureTimestampsUS: [UInt64],
+                                      presentedUS: UInt64) -> (stamp: Double, arrival: Double)? {
+        guard let newest = captureTimestampsUS.max(), newest > 0 else { return nil }
+        return (Double(newest) / 1_000_000, Double(presentedUS) / 1_000_000)
     }
 
     /// A picture: its Host stamp (captureUS ÷ 10⁶) and when the Viewer showed it (presented, with the

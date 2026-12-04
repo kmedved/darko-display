@@ -55,8 +55,14 @@ DARKO_ENTITLEMENTS = $(DARKO_ENTITLEMENTS_$(DEVELOPMENT_TEAM:default=NONE):defau
 
 // Swift condition: DARKO_CLOUDKIT only when a team signs (unsigned simulator builds have no iCloud entitlement, so
 // the app falls back to LocalHostDirectory; UI blueprint §13). Without a team the harmless DARKO_NO_CLOUDKIT is set.
-DARKO_CLOUDKIT_CONDITION_NONE = DARKO_NO_CLOUDKIT
-DARKO_CLOUDKIT_CONDITION = $(DARKO_CLOUDKIT_CONDITION_$(DEVELOPMENT_TEAM:default=NONE):default=DARKO_CLOUDKIT)
+// "Signs" means both: a team AND signing allowed. The Justfile's builds and tests pass CODE_SIGNING_ALLOWED=NO, so
+// even with a team in Signing.local.xcconfig they get no entitlements, and `CKContainer(identifier:)` would trap
+// at launch (the UI tests); they build with DARKO_NO_CLOUDKIT instead.
+DARKO_CLOUDKIT_TEAM_CONDITION_NONE = DARKO_NO_CLOUDKIT
+DARKO_CLOUDKIT_TEAM_CONDITION = $(DARKO_CLOUDKIT_TEAM_CONDITION_$(DEVELOPMENT_TEAM:default=NONE):default=DARKO_CLOUDKIT)
+DARKO_CLOUDKIT_CONDITION_NO = DARKO_NO_CLOUDKIT
+DARKO_CLOUDKIT_CONDITION_YES = $(DARKO_CLOUDKIT_TEAM_CONDITION)
+DARKO_CLOUDKIT_CONDITION = $(DARKO_CLOUDKIT_CONDITION_$(CODE_SIGNING_ALLOWED:default=YES))
 // DEBUG here for a project generated without XcodeGen's presets (with them, the project preset sets the same).
 // The app xcconfigs add $(DARKO_CLOUDKIT_CONDITION) on top with $(inherited).
 SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug] = $(inherited) DEBUG

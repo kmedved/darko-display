@@ -13,12 +13,19 @@ final class RecordingSink: InputSink {
     func clear() { events = [] }
 }
 
+@MainActor
+final class PadClock {
+    var now: Double = 1000
+    func advance(_ s: Double) { now += s }
+}
+
 @Suite("TrackpadEngine") @MainActor
 struct TrackpadEngineTests {
     let sink = RecordingSink()
+    let clock = PadClock()
     let pad: TrackpadEngine
 
-    init() { pad = TrackpadEngine(sink: sink) }
+    init() { pad = TrackpadEngine(sink: sink, now: { [clock] in clock.now }) }
 
     @Test func gainCurve() {
         #expect(TrackpadEngine.gain(speed: 0) == 2)
@@ -54,12 +61,91 @@ struct TrackpadEngineTests {
         #expect(pad.pixel.0 == 510)
     }
 
-    @Test func hostPointerUntilFirstTouch() {
+    /// Carbon A.7: the Host's pointer is followed whenever the pad is idle, not only before its first touch, so the
+    /// Mac's own mouse doesn't leave the pad behind; echoes of the pad's own moves are still ignored.
+    @Test func hostPointerFollowsWhileThePadIsIdle() {
         pad.hostPointer(x: 100, y: 200)
         #expect(pad.pixel == (100, 200))
-        pad.move(dx: 0, dy: 0, dt: 0)
+        pad.move(dx: 10, dy: 0, dt: 10) // gain 2: the pad leads at (120, 200)
+        #expect(pad.touchedYet && pad.localCursorActive)
+        pad.hostPointer(x: 110, y: 200) // a stale echo of an older place
+        #expect(pad.pixel == (120, 200))
+        clock.advance(TrackpadEngine.hostEchoWindow / 2)
         pad.hostPointer(x: 5, y: 5)
-        #expect(pad.pixel == (100, 200))
+        #expect(pad.pixel == (120, 200))
+        clock.advance(TrackpadEngine.hostEchoWindow / 2)
+        #expect(!pad.localCursorActive)
+        pad.hostPointer(x: 1500, y: 900) // the Mac's own mouse moved it
+        #expect(pad.pixel == (1500, 900))
+        sink.clear()
+        pad.tap(button: 0, at: .zero, time: 50) // the pad's next click lands there
+        #expect(sink.events.first == InputEvent(kind: InputKind.move, x: 1500, y: 900, a: 0, b: 0))
+        pad.hostPointer(x: 1, y: 1) // the tap leads again for a while
+        #expect(pad.pixel == (1500, 900))
+    }
+
+    @Test func hostPointerIgnoredWhileAButtonOrDragOrSwitchLeads() {
+        pad.hostPointer(x: 300, y: 300)
+        pad.pressButton(0, time: 0)
+        clock.advance(5) // held still, past the echo window: the held button still leads
+        #expect(!pad.localCursorActive)
+        pad.hostPointer(x: 10, y: 10)
+        #expect(pad.pixel == (300, 300))
+        pad.releaseButton(0)
+        pad.hostPointer(x: 10, y: 10)
+        #expect(pad.pixel == (10, 10))
+
+        pad.beginDrag()
+        clock.advance(5)
+        pad.hostPointer(x: 700, y: 700)
+        #expect(pad.pixel == (10, 10))
+        pad.endDrag()
+        pad.hostPointer(x: 700, y: 700)
+        #expect(pad.pixel == (700, 700))
+
+        pad.onPushPastEdge = { _, _, _, _ in true }
+        pad.hostPointer(x: 5, y: 540)
+        pad.move(dx: -50, dy: 0, dt: 0.1)
+        clock.advance(5)
+        #expect(pad.switching)
+        pad.hostPointer(x: 800, y: 800) // the switch places it (`switchEnded`)
+        #expect(pad.pixel == (0, 540))
+        pad.switchEnded(at: nil)
+        pad.hostPointer(x: 800, y: 800)
+        #expect(pad.pixel == (800, 800))
+    }
+
+    /// Carbon A.7: a touch or pointer on the picture moves the pad's pointer even after the pad was used, without
+    /// sending anything or carrying a pad gesture across the jump.
+    @Test func adoptMovesThePadsPointerAfterUse() {
+        pad.hostPointer(x: 100, y: 100)
+        pad.tap(button: 0, at: CGPoint(x: 20, y: 20), time: 1.0)
+        #expect(sink.events.filter { $0.kind == InputKind.buttonDown }
+                == [InputEvent(kind: InputKind.buttonDown, x: 100, y: 100, a: 1, b: 0)])
+        sink.clear()
+        pad.adopt(x: CGFloat(1200), y: CGFloat(700))
+        #expect(pad.pixel == (1200, 700) && sink.events.isEmpty)
+        #expect(!pad.touchStartsDrag(at: 1.1), "the tap before the jump starts no drag")
+        pad.tap(button: 0, at: CGPoint(x: 20, y: 20), time: 1.2) // same spot, in time: a single click, there
+        #expect(sink.events == [
+            InputEvent(kind: InputKind.move, x: 1200, y: 700, a: 0, b: 0),
+            InputEvent(kind: InputKind.buttonDown, x: 1200, y: 700, a: 1, b: 0),
+            InputEvent(kind: InputKind.buttonUp, x: 1200, y: 700, a: 1, b: 0),
+        ])
+        pad.hostPointer(x: 100, y: 100) // a stale report of the old place
+        #expect(pad.pixel == (1200, 700))
+
+        // Sub-pixel and out-of-picture places, clamped to the canvas; nonsense ignored.
+        pad.adopt(x: 1200.6, y: 700.4)
+        #expect(pad.pixel == (1200, 700))
+        pad.adopt(x: 5000.5, y: -3)
+        #expect(pad.pixel == (1919, 0))
+        pad.adopt(x: CGFloat.nan, y: 5)
+        #expect(pad.pixel == (1919, 0))
+        // After the echo window the Host's pointer is followed again.
+        clock.advance(TrackpadEngine.hostEchoWindow)
+        pad.hostPointer(x: 42, y: 43)
+        #expect(pad.pixel == (42, 43))
     }
 
     @Test func tapsCountDoubleAndTripleClicks() {
@@ -205,6 +291,68 @@ struct TrackpadEngineTests {
         pad.switchEnded(at: (x: 10, y: 20, width: 2560, height: 1440))
         #expect(!pad.switching && pad.canvasWidth == 2560)
         #expect(sink.events == [InputEvent(kind: InputKind.buttonUp, x: 10, y: 20, a: 1, b: 0)])
+    }
+
+    /// The handoff end to end: the push goes through `EdgeCrossingResolver`, the Host's answer comes back as a pixel
+    /// on the new screen's picture, and the pad carries on there; the button let go meanwhile goes up once, there.
+    @Test func crossingCarriesThePointerIntoTheNewScreen() throws {
+        let main = ScreenInfo(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true)
+        let left = ScreenInfo(id: 2, name: "Left", frame: CGRect(x: -1680, y: 30, width: 1680, height: 1050),
+                              isMain: false)
+        var target: EdgeCrossingResolver.Target?
+        pad.onPushPastEdge = { x, y, w, h in
+            target = EdgeCrossingResolver.target(from: main, in: [main, left], px: x, py: y, width: w, height: h)
+            return target != nil
+        }
+        pad.adopt(x: 5, y: 540)
+        pad.pressButton(0, time: 0) // holding a window's title bar
+        sink.clear()
+        pad.move(dx: -50, dy: 0, dt: 0.1)
+        let t = try #require(target)
+        #expect(pad.switching && t.screen.id == 2 && t.x == -1 && t.y == 540)
+        #expect(sink.events.isEmpty, "the Host places the pointer (DISPLAY_SELECT carries it)")
+        pad.move(dx: -10, dy: 0, dt: 0.1) // paused
+        pad.releaseButton(0) // let go while the Mac switches: held back
+        #expect(sink.events.isEmpty && pad.pendingUps.count == 1)
+        // DISPLAY_SELECTED: the left screen's picture, and the pointer where the Host put it.
+        let p = EdgeCrossingResolver.pixel(t.x, t.y, on: t.screen, width: 1680, height: 1050)
+        #expect(p == (1679, 510))
+        pad.switchEnded(at: (x: p.0, y: p.1, width: 1680, height: 1050))
+        #expect(!pad.switching && pad.canvasWidth == 1680 && pad.canvasHeight == 1050 && pad.pixel == (1679, 510))
+        #expect(sink.events == [InputEvent(kind: InputKind.buttonUp, x: 1679, y: 510, a: 1, b: 0)])
+        #expect(pad.heldButtons.isEmpty)
+        sink.clear()
+        pad.move(dx: -1, dy: 0, dt: 1) // carries on from there
+        #expect(sink.events.last?.kind == InputKind.move && sink.events.last?.y == 510)
+        #expect(sink.events.last.map { $0.x < 1679 } == true)
+    }
+
+    @Test func wallOrFailedCrossing() {
+        let main = ScreenInfo(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true)
+        let gap = ScreenInfo(id: 2, name: "Gap", frame: CGRect(x: 1960, y: 0, width: 1920, height: 1080),
+                             isMain: false)
+        let left = ScreenInfo(id: 3, name: "Left", frame: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+                              isMain: false)
+        pad.onPushPastEdge = { x, y, w, h in
+            EdgeCrossingResolver.target(from: main, in: [main, gap, left], px: x, py: y, width: w, height: h) != nil
+        }
+        // A wall: the pointer stops at the edge and the move is sent as before.
+        pad.adopt(x: 1910, y: 500)
+        pad.move(dx: 50, dy: 0, dt: 0.1)
+        #expect(!pad.switching)
+        #expect(sink.events.last == InputEvent(kind: InputKind.move, x: 1919, y: 500, a: 0, b: 0))
+        // A crossing the Host refuses (or never answers): the held-back up goes at the old edge, nothing stays held.
+        pad.adopt(x: 5, y: 540)
+        pad.pressButton(0, time: 0)
+        sink.clear()
+        pad.move(dx: -50, dy: 0, dt: 0.1)
+        #expect(pad.switching)
+        pad.releaseButton(0)
+        pad.switchEnded(at: nil)
+        #expect(!pad.switching && pad.canvasWidth == 1920)
+        #expect(sink.events == [InputEvent(kind: InputKind.buttonUp, x: 0, y: 540, a: 1, b: 0)])
+        pad.switchEnded(at: (x: 1, y: 1, width: 1920, height: 1080)) // a late answer changes nothing
+        #expect(sink.events.count == 1 && pad.pixel == (0, 540))
     }
 
     @Test func canvasChangesKeepThePointerProportional() {

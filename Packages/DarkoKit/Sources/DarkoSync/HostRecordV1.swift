@@ -3,8 +3,10 @@
 // darko-display changes (UI blueprint §13): one record per Host keyed by its P-256 key fingerprint instead of a
 // sync id; an allow-list of addresses and display prefs only (never a secret, never the viewer identity); removal is
 // a dated tombstone in the same record (`removed`) rather than a nil computer; choices stay raw words so a newer
-// build's values still read.
+// build's values still read. M2 (transport blueprint §3.5) adds `relay`, still `v: 1`: optional overrides only, so
+// an M1 device that edits the record and drops the key does no harm.
 import CryptoKit
+import DarkoCore
 import Foundation
 
 /// One way to reach a Host.
@@ -67,8 +69,26 @@ public struct HostPrefs: Codable, Equatable, Sendable {
     public static let empty = HostPrefs()
 }
 
+/// Relay overrides (transport blueprint §3.5). Every field optional and nil-means-default, because an M1 device that
+/// edits the record re-encodes it without this key (F8): losing it must only ever mean "use the defaults".
+public struct RelayConfig: Codable, Equatable, Sendable {
+    /// The signaling Worker's URL. Nil: `RelayDefaults.signalingURL`.
+    public var url: String?
+    /// The relay room. Nil: `hex(SHA256("darko-display.relay.v1|" + fp))`, a domain apart from `recordName`.
+    public var room: String?
+    /// Nil: try the relay (the Worker answers host-offline in under 300 ms); false turns it off for this Host.
+    public var enabled: Bool?
+
+    public init(url: String? = nil, room: String? = nil, enabled: Bool? = nil) {
+        self.url = url
+        self.room = room
+        self.enabled = enabled
+    }
+}
+
 /// The synced record (`DarkoHost`, encrypted `payload` field), JSON:
-/// `{"v":1,"fp":…,"keyAlg":"p256-spki-sha256","name":…,"addrs":[…],"prefs":{…},"editedAt":"…Z","removed":false}`.
+/// `{"v":1,"fp":…,"keyAlg":"p256-spki-sha256","name":…,"addrs":[…],"prefs":{…},"editedAt":"…Z","removed":false}`,
+/// plus `"relay":{…}` only when an override is set (omitted when nil, so an M1 record re-encodes byte for byte).
 public struct HostRecordV1: Codable, Equatable, Sendable {
     public static let version = 1
     public static let keyAlgorithm = "p256-spki-sha256"
@@ -85,9 +105,11 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
     public var editedAt: Date
     /// A tombstone: removed from every device at `editedAt` (so an older offline edit cannot bring it back).
     public var removed: Bool
+    /// Relay overrides (M2). Nil: every relay setting at its default.
+    public var relay: RelayConfig?
 
     public init(fp: String, name: String, addrs: [HostAddress] = [], prefs: HostPrefs = .empty, editedAt: Date,
-                removed: Bool = false, keyAlg: String = HostRecordV1.keyAlgorithm) {
+                removed: Bool = false, keyAlg: String = HostRecordV1.keyAlgorithm, relay: RelayConfig? = nil) {
         v = Self.version
         self.fp = Self.canonicalFingerprint(fp)
         self.keyAlg = keyAlg
@@ -96,6 +118,7 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         self.prefs = prefs
         self.editedAt = Self.quantized(editedAt)
         self.removed = removed
+        self.relay = relay
     }
 
     /// The CloudKit record name: `"h-" + hex(SHA256("darko-display.host.v1|" + fp))[0..<32]`. Deterministic, so two
@@ -109,9 +132,7 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
     }
 
     /// Fingerprints compare as trimmed lower-case hex.
-    public static func canonicalFingerprint(_ fp: String) -> String {
-        fp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
+    public static func canonicalFingerprint(_ fp: String) -> String { HostFingerprint.canonical(fp) }
 
     /// Whole milliseconds (the JSON date's precision).
     public static func quantized(_ date: Date) -> Date {
@@ -154,8 +175,9 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
 
     // MARK: Decoding with defaults
 
+    /// The synthesized `encode(to:)` writes optionals with `encodeIfPresent`, so a nil `relay` writes no key.
     private enum CodingKeys: String, CodingKey {
-        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed
+        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed, relay
     }
 
     public init(from decoder: any Decoder) throws {
@@ -168,5 +190,6 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         prefs = try c.decodeIfPresent(HostPrefs.self, forKey: .prefs) ?? .empty
         editedAt = Self.quantized(try c.decode(Date.self, forKey: .editedAt))
         removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
+        relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay)
     }
 }

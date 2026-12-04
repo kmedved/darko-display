@@ -1,11 +1,16 @@
 // darko-display (MIT). The window's root (UI blueprint §8, §12): reads the Duo's posture (SillPosture's
 // `DuoPosture.read`, or the DEBUG harness's stand-in), turns it into DarkoCore's `PostureInput`, resolves the layout
 // (`ClientLayoutResolver`, with the sticky "known Duo" flag), and shows the session, the cover's host list or the
-// connect screen. Over every layout, the cover included: the app lock (`LockedView`, which also pauses the picture),
+// connect screen. Over every layout, the cover included: the Single Window picker (a sheet, which a Single Window dial
+// opens from the connect screen before any picture), the app lock (`LockedView`, which also pauses the picture),
 // and the privacy cover whenever the scene isn't active, drawn synchronously so the app-switcher snapshot never shows
 // a Mac.
+// M2 / Carbon A.3: the pane a new dial asks for is exactly the session's picture pane in the resolved layout
+// (`SessionContainer.pictureSlotSize`, the safe area measured on a reader that keeps to it), so no RESIZE follows the
+// first picture; the window's app lock feeds the session's Mac Auto-Unlock (its context, and each time it opens).
 import DarkoCore
 import DuoDerived
+import LocalAuthentication
 import SillPosture
 import SwiftUI
 import UIKit
@@ -30,19 +35,40 @@ struct RootRouter: View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
-                // The whole display: the posture and the fold in the display's own space.
-                GeometryReader { geo in
-                    let inputs = LayoutInputs(posture: Self.postureInput(DuoPosture.read(geo, duoEnvironment),
-                                                                         size: geo.size),
-                                              size: geo.size, compact: sizeClass == .compact)
-                    Color.clear
-                        .onChange(of: inputs, initial: true) { _, new in resolve(new) }
-                        .onAppear {
-                            model.noteScreen(size: geo.size, scale: displayScale)
-                            model.applyLaunchArguments(CommandLine.arguments)
-                        }
+                // The whole display: the posture and the fold in the display's own space. The safe area is measured
+                // as the session measures it (an outer reader that keeps to it, an inner one that fills the display).
+                GeometryReader { safe in
+                    let safeFrame = safe.frame(in: .global)
+                    let safeInsets = safe.safeAreaInsets
+                    GeometryReader { geo in
+                        let inputs = LayoutInputs(posture: Self.postureInput(DuoPosture.read(geo, duoEnvironment),
+                                                                             size: geo.size),
+                                                  size: geo.size, compact: sizeClass == .compact,
+                                                  insets: SessionContainer.insets(safe: safeFrame,
+                                                                                  full: geo.frame(in: .global),
+                                                                                  reported: [safeInsets,
+                                                                                             geo.safeAreaInsets]))
+                        Color.clear
+                            .onChange(of: inputs, initial: true) { _, new in resolve(new) }
+                            .onAppear {
+                                model.noteScreen(size: geo.size, scale: displayScale)
+                                model.applyLaunchArguments(CommandLine.arguments)
+                            }
+                    }
+                    .ignoresSafeArea()
                 }
-                .ignoresSafeArea()
+            }
+            // The Single Window picker, over whichever screen is up: a Single Window dial lists the Mac's windows
+            // before any picture, while the connect screen still shows, so the sheet can't wait for the session's
+            // screen. Never over the lock (it comes back once the lock opens); cancelling at connect ends the dial,
+            // mid-session goes back to the display.
+            .sheet(isPresented: Binding(get: { model.windowChoices != nil && !lock.locked },
+                                        set: { shown in
+                                            if !shown, !lock.locked, model.windowChoices != nil {
+                                                model.cancelWindowPicker()
+                                            }
+                                        })) {
+                WindowPickerSheet(model: model, windows: model.windowChoices ?? [])
             }
             .overlay {
                 if lock.locked {
@@ -60,6 +86,13 @@ struct RootRouter: View {
                 presentation.pictureLocked = locked
                 if locked { presentation.releaseHeldInput() }
                 model.setLocked(locked)
+                // Mac Auto-Unlock reads the saved password with the app lock's own context (no second prompt).
+                if !locked { model.appLockPassed() }
+            }
+            .onAppear {
+                let lock = self.lock
+                model.appLockContext = { [weak lock] in lock?.autoUnlockContext as? LAContext }
+                model.appLockOn = { [weak lock] in lock?.required ?? false }
             }
     }
 
@@ -85,6 +118,8 @@ struct RootRouter: View {
         var posture: PostureInput
         var size: CGSize
         var compact: Bool
+        /// The display's safe area (the status bar, the home indicator, a landscape iPhone's island).
+        var insets = EdgeInsets()
     }
 
     private func resolve(_ inputs: LayoutInputs) {
@@ -97,14 +132,17 @@ struct RootRouter: View {
         let layout = ClientLayoutResolver.resolve(form: form, posture: inputs.posture, size: inputs.size,
                                                   horizontalSizeClass: inputs.compact ? .compact : .regular)
         presentation.layoutChanged(to: layout)
-        model.notePane(Self.estimatedPane(layout: layout, size: inputs.size))
+        model.notePane(Self.estimatedPane(layout: layout, size: inputs.size, insets: inputs.insets,
+                                          showsDeck: presentation.showsDeck))
     }
 
-    /// The picture pane a new connection asks for before the canvas has measured it (the laptop's top half; the
-    /// whole display otherwise).
-    static func estimatedPane(layout: ClientLayout, size: CGSize) -> CGSize {
-        if case let .duoLaptop(fold) = layout { return CGSize(width: size.width, height: max(1, fold.minY)) }
-        return size
+    /// The picture pane a new connection asks for before the canvas has measured it: exactly the session's picture
+    /// pane in this layout (`SessionContainer.pictureSlotSize`: the controls bar, the deck and its band, the side
+    /// column, the safe area and the fold taken off), so the first picture needs no RESIZE (Carbon A.3).
+    static func estimatedPane(layout: ClientLayout, size: CGSize, insets: EdgeInsets = EdgeInsets(),
+                              showsDeck: Bool = true) -> CGSize {
+        let slot = SessionContainer.pictureSlotSize(layout: layout, size: size, insets: insets, showsDeck: showsDeck)
+        return CGSize(width: max(1, slot.width), height: max(1, slot.height))
     }
 
     /// SillPosture's reading as DarkoCore's input: the pose, and the fold band across (laptop) or down (book).

@@ -3,7 +3,7 @@
 // runs in unit tests); LocalAuthentication kept on the main actor for Swift 6 (the reply-handler form, so no
 // `LAContext` crosses isolation); a relock-after setting (Immediately / 1 / 5 / 15 min, default 1) instead of Duo's
 // fixed 5 min; lock reasons; the privacy cover over the app-switcher snapshot (which Duo lacks); a manual lock only
-// while the requirement is on.
+// while the requirement is on; `onDisabled` whenever the requirement goes off (M2: saved Mac passwords go with it).
 import Foundation
 import LocalAuthentication
 import Observation
@@ -21,6 +21,14 @@ public protocol DeviceAuthenticator: AnyObject {
     func authenticate(reason: String) async -> Result<any AuthenticationContext, any Error>
     /// The device's abilities may have changed (a request finished, the app came back): read them again.
     func refreshDevice()
+    /// The device can authenticate its owner at all (`.deviceOwnerAuthentication`: a passcode is set), as of the last
+    /// `refreshDevice`. False: there is nothing to unlock with, so the lock must never close.
+    func canAuthenticate() -> Bool
+}
+
+extension DeviceAuthenticator {
+    /// Fakes that don't model the device have a passcode (the real one reads it: `LocalDeviceAuthenticator`).
+    public func canAuthenticate() -> Bool { true }
 }
 
 /// The real authenticator: `LAContext` with `.deviceOwnerAuthentication`, on the main actor.
@@ -43,6 +51,10 @@ public final class LocalDeviceAuthenticator: DeviceAuthenticator {
     }
 
     public func refreshDevice() { UnlockMethod.Device.refresh() }
+
+    /// `LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)`, from the kept device read
+    /// (`UnlockMethod.Device`), so no synchronous LocalAuthentication call lands while a request is pending.
+    public func canAuthenticate() -> Bool { Self.deviceCanAuthenticate() }
 
     /// The device can do the app lock at all (passcode set, so biometrics or the passcode).
     public static func deviceCanAuthenticate() -> Bool { UnlockMethod.Device.now.canAuthenticate }
@@ -79,7 +91,10 @@ public enum RelockInterval: Int, CaseIterable, Identifiable, Sendable, Codable {
 
 /// The app lock. Behind the "Require Face ID" (or Touch ID / Passcode) setting, ON by default. When on: locked at
 /// launch and after `relockAfter` in the background; unlocked with biometrics, the device passcode as the fallback.
-/// Turning it on or off asks first. Tests skip it only through `bypass`.
+/// Turning it on or off asks first. Tests skip it only through `bypass`. A device with no passcode is never locked:
+/// there would be nothing to unlock with, and a locked app can't turn its lock off, so the owner would be shut out.
+/// The lock stays off for that run (the stored setting is kept for when a passcode is set), and turning it on says to
+/// set a passcode first.
 ///
 /// Scene phases (feed them in order with `scenePhaseChanged`):
 /// - `.inactive`: the privacy cover goes up at once (the app-switcher snapshot is taken after).
@@ -109,7 +124,8 @@ public final class AppLock {
         case active, inactive, background
     }
 
-    /// Whether the lock is on. Stored in UserDefaults; no stored value means on.
+    /// Whether the lock is on. Stored in UserDefaults; no stored value means on. Off, whatever is stored, while the
+    /// device has no passcode.
     public private(set) var required: Bool
     public private(set) var locked: Bool
     public private(set) var lockReason: LockReason?
@@ -132,6 +148,10 @@ public final class AppLock {
     @ObservationIgnored public private(set) var authContext: (any AuthenticationContext)?
     /// Called with `access` whenever it changes.
     @ObservationIgnored public var onAccessChange: ((AppAccess.State) -> Void)?
+    /// Called whenever `required` goes from true to false: `setRequired(false)` succeeded, or the device's passcode
+    /// went (`openWithoutPasscode`). Secrets that may only be read with this lock's context (Unlock Automatically's
+    /// saved Mac passwords) are deleted here. Never called for a lock that starts off.
+    @ObservationIgnored public var onDisabled: (() -> Void)?
     @ObservationIgnored private var lastReportedAccess: AppAccess.State?
 
     private let defaults: UserDefaults
@@ -145,7 +165,9 @@ public final class AppLock {
         self.defaults = defaults
         self.authenticator = authenticator
         self.now = now
-        let on = passedForPicture || (!bypass && Self.isOn(in: defaults))
+        authenticator.refreshDevice() // before any request, and before the device's abilities are read
+        // No passcode: never locked (nothing could unlock it, and a locked app can't turn the setting off).
+        let on = passedForPicture || (!bypass && authenticator.canAuthenticate() && Self.isOn(in: defaults))
         required = on
         let startsLocked = passedForPicture ? false : on
         locked = startsLocked
@@ -153,7 +175,6 @@ public final class AppLock {
         autoAskDue = startsLocked
         relockAfter = (defaults.object(forKey: Self.relockKey) as? Int).flatMap { RelockInterval(rawValue: $0) }
             ?? .default
-        authenticator.refreshDevice() // before any request
     }
 
     /// The app's own lock with the device's LocalAuthentication.
@@ -204,7 +225,10 @@ public final class AppLock {
     /// active after inactive alone changes nothing.
     public func willEnterForeground() {
         guard backgroundedAt != nil else { return }
-        if !busy { authenticator.refreshDevice() } // Settings may have changed while away
+        if !busy {
+            authenticator.refreshDevice() // Settings may have changed while away
+            if !authenticator.canAuthenticate() { openWithoutPasscode() } // the passcode was turned off
+        }
         if Self.shouldLock(required: required, backgroundedAt: backgroundedAt, now: now(), relockAfter: relockAfter) {
             lock(.timeout)
         }
@@ -235,6 +259,22 @@ public final class AppLock {
     public func lockNow() {
         guard required else { return }
         lock(.manual)
+    }
+
+    /// The device has no passcode: the lock goes off for this run and opens, as at a launch without one. The stored
+    /// setting is kept, so the lock is back once a passcode is set and the app relaunches (or it is turned on).
+    private func openWithoutPasscode() {
+        let wasRequired = required
+        required = false
+        authContext?.invalidate()
+        authContext = nil
+        if locked {
+            locked = false
+            lockReason = nil
+            autoAskDue = false
+            accessMayHaveChanged()
+        }
+        if wasRequired { onDisabled?() }
     }
 
     private func lock(_ reason: LockReason) {
@@ -280,15 +320,26 @@ public final class AppLock {
             accessMayHaveChanged()
         case let .failure(error):
             message = Self.describe(error, hardware: UnlockMethod.hardware)
+            // The passcode went while the app was open (a failed unlock is the first to know): nothing could ever
+            // unlock it, so it opens rather than shutting the owner out.
+            if !authenticator.canAuthenticate() { openWithoutPasscode() }
         }
     }
 
     // MARK: Settings
 
-    /// Turning the lock on asks first, so it is known to work before it can lock the owner out. Turning it off asks
-    /// too: the setting is part of what the lock protects.
+    /// Turning the lock on asks first, so it is known to work before it can lock the owner out; on a device with no
+    /// passcode it is refused at once, with a message saying to set one. Turning it off asks too: the setting is part
+    /// of what the lock protects.
     public func setRequired(_ on: Bool) async {
         guard on != required, !busy, !locked else { return }
+        if on {
+            authenticator.refreshDevice() // a passcode may have been set since the last read (Settings in Split View)
+            guard authenticator.canAuthenticate() else {
+                message = UnlockMethod.noPasscodeText(hardware: UnlockMethod.hardware)
+                return
+            }
+        }
         busy = true
         defer { busy = false }
         let answer = await authenticator.authenticate(reason: UnlockMethod.current.setRequiredReason(on))
@@ -306,6 +357,7 @@ public final class AppLock {
             defaults.set(on, forKey: Self.settingKey)
             message = nil
             accessMayHaveChanged()
+            if !on { onDisabled?() }
         case let .failure(error):
             message = Self.describe(error, hardware: UnlockMethod.hardware)
         }

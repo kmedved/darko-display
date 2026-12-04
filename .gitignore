@@ -30,3 +30,6 @@ Signing.local.xcconfig
 # Rust & Go artifacts
 target/
 *.xcframework/
+
+# Local agent notes (never commit)
+.agents/

@@ -1321,3 +1321,79 @@ struct AudioPlayoutLeadTests {
         check(r.packets.suffix(100).allSatisfy { $0.decision.ear - $0.decision.picture >= 1.0 / 60 - 0.0002 }, "…the sound a frame behind it")
     }
 }
+
+// MARK: - One presented picture, one frame (darko-display)
+
+@Suite("Playout: a presented picture is one frame, however many tiles it repainted")
+struct AudioPlayoutPresentedPictureTests {
+    /// A model at home, as a Viewer has it 10 s in: the presented lead, 480-frame packets, a 5 ms IO buffer, no
+    /// output latency, and a floor of 20 ms. Its need is the cover's start 40 + a packet 10 + IO 5 + 2 = 57 ms.
+    private static func model() -> AudioPlayout {
+        var m = AudioPlayout()
+        _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
+        m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        _ = m.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)
+        return m
+    }
+
+    /// What `AudioOutput.picturePresented` does with Glass Act's report of one flip.
+    private static func present(_ m: inout AudioPlayout, captureTimestampsUS: [UInt64], presentedUS: UInt64) {
+        guard let f = AudioPlayout.presentedFrame(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS)
+        else { return }
+        m.frame(stamp: f.stamp, arrival: f.arrival)
+    }
+
+    /// 60 ordinary pictures (presented 30 ms after their capture, one tile each), then one slow repaint: 240 tiles
+    /// of one capture, presented 180 ms after it.
+    private static func feed(_ m: inout AudioPlayout, slowRepaintStamps: [UInt64]) {
+        for k in 0..<60 {
+            let presented = UInt64(10_000_000 + k * 16_667)
+            present(&m, captureTimestampsUS: [presented - 30_000], presentedUS: presented)
+        }
+        present(&m, captureTimestampsUS: slowRepaintStamps, presentedUS: 11_000_000)
+    }
+
+    @Test("Astra #5: a 240-tile repaint counts as one picture: the delay stays at the need (57 ms), not 185 ms")
+    func repaintOfManyTiles() {
+        let now = 11.0
+        let slow = [UInt64](repeating: 11_000_000 - 180_000, count: 240)
+
+        var tiles = Self.model()
+        Self.feed(&tiles, slowRepaintStamps: slow)
+        var once = Self.model()
+        Self.feed(&once, slowRepaintStamps: [11_000_000 - 180_000])
+        let delay = tiles.delay(now: now, lag: tiles.pictureLag(now: now))
+        let delayOnce = once.delay(now: now, lag: once.pictureLag(now: now))
+        check(abs(delay - delayOnce) < 1e-12, "240 tiles = the repaint reported once: \(ms(delay)) vs \(ms(delayOnce))")
+        check(abs(delay - 0.057) < 1e-9, "the need decides: 40 + 10 + 5 + 2 = 57 ms (\(ms(delay)))")
+        let lag = tiles.pictureLag(now: now) ?? .nan
+        check(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "the picture's lag is the ordinary pictures' median (\(ms(lag)))")
+
+        // Each tile counted as a picture (what AudioOutput did): 240 of 300 frames outvote the rest.
+        var perTile = Self.model()
+        for k in 0..<60 {
+            let presented = UInt64(10_000_000 + k * 16_667)
+            perTile.frame(stamp: Double(presented - 30_000) / 1_000_000, arrival: Double(presented) / 1_000_000)
+        }
+        for us in slow { perTile.frame(stamp: Double(us) / 1_000_000, arrival: 11.0) }
+        let jumped = perTile.delay(now: now, lag: perTile.pictureLag(now: now))
+        check(abs(jumped - (0.180 - 0.020 + 0.5 / 60 + 1.0 / 60)) < 1e-9 && abs(jumped - 0.185) < 1e-3,
+              "per tile, the delay would jump to the repaint's lag + a frame: \(ms(jumped))")
+    }
+
+    @Test("a picture's stamp: the newest of its tiles, none for no stamp")
+    func pictureStamp() {
+        let f = AudioPlayout.presentedFrame(captureTimestampsUS: [10_900_000, 10_970_000, 0, 10_950_000],
+                                            presentedUS: 11_000_000)
+        check(f.map { abs($0.stamp - 10.970) < 1e-12 && abs($0.arrival - 11.0) < 1e-12 } == true,
+              "the newest capture (a late repair tile in the same flip adds nothing)")
+        check(AudioPlayout.presentedFrame(captureTimestampsUS: [], presentedUS: 11_000_000) == nil, "no tiles: no frame")
+        check(AudioPlayout.presentedFrame(captureTimestampsUS: [0, 0], presentedUS: 11_000_000) == nil, "no stamps: no frame")
+
+        // A flip of mixed captures is one frame at the newest: the window holds one more frame, at 30 ms.
+        var m = Self.model()
+        Self.feed(&m, slowRepaintStamps: [11_000_000 - 30_000] + [UInt64](repeating: 11_000_000 - 400_000, count: 200))
+        let lag = m.pictureLag(now: 11.0) ?? .nan
+        check(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "late tiles in the flip leave the lag alone (\(ms(lag)))")
+    }
+}

@@ -120,6 +120,45 @@ struct SessionLayoutTests {
         try expectTargets(r)
     }
 
+    @Test("Phone portrait: the controls sit below the status bar, the deck above the home indicator")
+    func phonePortraitClearsTheStatusBar() async throws {
+        let (_, presentation) = Fixtures.session(layout: .phonePortrait)
+        // An iPhone's status bar with the Dynamic Island (59 pt), and its home indicator (34 pt).
+        let r = Rendered(SessionContainer(presentation: presentation, canvasOverride: Fixtures.canvas),
+                         size: Fixtures.phonePortraitSize,
+                         safeArea: UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0))
+        defer { r.close() }
+        await r.settle()
+        let insets = r.host.view.safeAreaInsets
+        #expect(insets.top >= 59, "safe area \(insets)")
+
+        let controls = r.probes.filter { $0.id.hasPrefix("darko.control.") }
+        #expect(!controls.isEmpty, "probes: \(r.probes)")
+        for c in controls {
+            #expect(c.frame.minY >= insets.top - 0.5, "\(c.id) at \(c.frame) is under the status bar (\(insets.top) pt)")
+        }
+        let picture = try #require(r.probe("darko.picture"), "probes: \(r.probes)")
+        #expect(picture.frame.minY >= insets.top - 0.5, "picture at \(picture.frame)")
+        let bottom = Fixtures.phonePortraitSize.height - insets.bottom
+        for id in ["darko.trackpad", "darko.clickColumn", "darko.band"] {
+            let p = try #require(r.probe(id), "\(id) missing; probes: \(r.probes)")
+            #expect(p.frame.maxY <= bottom + 0.5, "\(id) at \(p.frame) is under the home indicator")
+        }
+        try expectTargets(r)
+    }
+
+    @Test("The safe-area insets come from the frames, and a reader's report never lowers them")
+    func safeAreaInsetsFromFrames() {
+        let full = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let safe = CGRect(x: 0, y: 62, width: 402, height: 874 - 62 - 34)
+        let e = SessionContainer.insets(safe: safe, full: full, reported: [EdgeInsets()])
+        #expect(e.top == 62 && e.bottom == 34 && e.leading == 0 && e.trailing == 0)
+        // A full-screen reader reports none; one that does report counts.
+        let reported = SessionContainer.insets(safe: full, full: full,
+                                               reported: [EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)])
+        #expect(reported.top == 59 && reported.bottom == 34)
+    }
+
     @Test("iPad: the picture is aspect-fit and every target is at least 44 pt")
     func padTargets() async throws {
         let (_, presentation) = Fixtures.session(layout: .pad)

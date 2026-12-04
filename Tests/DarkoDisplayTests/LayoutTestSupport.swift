@@ -14,15 +14,20 @@ struct Probe: CustomStringConvertible {
     var description: String { "\(id) \(frame)" }
 }
 
-/// A view in its own window at `size`, with no safe area (the frames are the layout's own).
+/// A view in its own window at `size`, with no safe area (the frames are the layout's own), or with the window's own
+/// plus `safeArea` (a status bar and home indicator, say).
 @MainActor
 final class Rendered<Content: View> {
     let window: UIWindow
     let host: UIHostingController<Content>
 
-    init(_ content: Content, size: CGSize) {
+    init(_ content: Content, size: CGSize, safeArea: UIEdgeInsets? = nil) {
         host = UIHostingController(rootView: content)
-        host.safeAreaRegions = []
+        if let safeArea {
+            host.additionalSafeAreaInsets = safeArea
+        } else {
+            host.safeAreaRegions = []
+        }
         // The test host's own scene (its window is empty).
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
         window = UIWindow(windowScene: scene)

@@ -47,6 +47,15 @@ copy "$SRCROOT/Packages/SillDerived/LICENSE" "SillDerived-LICENSE.txt"
 copy "$SRCROOT/Packages/SillDerived/NOTICE" "SillDerived-NOTICE.txt"
 copy "$SRCROOT/Packages/DarkoAudio/LICENSE" "DarkoAudio-LICENSE.txt"
 copy "$SRCROOT/Packages/DarkoAudio/NOTICE" "DarkoAudio-NOTICE.txt"
+# DarkoICE.xcframework (Packages/DarkoRelay, every app): Pion (MIT), the Go runtime and golang.org/x (BSD-3-Clause +
+# PATENTS), google/uuid and wlynxg/anet (BSD-3-Clause). Licenses/ keeps a copy of Go/DarkoICE's list; a stale copy
+# fails the build.
+GO_NOTICES="$SRCROOT/Go/DarkoICE/THIRD_PARTY_NOTICES.md"
+GO_NOTICES_COPY="$SRCROOT/Licenses/Go-DarkoICE-THIRD_PARTY_NOTICES.txt"
+[ -f "$GO_NOTICES" ] || fail "missing $GO_NOTICES"
+cmp -s "$GO_NOTICES" "$GO_NOTICES_COPY" ||
+	fail "$GO_NOTICES_COPY differs from $GO_NOTICES (cp it over after a Go dependency bump)"
+copy "$GO_NOTICES_COPY" "Go-DarkoICE-THIRD_PARTY_NOTICES.txt"
 # darko-display itself (MIT).
 copy "$SRCROOT/LICENSE" "DarkoDisplay-LICENSE.txt"
 
