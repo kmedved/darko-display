@@ -32,7 +32,9 @@ import os
 /// `INPUT_LEASE_ACK` drive the lease gate; the rest go to the main actor. A timer samples the engine and sends `FIDELITY_STATE` on change, debounced
 /// (250 ms), and watches the packet path: on a relayed (TURN) path Hybrid and Compressed get
 /// `options.relayedCeiling`'s video and tile caps, so a relay's monthly quota isn't spent on Hybrid's unbounded
-/// video; Strict Lossless is never capped.
+/// video; Strict Lossless is never capped. The same timer logs, every `audioTelemetrySeconds` (2 s, the Host's
+/// telemetry cadence) while the Mac's sound goes, a line of the audio pipeline's counters since the last
+/// (`audioTelemetry`: packets out, and silence suppression's held blocks, keepalives, silences and resumes).
 ///
 /// **Input freshness lease** (`DarkoFeatures.inputLease`, Astra's 3-second blackout fix): with the feature in force
 /// the session issues `INPUT_LEASE` every `inputLeaseHeartbeatMs` (unchanged desktops included), and every INPUT
@@ -114,6 +116,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var lockPollSeconds: Double
         /// One `OVERVIEW_THUMB` chunk per this interval on the bulk stream.
         public var overviewChunkIntervalSeconds: Double
+        /// While the Mac's sound goes, a line of what it sent (`audioTelemetry`) this often: Glass Act's telemetry
+        /// cadence (the Host's `bw …` line). 0: none.
+        public var audioTelemetrySeconds: Double
 
         public init(stateDebounceSeconds: Double = 0.25, statePollSeconds: Double = 0.05,
                     captureTargetDebounceSeconds: Double = 0.4, holdVideoQuietFloorTicks: Int = 600,
@@ -125,7 +130,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                     inputLeaseAutoHeartbeat: Bool = true,
                     relayedCeiling: CompressedParams? = DarkoHostSession.relayedDefaultCeiling,
                     lockPollSeconds: Double = 0.5,
-                    overviewChunkIntervalSeconds: Double = DarkoStreamBulkPacer.defaultInterval) {
+                    overviewChunkIntervalSeconds: Double = DarkoStreamBulkPacer.defaultInterval,
+                    audioTelemetrySeconds: Double = 2) {
             self.stateDebounceSeconds = stateDebounceSeconds
             self.statePollSeconds = statePollSeconds
             self.captureTargetDebounceSeconds = captureTargetDebounceSeconds
@@ -141,6 +147,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             self.relayedCeiling = relayedCeiling
             self.lockPollSeconds = lockPollSeconds
             self.overviewChunkIntervalSeconds = overviewChunkIntervalSeconds
+            self.audioTelemetrySeconds = audioTelemetrySeconds
         }
     }
 
@@ -304,6 +311,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var requestScaleChange: (@MainActor @Sendable (Int?) -> Void)?
         var onLog: (@Sendable (String) -> Void)?
         var counters = Counters()
+        /// The audio pipeline once made (main makes it; its counters are read on the engine queue). Outlives
+        /// connections.
+        var audioPipeline: AudioPipeline?
 
         mutating func resetConnection() {
             stream = nil
@@ -373,6 +383,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var ceilingEncoders: [WeakCeilingEncoder] = []
     private var stateTimer: (any DispatchSourceTimer)?
     private var pendingState: (state: FidelityState, sinceNS: UInt64)?
+    /// The audio counters at the last audio line, and when (`reportAudio`).
+    private var audioReported: (atNS: UInt64, counters: AudioPipeline.Counters)?
     /// The heartbeat's timer (made and cancelled here; it fires on `leaseQueue`).
     private var leaseTimer: (any DispatchSourceTimer)?
     private var injectRelease: SyntheticReleaseInjector?
@@ -949,7 +961,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         let every = max(options.statePollSeconds, 0.005)
         let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
         timer.schedule(deadline: .now() + every, repeating: every, leeway: .milliseconds(5))
-        timer.setEventHandler { [weak self] in self?.pollFidelityState() }
+        timer.setEventHandler { [weak self] in
+            self?.pollFidelityState()
+            self?.reportAudio()
+        }
         timer.resume()
         stateTimer = timer
     }
@@ -979,10 +994,47 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
     }
 
+    /// Every `audioTelemetrySeconds` (engine queue, on the state timer): what the Mac's sound sent since the last
+    /// line (`audioTelemetry`), while it sends; nothing while it sends nothing.
+    private func reportAudio() {
+        guard options.audioTelemetrySeconds > 0, let pipeline = shared.withLockUnchecked({ $0.audioPipeline }) else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let counters = pipeline.counters
+        guard let last = audioReported else {
+            audioReported = (now, counters)
+            return
+        }
+        guard now &- last.atNS >= UInt64(options.audioTelemetrySeconds * 1_000_000_000) else { return }
+        audioReported = (now, counters)
+        if let line = Self.audioTelemetry(counters, since: last.counters) { say(line) }
+    }
+
+    /// One line of the audio pipeline's counters since `before`, in the Host's telemetry style: the packets sent
+    /// and, when silence suppression did anything, one field for it: the silent blocks held back, the keepalives
+    /// among the packets, and the silences (packets stopped) and resumes (sound back). Nil when nothing was sent or
+    /// held back (no sound).
+    ///
+    ///     darko: audio out 100
+    ///     darko: audio out 3 · dtx held 197, keepalives 2, silences 1, resumes 0
+    public static func audioTelemetry(_ now: AudioPipeline.Counters, since before: AudioPipeline.Counters) -> String? {
+        let out = now.packetsOut - before.packetsOut
+        let held = now.packetsSuppressed - before.packetsSuppressed
+        let keepalives = now.keepalives - before.keepalives
+        let silences = now.silences - before.silences
+        let resumes = now.resumes - before.resumes
+        guard out > 0 || held > 0 else { return nil }
+        var line = "darko: audio out \(out)"
+        if held > 0 || keepalives > 0 || silences > 0 || resumes > 0 {
+            line += " · dtx held \(held), keepalives \(keepalives), silences \(silences), resumes \(resumes)"
+        }
+        return line
+    }
+
     private func endOnEncodeQueue() {
         stateTimer?.cancel()
         stateTimer = nil
         pendingState = nil
+        audioReported = nil
         stopInputLease(releasing: true)
         leaseLock.withLockUnchecked { l in
             l.engineReady = false
@@ -1502,6 +1554,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
         p.onLog = { @Sendable [weak self] line in self?.shared.withLockUnchecked { $0.onLog }?(line) }
         pipelineStorage = p
+        shared.withLockUnchecked { $0.audioPipeline = p }
         return p
     }
 

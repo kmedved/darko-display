@@ -14,6 +14,10 @@
 // - `Status` adds the source kind and the wire status (`AudioStreamStatus`); logging goes to os.Logger
 //   and an optional `onLog` hook instead of print; Sill's Stats counters became `counters`.
 // - Swift 6: `AudioSource` is Sendable with @Sendable callbacks; shared state is under locks or confined.
+// - Silence suppression (`AudioSilenceGate`, between the packetizer and the encoder): while the Mac makes no
+//   sound, no packets but one a second, each a segment of its own; sound after a silence starts its segment
+//   a block early. Nothing new on the wire (a capture gap makes the same packets). Its counters are in
+//   `counters`. A block that fails to encode makes the next packet a segment's first.
 // - The source rule, the retry (#365), the encoder warm-up (`prepare`) and the epoch logic are unchanged.
 
 public import Foundation
@@ -55,6 +59,10 @@ func hostSay(_ line: String) { hostLog.info("\(line, privacy: .public)") }
 /// Epochs: a new encoder is a new epoch (UInt16, wrapping): another source, a source started again, a new
 /// PCM format. Its format message goes out before the epoch's first packet, and the packets' seq counts
 /// from 0 in each.
+///
+/// Silence: while the Mac makes no sound (digital silence, past 0.4 s of it), no packet goes but one a second
+/// (`AudioSilenceGate`); each block sent after one held back starts a segment, and sound after a silence
+/// starts it a block early. `seq` counts the packets sent, so it never skips.
 ///
 /// Stamps: each packet's `captureUS` is the Host's mach µs of its first decoded sample (the block's host
 /// time, which the source took from ScreenCaptureKit's presentation time stamp, or from its arrival on
@@ -160,10 +168,15 @@ public final class AudioPipeline: @unchecked Sendable {   // main-actor state, a
     private var live = 0                 // the generation whose chunks count
     private var info = (kind: AudioSourceKind.test, label: "")
     private var packetizer: AudioPacketizer?
+    private var gate: AudioSilenceGate?
     private var encoder: AudioEncoder?
     private var epoch: UInt16 = 0
     private var seq: UInt32 = 0
     private var gapsSeen = 0
+    /// The epoch's gate's counts already added to `counters`.
+    private var gateSeen = (suppressed: 0, keepalives: 0, silences: 0, resumes: 0)
+    /// A block failed to encode: what the converter holds is unknown, so the next packet starts clean.
+    private var encoderStale = false
     private var encoderUnavailable = false
     private var formatRefused = false
     private var sinkFailed = false
@@ -178,6 +191,16 @@ public final class AudioPipeline: @unchecked Sendable {   // main-actor state, a
         public var gaps = 0
         /// Epochs begun.
         public var epochs = 0
+        /// Silence suppression (`AudioSilenceGate`): silent blocks never sent (a packet's worth each),
+        /// packets sent while silent to keep the Viewer's output alive (in `packetsOut` too), the times the
+        /// packets stopped for a silence, and the times sound came back after one.
+        public var packetsSuppressed = 0
+        public var keepalives = 0
+        public var silences = 0
+        public var resumes = 0
+
+        /// All zero.
+        public init() {}
     }
     private let shared = Locked((counters: Counters(), format: AudioFormatMessage?.none))
 
@@ -185,7 +208,17 @@ public final class AudioPipeline: @unchecked Sendable {   // main-actor state, a
     /// The live epoch's format (nil while no epoch runs): what a reopened darko stream gets first.
     public var currentFormat: AudioFormatMessage? { shared.withLock { $0.format } }
 
-    public init() {}
+    /// Silence suppression on (every epoch's blocks through `AudioSilenceGate`). Off, every block is a packet,
+    /// as before it: for the tests' before-and-after.
+    let suppressesSilence: Bool
+
+    public convenience init() {
+        self.init(suppressesSilence: true)
+    }
+
+    init(suppressesSilence: Bool) {
+        self.suppressesSilence = suppressesSilence
+    }
 
     // MARK: The encoder, ready before the first chunk
 
@@ -440,8 +473,8 @@ public final class AudioPipeline: @unchecked Sendable {   // main-actor state, a
     }
 
     /// A chunk from the source of generation `g`: into the packetizer, each block it completes through the
-    /// encoder, each packet stamped with `captureUS` and handed on. The first chunk of a source, or of a
-    /// new format, makes the epoch's encoder and its format message.
+    /// silence gate and the encoder, each packet stamped with `captureUS` and handed on. The first chunk of a
+    /// source, or of a new format, makes the epoch's encoder and its format message.
     private func took(_ chunk: PCMChunk, generation g: Int) {
         guard g == live, !encoderUnavailable else { return }
         shared.withLock { $0.counters.chunksIn += 1 }
@@ -457,14 +490,40 @@ public final class AudioPipeline: @unchecked Sendable {   // main-actor state, a
         }
         packetizer = p
         for block in blocks {
-            if block.segmentStart { enc.reset() }
-            guard let packet = enc.encode(block.samples) else { continue }
-            // The Host clock, as it is: mach µs of the packet's first decoded sample. Never the wall clock.
-            let message = AudioPacketsMessage(epoch: epoch, seq: seq, segmentStart: block.segmentStart,
-                                              captureUS: HostClock.microseconds(fromSeconds: block.hostTime), packets: [packet])
-            seq &+= 1
-            shared.withLock { $0.counters.packetsOut += 1 }
-            emit(.packets(message))
+            // Silence suppression: nothing, the block, or a resume's pre-roll and then the block.
+            for var b in gate?.admit(block) ?? [block] {
+                if encoderStale {
+                    b.segmentStart = true
+                    encoderStale = false
+                }
+                if b.segmentStart { enc.reset() }
+                guard let packet = enc.encode(b.samples) else {
+                    encoderStale = true
+                    continue
+                }
+                // The Host clock, as it is: mach µs of the packet's first decoded sample. Never the wall clock.
+                let message = AudioPacketsMessage(epoch: epoch, seq: seq, segmentStart: b.segmentStart,
+                                                  captureUS: HostClock.microseconds(fromSeconds: b.hostTime), packets: [packet])
+                seq &+= 1
+                shared.withLock { $0.counters.packetsOut += 1 }
+                emit(.packets(message))
+            }
+        }
+        countGate()
+    }
+
+    /// The gate's new counts into `counters`.
+    private func countGate() {
+        guard let gt = gate else { return }
+        let now = (suppressed: gt.suppressed, keepalives: gt.keepalives, silences: gt.silences, resumes: gt.resumes)
+        guard now != gateSeen else { return }
+        let was = gateSeen
+        gateSeen = now
+        shared.withLock {
+            $0.counters.packetsSuppressed += now.suppressed - was.suppressed
+            $0.counters.keepalives += now.keepalives - was.keepalives
+            $0.counters.silences += now.silences - was.silences
+            $0.counters.resumes += now.resumes - was.resumes
         }
     }
 
@@ -494,9 +553,12 @@ public final class AudioPipeline: @unchecked Sendable {   // main-actor state, a
         epoch &+= 1
         seq = 0
         gapsSeen = 0
+        encoderStale = false
         encoder = enc
         packetizer = AudioPacketizer(framesPerPacket: enc.framesPerPacket, priming: enc.priming, channels: chunk.channels,
                                      sampleRate: chunk.sampleRate)
+        gate = suppressesSilence ? AudioSilenceGate(framesPerPacket: enc.framesPerPacket, sampleRate: chunk.sampleRate) : nil
+        gateSeen = (0, 0, 0, 0)
         let format = AudioFormatMessage(epoch: epoch, codec: .aacELD, sampleRate: UInt32(AudioEncoder.sampleRate),
                                         channels: UInt8(AudioEncoder.channels), framesPerPacket: UInt16(enc.framesPerPacket),
                                         primingFrames: UInt16(enc.priming), bitrate: UInt32(clamping: enc.bitrate),

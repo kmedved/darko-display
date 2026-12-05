@@ -23,6 +23,10 @@
 //   one is followed at once, as Sill did. And the lag is held within 0–600 ms (`pictureBounds`, away's
 //   bound on the cover): pictures whose stamps are off from the sound's by an hour (any Host clock mix-up)
 //   delayed the sound by that hour, and kept an hour of it scheduled.
+// - Rule 2's cover is held through a Host's silence suppression (`sparseGap`): while only keepalives come
+//   (segments of one packet, half a second or more apart), the cover keeps the largest it had, and that
+//   ages out 10 s after the sound comes back. A stream with no such run (every Host before suppression)
+//   is played exactly as before.
 // - Every rule, constant and decision is otherwise unchanged.
 
 public import Foundation
@@ -48,7 +52,12 @@ public import Foundation
 ///    arrival − stamp − floor of the last 10 s; 40 ms at home and 150 ms away until the session's
 ///    first 2 s of packets have come, which the window leaves out; home 20–150 ms, away 60–600 ms),
 ///    one packet (the hand's wait, rule 10), the IO buffer, the output latency and 2 ms. It rises the
-///    moment a packet raises the cover, and falls as the window forgets.
+///    moment a packet raises the cover, and falls as the window forgets. A silent Mac's Host sends only a
+///    keepalive a second (DarkoAudioHost's `AudioSilenceGate`): from the second of two segments of one
+///    packet each, `sparseGap` or more apart, the cover holds the largest it had since the first, and keeps
+///    it until 10 s after a packet follows another again (the sound back), as if the keepalives had been the
+///    stream it stood in for. The window alone would have only the keepalives once the sound left it, and
+///    learn the link's rare peaks (a keyframe's burst) again at the first of them, as a gap.
 /// 3. The picture's lag is the median (arrival − stamp − floor) of the frames of the last 2 s, plus the
 ///    picture's lead (`pictureLead`): with frames timed as Glass Act presented them (the default,
 ///    `.presented`), half a refresh; with frames timed at their arrival (Sill, `.arrival`), 1.5 refreshes
@@ -101,6 +110,9 @@ public struct AudioPlayout: Sendable {
     public static let coverGrace = 2.0
     public static let coverHome: ClosedRange<Double> = 0.020...0.150
     public static let coverAway: ClosedRange<Double> = 0.060...0.600
+    /// Rule 2's hold: a segment's first packet stamped this long or more after the packet before it is apart;
+    /// two in a row, the first a segment of one, are keepalives (a silent Mac's: one a second).
+    public static let sparseGap = 0.5
     /// Rule 2's last term, and rule 6's margin beyond the IO buffer.
     public static let margin = 0.002
     /// Rule 3: the window; the fewest frames it is trusted with; the fewest it is followed at once with
@@ -296,6 +308,17 @@ public struct AudioPlayout: Sendable {
     /// Rule 13, above: the packets since the first of an unbroken run above the floor by the step's
     /// threshold, their count, and the smallest and largest of them.
     private var above: (since: Double, count: Int, min: Double, max: Double)?
+    /// Rule 2's hold: the last packet's stamp; whether it started a segment apart (a keepalive, if the next
+    /// one is apart too), and the window's cover (largest − floor, unbounded) when it came; whether only
+    /// keepalives come; and the cover held, kept while they do and until `heldUntil` after.
+    private var lastStamp: Double?
+    private var lastApart = false
+    private var apartCover: Double?
+    private var sparse = false
+    private var held: Double?
+    private var heldUntil = -Double.infinity
+    /// Rule 2's hold on (the tests turn it off to show what it changes).
+    var holdsCover = true
 
     // Rule 3: the frames of the last 2 s, in arrival order and sorted by (arrival − stamp).
     private var frameArrivals: [Double] = []
@@ -501,6 +524,7 @@ public struct AudioPlayout: Sendable {
         }
         remember(key)
         record(raw: arrival - stamp, arrival: arrival)
+        hold(stamp: stamp, segmentStart: segmentStart, arrival: arrival)
         if muted {
             // Nothing decoded: the decoder's next packet starts afresh.
             expectedSeq = nil
@@ -613,6 +637,12 @@ public struct AudioPlayout: Sendable {
                 placedThisSession = false
                 second = Second()
                 behind = []
+                lastStamp = nil
+                lastApart = false
+                apartCover = nil
+                sparse = false
+                held = nil
+                heldUntil = -.infinity
             }
             return out
         }
@@ -639,13 +669,31 @@ public struct AudioPlayout: Sendable {
     /// Rule 1.
     public var floor: Double? { buckets.isEmpty ? floorKept : buckets.map(\.min).min() }
 
-    /// Rule 2's cover.
+    /// Rule 2's cover: the window's, or what is held through keepalives if more.
     public func cover(now: Double) -> Double {
         let start = away ? Self.coverStartAway : Self.coverStartHome
-        guard let begun = sessionStart, now - begun >= Self.coverGrace, let floor,
-              let top = buckets.compactMap(\.max).max() else { return start }
+        guard let begun = sessionStart, now - begun >= Self.coverGrace,
+              let excess = Self.larger(windowCover(), heldCover(at: now)) else { return start }
         let bounds = away ? Self.coverAway : Self.coverHome
-        return min(max(top - floor, bounds.lowerBound), bounds.upperBound)
+        return min(max(excess, bounds.lowerBound), bounds.upperBound)
+    }
+
+    /// The window's largest (arrival − stamp) less the floor, unbounded; nil before it has one.
+    private func windowCover() -> Double? {
+        guard let floor, let top = buckets.compactMap(\.max).max() else { return nil }
+        return top - floor
+    }
+
+    /// Rule 2's hold at `now`: while only keepalives come, and until `heldUntil` after.
+    private func heldCover(at now: Double) -> Double? {
+        guard let held, sparse || now < heldUntil else { return nil }
+        return held
+    }
+
+    private static func larger(_ a: Double?, _ b: Double?) -> Double? {
+        guard let a else { return b }
+        guard let b else { return a }
+        return max(a, b)
     }
 
     /// Rule 2.
@@ -828,6 +876,37 @@ public struct AudioPlayout: Sendable {
         floorKept = floor
     }
 
+    /// Rule 2's hold, from the stream's shape: a segment's first packet `sparseGap` or more after the packet
+    /// before it is apart; one apart after another apart (the first a segment of one) are keepalives. Then
+    /// the cover holds the largest the window had since the first, and keeps it, whatever ages out of the
+    /// window, until a packet follows another again (the sound back): from then it holds 10 s more, as a
+    /// bucket of that moment would. A hold not yet aged out when the next silence comes is held on. A
+    /// stream with no keepalives never holds anything. What is held includes the window's pre-rolls (a
+    /// block late by design, AudioSilenceGate): on a link that jitters over its whole range, up to a block
+    /// more than the continuous stream would cover.
+    private mutating func hold(stamp: Double, segmentStart: Bool, arrival: Double) {
+        let isApart = segmentStart && lastStamp.map { stamp - $0 >= Self.sparseGap } == true
+        let wasApart = lastApart
+        lastStamp = stamp
+        lastApart = isApart
+        guard holdsCover else { return }
+        let window = windowCover()
+        if isApart, wasApart {
+            if !sparse {
+                let still = heldCover(at: arrival)
+                sparse = true
+                held = Self.larger(still, apartCover)
+            }
+            held = Self.larger(held, window)
+        } else if isApart {
+            // Keepalives start so, and so does the sound after a pause: what the window says now.
+            apartCover = window
+        } else if sparse {
+            sparse = false
+            heldUntil = arrival + Double(Self.floorSeconds)
+        }
+    }
+
     /// A packet's value for the cover's window: none in the session's first 2 s.
     private func coverValue(_ raw: Double, _ arrival: Double) -> Double? {
         guard let begun = sessionStart, arrival - begun >= Self.coverGrace else { return nil }
@@ -838,7 +917,8 @@ public struct AudioPlayout: Sendable {
     /// picture's window starts again too: a clock step or a path change moves the frames as it moves
     /// the packets, and a window that held frames from both sides of it would put the guard up to the
     /// step away from where it belongs (a second, for a clock stepped back a second). Until the window
-    /// holds `pictureMinFrames` again there is no guard.
+    /// holds `pictureMinFrames` again there is no guard. Rule 2's hold stays: it is the link's jitter, which a
+    /// step does not move (and keepalives alone make a floor that steps: a few samples a second).
     private mutating func restart(from bucket: Bucket, was old: Double) {
         buckets = [bucket]
         floorKept = bucket.min

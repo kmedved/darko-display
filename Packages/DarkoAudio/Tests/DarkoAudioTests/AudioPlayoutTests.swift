@@ -18,6 +18,9 @@
 //   (AudioPlayout's header): the hand check's late frames are 30, the lead's live model takes 5 frames,
 //   a picture a second late is followed to the 600 ms bound (one half a second late is followed all the
 //   way), and the clock stepped back a second drops the second in one jump or two.
+// - The Host's silence suppression (`World.dtx`): the Mac's blocks go through DarkoAudioHost's
+//   `AudioSilenceGate`, which sends what it sends, the seq counting packets sent. Its scenarios and 1,000
+//   random runs (Sill's worlds with silences) check the Viewer under it.
 //
 // The original's summary: a Host makes the sound's packets (stamps on its own clock, which can drift and
 // step; pauses that start a new segment; packets it skips; a new epoch) and the picture's frames; a link
@@ -30,7 +33,8 @@
 // duplicate never counts toward the floor or the need; at most one frame added or dropped a packet; every
 // kept packet is played or discarded.
 
-import DarkoAudioPlayout
+import DarkoAudioHost
+@testable import DarkoAudioPlayout
 import Foundation
 import Testing
 
@@ -122,6 +126,13 @@ private struct World {
     /// A frame is timed this long after it arrives: decode and the wait for the next vsync, for frames
     /// timed when they were presented (`.presented`); 0 for frames timed at arrival.
     var videoPresent = 0.0
+    /// The Mac's sound is digital silence over these spans (of the content's time), and the Host suppresses
+    /// it: each block goes through DarkoAudioHost's `AudioSilenceGate` (one an epoch, `keepalive` its
+    /// interval), and what the gate sends goes, the seq counting packets sent. Empty: every block goes.
+    var dtx: [(from: Double, to: Double)] = []
+    var keepalive = AudioSilenceGate.keepaliveInterval
+    /// The Viewer holds its cover through keepalives (AudioPlayout rule 2's hold); off, as before it.
+    var holdsCover = true
 
     func host(_ t: Double) -> Double {
         hostBase + t * (1 + hostDrift) + hostSteps.filter { $0.at <= t }.reduce(0) { $0 + $1.by }
@@ -171,6 +182,10 @@ private final class Run {
     var formatsIgnored = 0
     /// The jumps the model reported for the console (`takeJump`): when, how far and why.
     var jumpsMade: [(t: Double, by: Double, cause: AudioPlayout.JumpCause)] = []
+    /// DTX (`World.dtx`): each resume's pre-roll seq (nil: none) and its sound's first seq, and when the
+    /// sound's first block was made; and when each packet was sent (made), in order.
+    var resumes: [(preRoll: UInt32?, onset: UInt32, epoch: Int, at: Double)] = []
+    var sentAt: [Double] = []
     // The output: the timeline starts at t0 (nil: not running), in IO-sized renders.
     var t0: Double?
     var playerEnd: Double?
@@ -185,6 +200,7 @@ private final class Run {
     init(_ w: World, seed: UInt64 = 7) {
         self.w = w
         model = AudioPlayout(pictureLead: w.pictureLead)
+        model.holdsCover = w.holdsCover
         outputLatency = w.outputLatency
         io = w.io
         rng = RNG(seed)
@@ -294,6 +310,12 @@ private final class Run {
         var n = 0
         var bi = 0
         let firstSeq = w.joinAt ?? 0
+        // DTX: the Host's gate, one an epoch, and a block of silence and one of sound for it.
+        func newGate() -> AudioSilenceGate? {
+            w.dtx.isEmpty ? nil : AudioSilenceGate(framesPerPacket: w.F, sampleRate: rate, keepaliveInterval: w.keepalive)
+        }
+        var gate = newGate()
+        let silence = [Float](repeating: 0, count: 2 * w.F), sound = [Float](repeating: 0.1, count: 2 * w.F)
         add(0, .format(epoch: epoch))
         while true {
             let produce = segStart + (Double(n + 1) * segF) - Double(w.P) / rate + 0.010
@@ -306,30 +328,48 @@ private final class Run {
                 if newEpoch {
                     epoch += 1
                     seq = 0
+                    gate = newGate()
                     add(segStart + 0.001, .format(epoch: epoch))
                 }
                 continue
             }
             let content = segStart + (Double(n * w.F) - Double(w.P)) / rate
-            let stamp = w.host(content)
-            if !(epoch == 1 && (w.skipped.contains(seq) || seq < firstSeq)) {
-                func deliver(_ arrival: Double) {
-                    add(arrival + w.processing, .packet(epoch: epoch, seq: UInt32(seq), stamp: stamp, segmentStart: n == 0, arrival: arrival))
-                }
-                if let m = w.move {
-                    lastOld = max(lastOld, produce + m.oldTransit)
-                    if lastOld < m.handOver { deliver(lastOld) }
-                    if produce >= m.register { lastNew = max(lastNew, produce + m.newTransit, m.handOver); deliver(lastNew) }
-                } else {
-                    lastOld = max(lastOld, produce + w.transit(produce))
-                    deliver(lastOld)
-                }
-                if epoch == 1, let d = w.duplicate, seq >= d.from, seq <= d.to {
-                    lastDup = max(lastDup, produce + w.transit(produce) + d.extra)
-                    deliver(lastDup)
+            // What the Host sends for this block: the block; or, through the gate, nothing, the block, or a
+            // resume's pre-roll (the block before, made now) and the block.
+            var sends = [(content: content, segmentStart: n == 0)]
+            if var g = gate {
+                let first = segStart + Double(n) * segF
+                let silent = w.dtx.contains { first >= $0.from && first + segF <= $0.to }
+                let resumed = g.resumes
+                let out = g.admit(AudioBlock(samples: silent ? silence : sound, index: n, segmentStart: n == 0, hostTime: content))
+                gate = g
+                sends = out.map { ($0.hostTime, $0.segmentStart) }
+                if g.resumes > resumed, !out.isEmpty {
+                    resumes.append((out.count == 2 ? UInt32(seq) : nil, UInt32(seq + out.count - 1), epoch, produce))
                 }
             }
-            seq += 1
+            for s in sends {
+                let stamp = w.host(s.content)
+                sentAt.append(produce)
+                if !(epoch == 1 && (w.skipped.contains(seq) || seq < firstSeq)) {
+                    func deliver(_ arrival: Double) {
+                        add(arrival + w.processing, .packet(epoch: epoch, seq: UInt32(seq), stamp: stamp, segmentStart: s.segmentStart, arrival: arrival))
+                    }
+                    if let m = w.move {
+                        lastOld = max(lastOld, produce + m.oldTransit)
+                        if lastOld < m.handOver { deliver(lastOld) }
+                        if produce >= m.register { lastNew = max(lastNew, produce + m.newTransit, m.handOver); deliver(lastNew) }
+                    } else {
+                        lastOld = max(lastOld, produce + w.transit(produce))
+                        deliver(lastOld)
+                    }
+                    if epoch == 1, let d = w.duplicate, seq >= d.from, seq <= d.to {
+                        lastDup = max(lastDup, produce + w.transit(produce) + d.extra)
+                        deliver(lastDup)
+                    }
+                }
+                seq += 1
+            }
             n += 1
         }
         // A move's new connection is sent the format first, which its probe keeps until the hand-over.
@@ -1413,5 +1453,262 @@ struct AudioPlayoutPresentedPictureTests {
         Self.feed(&m, slowRepaintStamps: [11_000_000 - 30_000] + [UInt64](repeating: 11_000_000 - 400_000, count: 200))
         let lag = m.pictureLag(now: 11.0) ?? .nan
         check(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "late tiles in the flip leave the lag alone (\(ms(lag)))")
+    }
+}
+
+// MARK: - The Host's silence suppression (darko-display)
+
+private func fingerprint(_ r: Run) -> UInt64 {
+    var h: UInt64 = 0xcbf2_9ce4_8422_2325
+    func mix(_ v: UInt64) { h = (h ^ v) &* 0x100_0000_01b3 }
+    func d(_ x: Double) { mix(x.bitPattern) }
+    for p in r.played {
+        mix(UInt64(p.id)); mix(p.part == .tail ? 1 : 0); mix(p.first ? 1 : 0); mix(UInt64(p.seq)); mix(UInt64(p.epoch))
+        d(p.start); mix(UInt64(bitPattern: Int64(p.frames))); d(p.stamp); d(p.scheduledAt); mix(p.fadeIn ? 1 : 0); mix(p.fadeOut ? 1 : 0)
+        mix(UInt64(bitPattern: Int64(p.change))); d(p.decision.due); d(p.decision.ear); d(p.decision.picture)
+    }
+    for id in r.discarded.sorted() { mix(UInt64(id)) }
+    for (t, s) in r.seconds {
+        d(t); mix(UInt64(bitPattern: Int64(s.behindMs ?? -999))); mix(UInt64(s.placed)); mix(UInt64(s.late)); mix(UInt64(s.jumps))
+        mix(UInt64(s.joins)); mix(UInt64(s.jumpDrops)); mix(UInt64(s.framesAdded)); mix(UInt64(s.framesDropped))
+        d(s.need); d(s.cover); d(s.delay); d(s.lag ?? -1); d(s.error ?? -1)
+    }
+    for j in r.jumpsMade { d(j.t); d(j.by) }
+    return h
+}
+
+/// A link `base` long with a fixed pseudo-random excess of up to `jitter` for each millisecond of sending
+/// time (`seed`), and a burst every `burstEvery` seconds that holds what is sent in it back to its end
+/// (the safety keyframe's, as in "A 40 ms burst every 4 s").
+private func jitteryLink(base: Double, jitter: Double, burstEvery: Double = 0, burst: Double = 0, seed: UInt64) -> (Double) -> Double {
+    var rng = RNG(seed)
+    let n = 1 << 18
+    let excess = (0..<n).map { _ in rng.range(0, jitter) }
+    return { t in
+        var d = base + excess[Int(max(0, t) * 1000) % n]
+        if burstEvery > 0 { let into = t.truncatingRemainder(dividingBy: burstEvery); if into < burst { d += burst - into } }
+        return d
+    }
+}
+
+/// Silences of `silence` seconds from `first` on, `sound` seconds of sound between them, within `seconds`.
+private func silences(first: Double, silence: Double, sound: Double, seconds: Double) -> [(from: Double, to: Double)] {
+    var spans: [(from: Double, to: Double)] = []
+    var t = first
+    while t + silence + 3 < seconds { spans.append((t, t + silence)); t += silence + sound }
+    return spans
+}
+
+/// What the Viewer did in the `within` seconds after each resume: jumps (rule 12 or 13), packets late, and
+/// gaps (a tail faded out while the sound plays on).
+private func afterResumes(_ r: Run, within: Double = 3) -> (jumps: Int, steps: Int, late: Int, gaps: [Int]) {
+    var jumps = 0, steps = 0, late = 0, gaps: [Int] = []
+    for res in r.resumes {
+        let a = res.at, b = res.at + within
+        jumps += r.jumpsMade.filter { $0.t >= a && $0.t < b }.count
+        steps += r.jumpsMade.filter { $0.t >= a && $0.t < b && $0.cause == .step }.count
+        late += r.seconds.filter { $0.t > a && $0.t <= b + 1 }.reduce(0) { $0 + $1.s.late }
+        gaps.append(r.tails.filter { $0.scheduledAt > a + 0.1 && $0.scheduledAt < b && $0.fadeOut }.count)
+    }
+    return (jumps, steps, late, gaps)
+}
+
+@Suite("Playout: the Host's silence suppression (DTX)")
+struct AudioPlayoutSilenceTests {
+    @Test("A steady link at home, 30 s of silence: a packet a second, and the sound back at once: its pre-roll placed by its stamp, its first block whole, nothing late, no jump", arguments: [480, 512])
+    func steadyHome(F: Int) {
+        var w = World()
+        w.seconds = 60
+        w.F = F; w.P = F / 2
+        w.dtx = [(from: 10, to: 40)]
+        let r = simulate(w)
+        noViolations(r, "30 s of silence suppressed, \(F) frames a packet")
+        let during = r.sentAt.filter { $0 > 11 && $0 < 39 }.count
+        check(during >= 27 && during <= 29, "…\(during) packets in the 28 s of silence (one a second)")
+        let gap = zip(r.sentAt, r.sentAt.dropFirst()).map { $1 - $0 }.max() ?? .infinity
+        check(gap <= w.keepalive + Double(F) / rate + 1e-9 && gap < AudioOutput.idleAfter,
+              "…never more than \(ms(gap)) between two packets: the output never idles (\(AudioOutput.idleAfter) s)")
+        guard let res = r.resumes.first, r.resumes.count == 1, let preSeq = res.preRoll else {
+            Issue.record("one resume, with a pre-roll: \(r.resumes)")
+            return
+        }
+        let pre = r.packet(preSeq), onset = r.packet(res.onset)
+        check(pre?.fadeIn == true && pre?.contiguous == false, "…the pre-roll placed by its stamp and faded in")
+        check(onset?.fadeIn == false && onset?.contiguous == true, "…the sound's first block right after it, unfaded")
+        check(onset.map { abs($0.decision.error) < 0.0002 } == true, "…where it is due (\(ms(onset?.decision.error ?? 1)))")
+        check(r.lateAfter(2) == 0 && r.jumps(after: 2) == 0 && r.jumpsMade.filter { $0.t > 2 }.isEmpty, "…nothing late, no jump, no step")
+        check(r.underruns(after: 40.1) == 0, "…no gap while the sound plays")
+        check(r.seconds.reduce(0) { $0 + $1.s.joins } == 0, "…no join: the seq never skips")
+    }
+
+    @Test("A jittery link away (0–50 ms): nine resumes after 15 s silences, as clean as the continuous stream: no step, no jump, nothing late, no gap")
+    func jitteryAway() {
+        var w = World()
+        w.seconds = 200
+        w.away = true
+        w.rtt = 0.060
+        w.transit = jitteryLink(base: 0.040, jitter: 0.050, seed: 11)
+        w.dtx = silences(first: 8, silence: 15, sound: 5, seconds: w.seconds)
+        let r = simulate(w)
+        noViolations(r, "silences on a jittery link away")
+        let a = afterResumes(r)
+        check(r.resumes.count >= 9, "…\(r.resumes.count) resumes")
+        check(a.steps == 0 && a.jumps == 0 && a.late == 0 && a.gaps.allSatisfy { $0 == 0 },
+              "…none after any: \(a.steps) steps, \(a.jumps) jumps, \(a.late) late, gaps \(a.gaps)")
+        check(r.resumes.allSatisfy { r.packet($0.onset)?.fadeIn == false }, "…each sound's first block played whole")
+    }
+
+    /// The links where keepalives alone would not show the cover its peaks (rare ones, or spread wide).
+    enum Link: String, CaseIterable, CustomTestStringConvertible {
+        case burstsHome = "a 40 ms burst every 4 s at home"
+        case burstsAway = "a 100 ms burst every 3 s away"
+        case spikesAway = "spikes away (1 packet in 10, up to 150 ms)"
+        case jitterAway = "jitter away (0–100 ms)"
+        var testDescription: String { rawValue }
+
+        fileprivate func world(seed: UInt64) -> World {
+            var w = World()
+            w.seconds = 200
+            if self != .burstsHome { w.away = true; w.rtt = 0.060 }
+            switch self {
+            case .burstsHome: w.transit = jitteryLink(base: 0.003, jitter: 0.002, burstEvery: 4, burst: 0.040, seed: seed)
+            case .burstsAway: w.transit = jitteryLink(base: 0.030, jitter: 0.010, burstEvery: 3, burst: 0.100, seed: seed)
+            case .jitterAway: w.transit = jitteryLink(base: 0.040, jitter: 0.100, seed: seed)
+            case .spikesAway:
+                var rng = RNG(seed)
+                let n = 1 << 18
+                let excess = (0..<n).map { _ in rng.chance(0.1) ? rng.range(0, 0.150) : rng.range(0, 0.005) }
+                w.transit = { t in 0.030 + excess[Int(max(0, t) * 1000) % n] }
+            }
+            return w
+        }
+    }
+
+    @Test("Rule 2's hold: after 15 s silences the sound comes back with the cover the continuous stream had: no gap where the keepalives alone made one", arguments: Link.allCases)
+    func holdAfterSilences(link: Link) {
+        let spans = silences(first: 8, silence: 15, sound: 5, seconds: 200)
+        var gaps = (continuous: 0, before: 0, held: 0), resumes = 0, need = (continuous: 0.0, held: 0.0), needs = 0
+        var clean = true
+        for seed in 1...3 as ClosedRange<UInt64> {
+            for (dtx, hold) in [(false, true), (true, false), (true, true)] {
+                var w = link.world(seed: seed)
+                if dtx { w.dtx = spans }
+                w.holdsCover = hold
+                let r = simulate(w, seed: seed)
+                noViolations(r, "\(link.rawValue), seed \(seed)\(dtx ? (hold ? ", suppressed" : ", suppressed, no hold") : ", continuous")")
+                // A continuous run's "resumes" are the same moments.
+                if !dtx { r.resumes = spans.map { (nil, 0, 1, $0.to) } }
+                let a = afterResumes(r)
+                let g = a.gaps.reduce(0, +)
+                let n = r.resumes.reduce(0.0) { sum, res in sum + r.seconds.filter { $0.t > res.at && $0.t <= res.at + 3 }.reduce(0) { $0 + $1.s.need } }
+                switch (dtx, hold) {
+                case (false, _): gaps.continuous += g; need.continuous += n
+                case (true, false): gaps.before += g
+                case (true, true):
+                    gaps.held += g; need.held += n; resumes += r.resumes.count
+                    needs += r.resumes.count * 3
+                    if a.steps + a.jumps + a.late > 0 { clean = false }
+                }
+            }
+        }
+        let perResume = { (g: Int) in String(format: "%.2f", Double(g) / Double(max(1, resumes))) }
+        let extra = (need.held - need.continuous) / Double(max(1, needs))
+        print("Rule 2's hold, \(link.rawValue), 15 s silences: gaps a resume \(perResume(gaps.before)) before, \(perResume(gaps.held)) held, \(perResume(gaps.continuous)) continuous (\(resumes) resumes); need after a resume \(String(format: "%+.1f", extra * 1000)) ms against the continuous stream's")
+        let allowed = link == .jitterAway ? 1 : 0     // jitter that wide: the sound before the first silence showed less of it
+        check(gaps.held <= allowed && gaps.held < gaps.before && clean,
+              "\(link.rawValue): \(gaps.held) gaps after \(resumes) resumes held (\(gaps.before) before, \(gaps.continuous) continuous), no step, no jump, nothing late")
+        // The window it holds has the pre-rolls in it, each sent a block (10 ms) late with its sound.
+        check(extra < 480 / rate + 0.002, "…the need at most a block over the continuous stream's (\(String(format: "%+.1f", extra * 1000)) ms)")
+    }
+
+    @Test("Rule 2's hold by hand: keepalives keep the sound's largest, which goes 10 s after the sound is back; a pause (every Host before suppression) holds nothing")
+    func holdByHand() {
+        // Sound from 0 to 5 s (3 ms after its stamp, one packet at 3 s 83 ms), then keepalives a second apart
+        // (or nothing: a pause), then from 25 s sound again (a pre-roll and its sound, or the sound's first).
+        func run(hold: Bool, keepalives: Bool) -> [Double] {
+            var m = AudioPlayout(pictureLead: .arrival)
+            m.holdsCover = hold
+            _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
+            m.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+            var packets: [(stamp: Double, start: Bool, raw: Double)] = []
+            for k in 0..<500 { packets.append((Double(k) * 0.01, k == 0, k == 300 ? 0.083 : 0.003)) }
+            if keepalives { for t in 6...24 { packets.append((Double(t), true, 0.003)) } }
+            for k in 0..<1_500 { packets.append((25 + Double(k) * 0.01, k == 0, 0.003)) }
+            var covers: [Double] = []
+            var probes = [4.9, 24.9, 30, 36]
+            var seq: UInt32 = 0
+            for p in packets {
+                while let t = probes.first, t < p.stamp + p.raw { covers.append(m.cover(now: t)); probes.removeFirst() }
+                _ = m.packet(epoch: 1, seq: seq, stamp: p.stamp, segmentStart: p.start, now: p.stamp + p.raw)
+                seq += 1
+            }
+            for t in probes { covers.append(m.cover(now: t)) }
+            return covers
+        }
+        let held = run(hold: true, keepalives: true), before = run(hold: false, keepalives: true)
+        check(zip(held, [0.080, 0.080, 0.080, 0.020]).allSatisfy { near($0, $1, 1e-9) },
+              "keepalives: the cover 80 ms in the sound, held through 20 s of keepalives and 10 s past the sound's return, then the window's 20 ms (\(held.map(ms)))")
+        check(zip(before, [0.080, 0.020, 0.020, 0.020]).allSatisfy { near($0, $1, 1e-9) },
+              "…without the hold, the window had only the keepalives by the sound's return (\(before.map(ms)))")
+        let pause = run(hold: true, keepalives: false), pauseBefore = run(hold: false, keepalives: false)
+        check(pause == pauseBefore, "a pause, no keepalives: the same covers with the hold as without (\(pause.map(ms)))")
+    }
+
+    @Test("Every Host before suppression is played as before: random worlds and pauses, the hold on and off, decision for decision", arguments: 0..<4)
+    func continuousUnchanged(chunk: Int) {
+        var rng = RNG(20260927)
+        var worlds: [(World, UInt64)] = []
+        for k in 0..<((chunk + 1) * 125) {
+            let (w, seed, _) = randomWorld(k, &rng)
+            if k >= chunk * 125 { worlds.append((w, seed)) }
+        }
+        // And a Host that pauses often, for 0.5 to 2 s: each pause's next packet a segment apart, but never two.
+        var paused = World()
+        paused.seconds = 40
+        paused.pauses = (1...12).map { (at: Double($0) * 3 + Double(chunk) * 0.1, pause: 0.5 + Double(($0 + chunk) % 4) * 0.5) }
+        worlds.append((paused, 7))
+        var differ: [String] = []
+        for (w, seed) in worlds {
+            var on = w, off = w
+            on.holdsCover = true
+            off.holdsCover = false
+            if fingerprint(simulate(on, seed: seed)) != fingerprint(simulate(off, seed: seed)) { differ.append(w.label.isEmpty ? "pauses" : w.label) }
+        }
+        check(differ.isEmpty, "\(worlds.count) worlds, every packet's placement, every second's numbers and every jump the same with the hold as without: \(differ.prefix(5))")
+    }
+
+    /// The random runs' worlds, each with the Mac's sound silent for one or two spans (a fixed sequence of
+    /// its own, so Sill's worlds are drawn as before).
+    @Test("1,000 random runs with silences suppressed, against the invariants", arguments: 0..<4)
+    func randomRuns(chunk: Int) {
+        let per = 250
+        var rng = RNG(20260927)
+        var spans = RNG(20261204)
+        var runs = 0, failed = 0, resumes = 0
+        for k in 0..<((chunk + 1) * per) {
+            var (w, seed, steady) = randomWorld(k, &rng)
+            var dtx: [(from: Double, to: Double)] = []
+            var t = spans.range(0, 2)
+            while t < w.seconds {
+                let length = spans.range(0.2, 6)
+                dtx.append((t, t + length))
+                t += length + spans.range(0.1, 3)
+            }
+            let keepalive = spans.chance(0.5) ? 1 : spans.range(0.3, 2)
+            guard k >= chunk * per else { continue }
+            w.dtx = dtx
+            w.keepalive = keepalive
+            let r = simulate(w, seed: seed)
+            runs += 1
+            resumes += r.resumes.count
+            if !r.violations.isEmpty {
+                failed += 1
+                check(false, "\(w.label) with silences \(dtx.map { "\(String(format: "%.1f", $0.from))–\(String(format: "%.1f", $0.to))" }): \(r.violations.prefix(3).joined(separator: "; "))")
+                if failed > 30 { break }
+                continue
+            }
+            if steady, r.lateAfter(2) != 0 { failed += 1; check(false, "\(w.label): a steady link lost \(r.lateAfter(2)) packets as late after 2 s") }
+        }
+        check(failed == 0 && runs == per, "runs \(chunk * per)..<\((chunk + 1) * per): \(runs) random runs, \(resumes) resumes: every invariant held")
     }
 }
