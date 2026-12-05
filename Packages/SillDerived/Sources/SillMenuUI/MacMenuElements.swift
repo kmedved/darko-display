@@ -91,8 +91,8 @@ public enum MacMenuElements {
     public static func barIdentifier(_ index: Int) -> UIMenu.Identifier { UIMenu.Identifier("darko.macmenu.\(index)") }
 
     /// Words in a menu: disabled, so they can never be chosen. A note that ends in a parenthesis, as the
-    /// Host's "Allow Accessibility for Darko Host on the Mac (System Settings › Privacy & Security ›
-    /// Accessibility)." does, shows it as the subtitle: a menu cuts a long title short at its third line,
+    /// Host's "Allow Darko Host to control the Mac (System Settings › Privacy & Security › …)." does,
+    /// shows it as the subtitle: a menu cuts a long title short at its third line,
     /// and the part cut would be where to look.
     public static func noteAction(_ text: String) -> UIAction {
         let body = text.hasSuffix(").") ? String(text.dropLast()) : text

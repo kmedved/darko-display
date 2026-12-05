@@ -234,7 +234,9 @@ public enum MenuRefusal: Equatable, Sendable {
     public static let tooManyNote = "Too many requests. Open the menu again."
     public static let lockedNote = "The Mac is locked."
     public static let notAllowedNote = "This connection can’t use the Mac’s menus."
-    public static let noAccessNote = "Allow Accessibility for Darko Host on the Mac (System Settings › Privacy & Security › Accessibility)."
+    /// The Host's macOS names the pane: "System & App Protection Override" from 27.3 (the Accessibility TCC
+    /// service), "Accessibility" before macOS 27. The Viewer can't tell which, so it names both.
+    public static let noAccessNote = "Allow Darko Host to control the Mac (System Settings › Privacy & Security › System & App Protection Override, or Accessibility on older macOS)."
     public static func notRespondingNote(_ app: String) -> String { "\(app.isEmpty ? "The app" : app) isn’t responding." }
     public static func goneNote(_ app: String) -> String { "\(app.isEmpty ? "The app" : app) is no longer open." }
 
