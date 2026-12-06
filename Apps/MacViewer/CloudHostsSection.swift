@@ -188,17 +188,28 @@ final class HostDirectoryModel {
         UserDefaults.standard.set(known, forKey: Self.workingAddressKey)
     }
 
-    /// Dial order: the address that last worked here (by `pinKey`), then LAN, Tailscale, MagicDNS, then any other
-    /// kind, each kind in the record's own order; one per `pinKey`. (The iPhone and iPad app's `DirectoryDial`.)
-    static func dialOrder(_ addresses: [HostAddress], lastWorking: String?) -> [HostAddress] {
-        let rank: [HostAddress.Kind: Int] = [.lan: 0, .tailscale: 1, .magicDNS: 2]
-        let sorted = addresses.enumerated().sorted { a, b in
-            let ra = a.element.pinKey == lastWorking ? -1 : rank[a.element.kind] ?? 3
-            let rb = b.element.pinKey == lastWorking ? -1 : rank[b.element.kind] ?? 3
-            return ra == rb ? a.offset < b.offset : ra < rb
-        }.map(\.element)
-        var seen = Set<String>()
-        return sorted.filter { seen.insert($0.pinKey).inserted }
+    /// Dial order (`HostDialOrder`): a LAN address verified on this Mac's link now (`OnLinkNetworks`: in one of its
+    /// subnets, IPv6 link-local, or an mDNS `.local` name) first, the one that last worked here first among them;
+    /// then the address that last worked here (by `pinKey`), LAN, Tailscale, MagicDNS, any other kind, each kind in
+    /// the record's own order; one per `pinKey`. A remembered Tailscale address no longer leads while the Host's LAN
+    /// address is on this link (live R7: Tailscale 80 vs LAN 137 Mbit/s on the same Wi-Fi); the race still asks
+    /// every address, Tailscale the fallback. (The iPhone and iPad app's `DirectoryDial` keeps the older order.)
+    static func dialOrder(_ addresses: [HostAddress], lastWorking: String?,
+                          networks: OnLinkNetworks = .current()) -> [HostAddress] {
+        HostDialOrder.ordered(addresses, lastWorking: lastWorking, networks: networks)
+    }
+
+    /// The session log's `dial` line: which address won (and over which interface, when on this link), how long
+    /// from the click, and the order it was asked in.
+    private static func logDial(winner: String, address: HostAddress?, networks: OnLinkNetworks,
+                                order: [HostAddress], since start: ContinuousClock.Instant) {
+        let elapsed = ContinuousClock.now - start
+        let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+        let interface = address.flatMap { networks.interface(for: $0.host) } ?? "routed"
+        SessionLog.shared.write("dial", "winner=\(winner)"
+            + (address.map { " kind=\($0.kind.rawValue) host=\($0.host)" } ?? "")
+            + " interface=\(interface) click_to_winner_ms=\(String(format: "%.0f", ms))"
+            + " order=\(order.map { "\($0.kind.rawValue):\($0.host)" }.joined(separator: ","))")
     }
 
     /// "Key Changed" confirmed: the address moves to the presented key (keeping the saved name); a record left with
@@ -328,14 +339,20 @@ final class HostDirectoryModel {
     /// If nothing answers, the first address is dialed anyway and the Viewer's own redials and messages take it from
     /// there.
     func connect(_ record: HostRecordV1) {
-        let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp))
+        let clickedAt = ContinuousClock.now
+        let networks = OnLinkNetworks.current()
+        let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp),
+                                       networks: networks)
         guard let first = addresses.first else { return }
         // This Connect chooses its own path (with its own relay pre-warm): a redial's pre-warm still in flight ends.
         pathDial.cancelPrewarm()
         let deviceName = ViewerSession.computerName
         let relay = pathDial.configuration(for: record, deviceName: deviceName)
         let nearby = !links.isConnected && (links.isRememberedP2P(fp: record.fp) || links.askedNearby)
-        guard addresses.count > 1 || relay != nil || nearby else { return connect(record, via: first) }
+        guard addresses.count > 1 || relay != nil || nearby else {
+            Self.logDial(winner: "only", address: first, networks: networks, order: addresses, since: clickedAt)
+            return connect(record, via: first)
+        }
         let findLink: (@Sendable (ConnectionPathSelector.LinkStep) async -> LinkCandidate?)?
         if nearby {
             let links = self.links
@@ -361,18 +378,24 @@ final class HostDirectoryModel {
             self.probingRecord = nil
             switch winner {
             case .direct(let address):
+                Self.logDial(winner: "direct", address: address, networks: networks, order: addresses, since: clickedAt)
                 self.connect(record, via: address)
             case .relay(let session):
+                Self.logDial(winner: "relay", address: nil, networks: networks, order: addresses, since: clickedAt)
                 // The dial is made at the first address (the pin is checked there as for any dial); its controller
                 // runs over the relay path (`makeController(for:)`).
                 self.pathDial.hold(session, record: record, address: first)
                 self.connect(record, via: first)
             case .link(let candidate, let standby):
+                Self.logDial(winner: "direct-wireless", address: nil, networks: networks, order: addresses,
+                             since: clickedAt)
                 // The same: its controller runs over the link, pinned to the record's key, with the relay that had
                 // already connected kept warm until that handshake passes.
                 self.pathDial.hold(link: candidate, standby: standby, record: record, address: first)
                 self.connect(record, via: first)
             case .unanswered:
+                Self.logDial(winner: "unanswered", address: first, networks: networks, order: addresses,
+                             since: clickedAt)
                 self.connect(record, via: first)
             }
         }
