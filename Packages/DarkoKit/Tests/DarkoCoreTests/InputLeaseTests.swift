@@ -1496,4 +1496,101 @@ struct InputLeaseTests {
         #expect(firing.at == ms(375) && firing.at <= ms(500))
         #expect(sim.host.heldButtons.isEmpty && sim.host.generation == 2)
     }
+
+    // MARK: Wi-Fi stall tolerance
+
+    /// Recurring 450 ms and 1.5 s Wi-Fi stalls adapt `maxAgeMs` in a decaying 60–120 s window so subsequent stalls
+    /// ride through with zero "Connection paused" flashes, then decay back to 350 ms once the path stays quiet.
+    @Test @MainActor func wifiStallsAdaptMaxAgeAndPreventRepeatedPauses() throws {
+        let sim = LeaseSim(rttUS: 8_000, jitterUS: 10_000, deferResync: true)
+        sim.start()
+        #expect(sim.host.maxAgeMs == 350 && sim.host.observedStallMs == 0)
+
+        // First 450 ms bidirectional Wi-Fi stall: Viewer pauses once, Host learns the stall on recovery.
+        sim.blackoutToViewer = ms(0) ..< ms(450)
+        sim.blackoutToHost = ms(0) ..< ms(450)
+        sim.run(toMs: 460)
+        sim.paint()
+        sim.run(toMs: 700)
+        #expect(sim.viewer.isOpen)
+        #expect(sim.pauses.count == 1)
+        #expect(sim.host.observedStallMs >= 450 && sim.host.maxAgeMs >= 675 && sim.host.maxAgeMs <= 800,
+                "observed=\(sim.host.observedStallMs) maxAge=\(sim.host.maxAgeMs)")
+
+        // Follow-up 450 ms stalls 5 s and 30 s later: zero new pauses, taps admitted cleanly.
+        for startMs in [5_000, 30_000] as [Int64] {
+            sim.run(toMs: startMs - 1)
+            sim.blackoutToViewer = ms(startMs) ..< ms(startMs + 450)
+            sim.blackoutToHost = ms(startMs) ..< ms(startMs + 450)
+            sim.run(toMs: startMs + 700)
+            #expect(sim.viewer.isOpen, "stall at \(startMs) ms must not pause")
+            #expect(sim.pauses.count == 1, "unexpected extra pause at \(startMs) ms")
+        }
+
+        // Larger 1450 ms Wi-Fi stall adapts up to stallMaxAgeCeilingMs (1650 ms), so a follow-up 1350 ms stall
+        // rides through without pausing.
+        sim.run(toMs: 40_000 - 1)
+        sim.blackoutToViewer = ms(40_000) ..< ms(41_450)
+        sim.blackoutToHost = ms(40_000) ..< ms(41_450)
+        sim.run(toMs: 41_500)
+        sim.paint()
+        sim.run(toMs: 42_000)
+        #expect(sim.viewer.isOpen)
+        #expect(sim.host.maxAgeMs == HostInputLeaseGate.stallMaxAgeCeilingMs, "maxAge=\(sim.host.maxAgeMs)")
+        #expect(sim.host.heldInputMaxAgeMs == 800, "held-input cap stays bounded at 800 ms")
+        let pausesBefore = sim.pauses.count
+        sim.run(toMs: 50_000 - 1)
+        sim.blackoutToViewer = ms(50_000) ..< ms(51_350)
+        sim.blackoutToHost = ms(50_000) ..< ms(51_350)
+        sim.run(toMs: 52_000)
+        #expect(sim.viewer.isOpen && sim.pauses.count == pausesBefore, "follow-up 1.35 s stall must not pause")
+
+        // After two quiet stall windows (125 s), tolerance decays back to the clean-link 350 ms baseline.
+        sim.run(toMs: 180_000)
+        #expect(sim.host.observedStallMs == 0 && sim.host.maxAgeMs == 350,
+                "did not decay: observed=\(sim.host.observedStallMs) maxAge=\(sim.host.maxAgeMs)")
+    }
+
+    /// A 3-second blackout never teaches stall memory, always pauses the Viewer, refuses clicks held across it, and
+    /// releases held buttons/keys within the 800 ms base ceiling even when stall tolerance is at 1650 ms.
+    @Test @MainActor func threeSecondBlackoutNeverLoosensLeaseAndKeepsHeldInputWatchdogTight() throws {
+        // 1. Clean link + 3 s blackout: blackout is ignored (> stallMaxUS).
+        let clean = LeaseSim(rttUS: 8_000, jitterUS: 10_000, deferResync: true)
+        clean.start()
+        clean.blackoutToViewer = ms(0) ..< ms(3000)
+        clean.blackoutToHost = ms(0) ..< ms(3000)
+        clean.run(toMs: 3010)
+        clean.paint()
+        clean.run(toMs: 3500)
+        #expect(clean.viewer.isOpen)
+        #expect(clean.host.observedStallMs == 0 && clean.host.maxAgeMs == 350,
+                "3 s blackout loosened lease: observed=\(clean.host.observedStallMs) maxAge=\(clean.host.maxAgeMs)")
+
+        // 2. Link with 1650 ms stall tolerance + held button + 3 s blackout: watchdog still fires at ≤ 800 ms + 125 ms,
+        //    Viewer pauses, and a click stamped right before the blackout is still refused as expired.
+        let adapted = LeaseSim(rttUS: 8_000, jitterUS: 10_000, deferResync: true)
+        adapted.start()
+        adapted.host.notePathStall(durationUS: 1_500_000, nowUS: adapted.nowUS)
+        adapted.run(toMs: 500)
+        #expect(adapted.host.maxAgeMs == HostInputLeaseGate.stallMaxAgeCeilingMs)
+        #expect(adapted.host.heldInputMaxAgeMs == 800)
+
+        adapted.send(.down(40, 50))
+        adapted.run(toMs: 550)
+        #expect(adapted.host.heldButtons == [0])
+
+        adapted.blackoutToViewer = ms(600) ..< ms(3600)
+        adapted.blackoutToHost = ms(600) ..< ms(3600)
+        adapted.run(toMs: 700)
+        adapted.tap(10, 20) // stamped during blackout on the 1650 ms lease, held until t = 3600 (age ~3000 ms > 1900 ms)
+        adapted.run(toMs: 2500)
+        #expect(adapted.viewer.isPaused, "Viewer must pause during a 3 s blackout even at 1650 ms stall tolerance")
+        let firing = try #require(adapted.watchdogFirings.first)
+        #expect(firing.releases == [.up(40, 50)])
+        #expect(firing.at <= ms(600 + 800 + 125),
+                "held button must release within 800 ms ceiling + 1 heartbeat, fired at \(firing.at / 1000) ms")
+
+        adapted.run(toMs: 4200)
+        #expect(!adapted.macInputs.contains(.down(10, 20)), "click held across 3 s blackout must be refused")
+    }
 }

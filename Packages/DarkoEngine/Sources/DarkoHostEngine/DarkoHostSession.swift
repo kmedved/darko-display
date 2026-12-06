@@ -1116,6 +1116,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         let answered = leaseLock.withLockUnchecked { l -> (outcome: HostInputResyncOutcome, gate: HostInputLeaseGate,
                                                             sent: Bool)? in
             guard var gate = l.gate else { return nil }
+            Self.updateLinkEstimate(&gate, l.linkRTT)
             let outcome = gate.acceptResync(resync, nowUS: judgedUS, issuingAtUS: issuingUS)
             l.gate = gate
             l.engineReady = ready
@@ -1140,7 +1141,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         if case .accepted = outcome {
             say("darko: input resync accepted (\(age), limit \(gate.admissionLimitMs) ms\(Self.silenceNote(gate)))")
         } else if case .restarted = outcome {
-            say("darko: input resync refused (\(age), limit \(gate.admissionLimitMs) ms)")
+            let limitMs = gate.diagnostics.lastResyncTokenLimitUS.map { $0 / 1000 } ?? UInt64(gate.admissionLimitMs)
+            say("darko: input resync refused (\(age), limit \(limitMs) ms, next \(gate.admissionLimitMs) ms)")
             say("darko: input generation \(gate.generation) (stale resync)")
         }
     }
@@ -1259,7 +1261,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
         guard let releases = tick.expired else { return }
         inject(releases, engine: engine)
-        say("darko: input generation \(tick.gate.generation) (held input, Viewer silent past \(tick.gate.maxAgeMs) ms)")
+        say("darko: input generation \(tick.gate.generation) (held input, Viewer silent past \(tick.gate.heldInputMaxAgeMs) ms)")
     }
 
     /// Every token outstanding stops counting (display or window switch, engine rebuild, wake, blackout): what this

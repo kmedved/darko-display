@@ -202,6 +202,17 @@ public struct HostInputLeaseGate: Sendable {
     /// Viewer's pause, the held-input watchdog, lease echoes), so a held button is let go of as fast as before, and a
     /// click queued in a blackout (seconds old) or stamped in another generation is refused as before.
     public static let transitHeadroomMs: UInt16 = 250
+    /// Decaying memory for recovered Wi-Fi stalls (two 60 s windows = 60–120 s): on a jittery 6 GHz Wi-Fi link with
+    /// periodic 0.4–1.6 s radio stalls and 8 ms base RTT, smoothed RTT decays back to ~40 ms within a second and
+    /// snapped `maxAgeMs` back to 350 ms, causing repeated "Connection paused" flashes on every stall (live R4: 5×).
+    /// Only recovered gaps in `stallMinUS ... stallMaxUS` count — real blackouts (≥ 2 s, e.g. Astra's 3 s blackout)
+    /// are ignored and never loosen the lease. Held keys/buttons remain capped at `heldInputMaxAgeMs` (`baseCeilingMs`,
+    /// ≤ 800 ms on LAN/Wi-Fi).
+    public static let stallWindowUS: UInt64 = 60_000_000
+    public static let stallMinUS: UInt64 = 400_000
+    public static let stallMaxUS: UInt64 = 1_800_000
+    public static let stallMaxAgeCeilingMs: UInt16 = 1_650
+    public static let stallMarginMs: UInt64 = 100
 
     /// Admission and recovery timings on the Host's clock (µs), for diagnostics: plain stores, no allocation, nothing
     /// sent.
@@ -216,6 +227,8 @@ public struct HostInputLeaseGate: Sendable {
         /// the generation).
         public var lastResyncAtUS: UInt64?
         public var lastResyncTokenAgeUS: UInt64?
+        /// The admission limit of the token carried by the last `INPUT_RESYNC` (nil when unknown).
+        public var lastResyncTokenLimitUS: UInt64?
         public var lastResyncAccepted = false
         /// The last time the Viewer went silent past the age limit: its last fresh echo before the silence, and the
         /// first after it (the link carrying the Viewer's word again).
@@ -271,6 +284,29 @@ public struct HostInputLeaseGate: Sendable {
     /// What a stamped INPUT, resync or menu press is admitted at: `maxAgeMs + transitHeadroomMs` (for leases issued
     /// from now on; each token keeps its own).
     public var admissionLimitMs: UInt16 { maxAgeMs + Self.transitHeadroomMs }
+    /// Silence limit for releasing held buttons and keys (`isHeldInputOverdue`): bounded by the link's RTT ceiling
+    /// (`baseCeilingMs`, ≤ 800 ms on LAN/Wi-Fi) so stall tolerance up to `stallMaxAgeCeilingMs` never leaves a held
+    /// key or drag stuck past 800 ms during a blackout.
+    public var heldInputMaxAgeMs: UInt16 { min(maxAgeMs, baseCeilingMs) }
+    /// Peak recovered Wi-Fi stall in the active decaying two-window memory (ms; 0 when none).
+    public var observedStallMs: UInt16 {
+        let peakUS = max(currentStallUS, previousStallUS)
+        return peakUS == 0 ? 0 : UInt16(min(UInt64(UInt16.max), (peakUS + 999) / 1000))
+    }
+
+    /// RTT/jitter-derived base age limit and ceiling before recovered-stall memory.
+    private var baseMaxAgeMs: UInt16
+    private var baseCeilingMs: UInt16
+    /// Two-window decaying stall memory (`stallWindowUS` each).
+    private var stallWindowStartUS: UInt64 = 0
+    private var currentStallUS: UInt64 = 0
+    private var previousStallUS: UInt64 = 0
+    /// Whether this peer has ever echoed a valid `INPUT_LEASE_ACK`: only then does an echo silence gap prove a link
+    /// stall rather than user idle time between inputs on a non-echoing peer.
+    private var hasSeenLeaseAck = false
+    /// Most recent silence gap past `maxAgeMs` observed while heartbeats were active (for `acceptResync` when a
+    /// recovered `INPUT_LEASE_ACK` arrived just ahead of the Viewer's `INPUT_RESYNC`).
+    private var lastActiveSilence: (startUS: UInt64, endUS: UInt64)?
 
     /// This generation's tokens, oldest first, at most `tokenHistory`.
     private var issued: [Issued] = []
@@ -286,7 +322,9 @@ public struct HostInputLeaseGate: Sendable {
         self.heartbeatMs = min(range.upperBound, max(range.lowerBound, heartbeatMs))
         self.generation = max(1, generation)
         nextToken = max(1, firstToken)
-        maxAgeMs = Self.maxAgeMs(rttUS: 0, jitterUS: 0, heartbeatMs: self.heartbeatMs)
+        baseMaxAgeMs = Self.maxAgeMs(rttUS: 0, jitterUS: 0, heartbeatMs: self.heartbeatMs)
+        baseCeilingMs = Self.maxAgeCeilingMs(rttUS: 0, jitterUS: 0, heartbeatMs: self.heartbeatMs)
+        maxAgeMs = baseMaxAgeMs
     }
 
     /// The age limit for a link: `2·heartbeat + 2·RTT + jitter + 50 ms`, rounded up to whole milliseconds and kept
@@ -329,15 +367,25 @@ public struct HostInputLeaseGate: Sendable {
         return (us + 999) / 1000
     }
 
-    /// A new RTT / jitter estimate: leases issued from now on carry the matching age limit. Tokens already issued
-    /// keep their own.
+    /// A new RTT / jitter estimate: leases issued from now on carry the matching age limit (floored by any recent
+    /// recovered Wi-Fi stall in the decaying window). Tokens already issued keep their own.
     public mutating func updateLinkEstimate(rttUS: UInt64, jitterUS: UInt64) {
-        maxAgeMs = Self.maxAgeMs(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
+        baseMaxAgeMs = Self.maxAgeMs(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
+        baseCeilingMs = Self.maxAgeCeilingMs(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
+        recomputeMaxAge()
         linkTooSlowForLease = Self.linkExceedsMaxAgeCeiling(rttUS: rttUS, jitterUS: jitterUS, heartbeatMs: heartbeatMs)
+    }
+
+    /// Records a recovered link stall (`stallMinUS ... stallMaxUS`) observed at `nowUS`. Blackouts longer than
+    /// `stallMaxUS` are ignored so a prolonged outage never loosens the lease.
+    public mutating func notePathStall(durationUS: UInt64, nowUS: UInt64) {
+        recordStall(durationUS: durationUS, nowUS: nowUS)
     }
 
     /// A new token in the current generation, issued at `nowUS`. Send it to the Viewer as `INPUT_LEASE`.
     public mutating func issueLease(nowUS: UInt64) -> DarkoInputLease {
+        advanceStallWindow(nowUS: nowUS)
+        recomputeMaxAge()
         let token = nextToken
         nextToken = nextToken == .max ? 1 : nextToken + 1
         let lease = DarkoInputLease(generation: generation, token: token, maxAgeMs: maxAgeMs,
@@ -447,12 +495,17 @@ public struct HostInputLeaseGate: Sendable {
         let check = check(resync.generation, resync.token, nowUS: nowUS, within: .admission)
         diagnostics.lastResyncAtUS = nowUS
         diagnostics.lastResyncTokenAgeUS = issuedAge(of: resync.token, nowUS: nowUS)
+        diagnostics.lastResyncTokenLimitUS = issuedAdmissionLimit(of: resync.token)
         let issueAt = max(issuingAtUS ?? nowUS, nowUS)
         guard case .young = check else {
+            // A resync for the current generation arriving right after a recovered Wi-Fi stall (≤ stallMaxUS, never a
+            // real blackout) still teaches the next generation's lease so recovery doesn't repeat on the next stall.
+            recordResyncStallIfApplicable(nowUS: nowUS)
             diagnostics.lastResyncAccepted = false
             _ = invalidateGeneration(reason: .staleResync)
             return .restarted(lease: issueLease(nowUS: issueAt), syntheticReleases: releases)
         }
+        recordResyncStallIfApplicable(nowUS: nowUS)
         diagnostics.lastResyncAccepted = true
         awaitingResync = false
         noteEcho(nowUS: nowUS)
@@ -467,6 +520,7 @@ public struct HostInputLeaseGate: Sendable {
     @discardableResult
     public mutating func noteLeaseAck(_ ack: DarkoInputLeaseAck, nowUS: UInt64) -> Bool {
         guard case .young = check(ack.generation, ack.token, nowUS: nowUS, within: .maxAge) else { return false }
+        hasSeenLeaseAck = true
         noteEcho(nowUS: nowUS)
         return true
     }
@@ -490,7 +544,7 @@ public struct HostInputLeaseGate: Sendable {
     public func isHeldInputOverdue(nowUS: UInt64) -> Bool {
         guard !buttons.isEmpty || !keys.isEmpty else { return false }
         let lastEcho = lastViewerEchoUS ?? 0
-        return nowUS > lastEcho && nowUS - lastEcho > UInt64(maxAgeMs) * 1000
+        return nowUS > lastEcho && nowUS - lastEcho > UInt64(heldInputMaxAgeMs) * 1000
     }
 
     /// Lets go of every button and key this session still has down (buttons first, at the last accepted pointer;
@@ -560,14 +614,101 @@ public struct HostInputLeaseGate: Sendable {
         return nowUS > entry.issuedUS ? nowUS - entry.issuedUS : 0
     }
 
-    /// The Viewer showed it is reachable at `nowUS`; a silence past the age limit before it is noted. Never moves
-    /// back: an echo judged at an earlier arrival than one already noted changes nothing.
+    /// The admission limit (`maxAgeUS + transitHeadroomMs`) of a remembered token.
+    private func issuedAdmissionLimit(of token: UInt32) -> UInt64? {
+        guard let entry = issued.last(where: { $0.token == token }) else { return nil }
+        return entry.maxAgeUS + UInt64(Self.transitHeadroomMs) * 1000
+    }
+
+    private var stallThresholdUS: UInt64 { max(Self.stallMinUS, UInt64(heartbeatMs) * 2_000) }
+
+    /// Whether the Host actively issued a lease during `(last, nowUS)` at least one heartbeat before `nowUS`:
+    /// separates a real link stall (heartbeats went unanswered) from a synthetic clock jump with no heartbeats.
+    private func hadActiveHeartbeat(between last: UInt64, and nowUS: UInt64) -> Bool {
+        let minWaitUS = UInt64(heartbeatMs) * 1000
+        return issued.contains { $0.issuedUS > last && $0.issuedUS <= nowUS && nowUS - $0.issuedUS >= minWaitUS }
+    }
+
+    private mutating func advanceStallWindow(nowUS: UInt64) {
+        if stallWindowStartUS == 0 {
+            stallWindowStartUS = nowUS
+            return
+        }
+        guard nowUS > stallWindowStartUS else { return }
+        let elapsed = nowUS - stallWindowStartUS
+        if elapsed >= 2 * Self.stallWindowUS {
+            previousStallUS = 0
+            currentStallUS = 0
+            stallWindowStartUS = nowUS
+        } else if elapsed >= Self.stallWindowUS {
+            previousStallUS = currentStallUS
+            currentStallUS = 0
+            stallWindowStartUS += Self.stallWindowUS
+        }
+    }
+
+    private mutating func recordStall(durationUS: UInt64, nowUS: UInt64) {
+        advanceStallWindow(nowUS: nowUS)
+        guard durationUS >= Self.stallMinUS, durationUS <= Self.stallMaxUS else {
+            recomputeMaxAge()
+            return
+        }
+        currentStallUS = max(currentStallUS, durationUS)
+        recomputeMaxAge()
+    }
+
+    private mutating func recomputeMaxAge() {
+        let peakUS = max(currentStallUS, previousStallUS)
+        guard peakUS > 0 else {
+            maxAgeMs = baseMaxAgeMs
+            return
+        }
+        let stallNeedMs = (peakUS + 999) / 1000 + UInt64(heartbeatMs) + Self.stallMarginMs
+        let stallCappedMs = min(UInt64(Self.stallMaxAgeCeilingMs), stallNeedMs)
+        maxAgeMs = UInt16(max(UInt64(baseMaxAgeMs), min(UInt64(Self.highLatencyMaxAgeCeilingMs), stallCappedMs)))
+    }
+
+    private mutating func recordResyncStallIfApplicable(nowUS: UInt64) {
+        guard hasSeenLeaseAck else { return }
+        if let last = lastViewerEchoUS, nowUS > last {
+            let gap = nowUS - last
+            if gap >= stallThresholdUS, gap <= Self.stallMaxUS, hadActiveHeartbeat(between: last, and: nowUS) {
+                recordStall(durationUS: gap, nowUS: nowUS)
+                return
+            }
+        }
+        // If a recovered `INPUT_LEASE_ACK` reached the Host just ahead of `INPUT_RESYNC`, `lastViewerEchoUS` was
+        // already updated; consume the silence that just ended if it is fresh (within 2 s) and in the stall band.
+        if let silence = lastActiveSilence, nowUS >= silence.endUS, nowUS - silence.endUS <= 2_000_000 {
+            let gap = silence.endUS - silence.startUS
+            lastActiveSilence = nil
+            if gap >= stallThresholdUS, gap <= Self.stallMaxUS {
+                recordStall(durationUS: gap, nowUS: nowUS)
+            }
+        }
+    }
+
+    /// The Viewer showed it is reachable at `nowUS`; a silence past the age limit before it is noted, and while
+    /// already in stall-adapted mode a recurring recovered stall in `stallThresholdUS ... stallMaxUS` refreshes the
+    /// decaying window so tolerance doesn't expire mid-session while Wi-Fi keeps stalling. Initial entry into stall
+    /// tolerance comes from `acceptResync` (a stall that actually paused the Viewer) or `notePathStall`, so a one-way
+    /// jitter spike absorbed by `transitHeadroomMs` never loosens a clean link. Never moves back: an echo judged at an
+    /// earlier arrival than one already noted changes nothing.
     private mutating func noteEcho(nowUS: UInt64) {
         if let last = lastViewerEchoUS {
             guard nowUS > last else { return }
-            if nowUS - last > UInt64(maxAgeMs) * 1000 {
+            let gap = nowUS - last
+            let active = hasSeenLeaseAck && hadActiveHeartbeat(between: last, and: nowUS)
+            if gap > UInt64(maxAgeMs) * 1000 {
                 diagnostics.lastSilenceStartUS = last
                 diagnostics.lastSilenceEndUS = nowUS
+                if active { lastActiveSilence = (last, nowUS) }
+            }
+            if active, observedStallMs > 0, gap >= stallThresholdUS, gap <= Self.stallMaxUS {
+                recordStall(durationUS: gap, nowUS: nowUS)
+            } else {
+                advanceStallWindow(nowUS: nowUS)
+                recomputeMaxAge()
             }
         }
         lastViewerEchoUS = nowUS
