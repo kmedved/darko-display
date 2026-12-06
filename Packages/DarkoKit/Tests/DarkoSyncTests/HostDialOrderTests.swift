@@ -1,4 +1,5 @@
 import DarkoSync
+import Foundation
 import Testing
 
 /// The dial order (Wave 6A-1): a LAN address verified on this device's link beats a sticky Tailscale "last worked"
@@ -76,6 +77,37 @@ import Testing
         #expect(order([Self.tailscale], lastWorking: Self.tailscale, fresh: [seen]) == ["Studio.local", "100.69.33.52"])
         #expect(order([Self.tailscale, Self.lan], lastWorking: nil, fresh: [seen, Self.lan])
                     == ["192.168.50.89", "Studio.local", "100.69.33.52"], "a sighting of a saved address isn't repeated")
+    }
+
+    private func record(name: String, _ addrs: [HostAddress]) -> HostRecordV1 {
+        HostRecordV1(fp: String(repeating: "ab", count: 32), name: name, addrs: addrs,
+                     editedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    }
+
+    /// A Mac saved with only Tailscale: back home, its Bonjour listing (by name) joins the dial ahead of the
+    /// remembered Tailscale address; another Mac's listing joins nothing.
+    @Test func aTailscaleOnlyMacJoinsItsOwnSightingOnly() {
+        let saved = record(name: "Mac Studio", [Self.tailscale])
+        let mine = LANSighting(name: "Mac Studio", host: "Mac-Studio.local", port: 4433)
+        let other = LANSighting(name: "Alex’s MacBook Air", host: "Alexs-MacBook-Air.local", port: 4433)
+        let fresh = HostDialOrder.lanSightings(for: saved, among: [other, mine])
+        #expect(fresh == [HostAddress(kind: .lan, host: "Mac-Studio.local", port: 4433)])
+        #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: fresh) == ["Mac-Studio.local", "100.69.33.52"])
+        let none = HostDialOrder.lanSightings(for: saved, among: [other])
+        #expect(none.isEmpty, "another Mac's listing joins nothing")
+        #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: none) == ["100.69.33.52"], "as before")
+        #expect(HostDialOrder.lanSightings(for: saved, among: []).isEmpty, "nothing listed (away from home)")
+    }
+
+    /// A listing whose TXT host is one of the record's own host names decides before a name match (a renamed Mac,
+    /// or two Macs that share a name), and makes a saved `.local` name on-link.
+    @Test func aSavedHostNameMatchesBeforeTheName() {
+        let saved = record(name: "Studio", [Self.lan2, Self.tailscale])
+        let byHost = LANSighting(name: "Renamed", host: "studio.local.", port: 4433)
+        let byName = LANSighting(name: "Studio", host: "Another-Mac.local", port: 4433)
+        let fresh = HostDialOrder.lanSightings(for: saved, among: [byName, byHost])
+        #expect(fresh.map(\.host) == ["studio.local."])
+        #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: fresh) == ["Studio.local", "100.69.33.52"])
     }
 
     @Test func whatCountsAsOnLink() {

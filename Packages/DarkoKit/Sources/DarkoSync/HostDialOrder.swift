@@ -103,7 +103,40 @@ public struct OnLinkNetworks: Sendable, Equatable {
     }
 }
 
+/// A Host the local network lists now (Bonjour `_glassact._udp`: its TXT `host` and `port`, its service name).
+/// A listing is no identity: anyone on the network can announce any name.
+public struct LANSighting: Sendable, Equatable {
+    public var name: String
+    public var host: String
+    public var port: UInt16
+
+    public init(name: String, host: String, port: UInt16) {
+        self.name = name
+        self.host = host
+        self.port = port
+    }
+}
+
 public enum HostDialOrder {
+    /// The sightings that may be `record`'s Mac, as LAN addresses for `ordered`'s `freshLAN`: those whose TXT `host`
+    /// is one of the record's own host names; failing any, those whose service name is the record's name (a Mac
+    /// saved with only a Tailscale address has nothing else to match). The rule USB dials use
+    /// (`DirectLinkMatching.usbMatch`). A match is a guess, not trust: the race asks every address pinned to the
+    /// record's key, so a sighting of another Mac fails its handshake and is never dialed.
+    public static func lanSightings(for record: HostRecordV1, among sightings: [LANSighting]) -> [HostAddress] {
+        func normalized(_ host: String) -> String {
+            var h = host.trimmingCharacters(in: .whitespaces).lowercased()
+            while h.hasSuffix(".") { h.removeLast() }
+            return h
+        }
+        let hosts = Set(record.addrs.map { normalized($0.host) }.filter { !$0.isEmpty })
+        var matched = sightings.filter { hosts.contains(normalized($0.host)) && !$0.host.isEmpty }
+        if matched.isEmpty, !record.name.isEmpty {
+            matched = sightings.filter { $0.name == record.name && !$0.host.isEmpty }
+        }
+        return matched.map { HostAddress(kind: .lan, host: $0.host, port: $0.port) }
+    }
+
     /// The dial order: first the LAN addresses verified on this device's link now (`onLink`) and the Host's fresh
     /// local-network sightings (`freshLAN`, Bonjour: merged even when the record has only Tailscale), the one that
     /// last worked here (by `pinKey`) first among them; then every other address as before — the one that last

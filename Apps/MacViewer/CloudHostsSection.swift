@@ -189,16 +189,23 @@ final class HostDirectoryModel {
     }
 
     /// Dial order (`HostDialOrder`): a LAN address verified on this Mac's link now (`OnLinkNetworks`: in one of its
-    /// subnets, or IPv6 link-local) first, the one that last worked here first among them. A saved `.local` name
-    /// isn't verified by its suffix (it's asked on whatever link this Mac is on), and no Bonjour sighting is passed
-    /// here, so it keeps its old place:
-    /// then the address that last worked here (by `pinKey`), LAN, Tailscale, MagicDNS, any other kind, each kind in
-    /// the record's own order; one per `pinKey`. A remembered Tailscale address no longer leads while the Host's LAN
-    /// address is on this link (live R7: Tailscale 80 vs LAN 137 Mbit/s on the same Wi-Fi); the race still asks
-    /// every address, Tailscale the fallback. (The iPhone and iPad app's `DirectoryDial` keeps the older order.)
+    /// subnets, or IPv6 link-local) and the Mac's sightings on the local network now (`freshLAN`, Bonjour: a saved
+    /// `.local` name counts only beside one) first, the one that last worked here first among them; then the address
+    /// that last worked here (by `pinKey`), LAN, Tailscale, MagicDNS, any other kind, each kind in the record's own
+    /// order; one per `pinKey`. A remembered Tailscale address no longer leads while the Host's LAN address is on this
+    /// link, or the Mac is listed nearby (live R7: Tailscale 80 vs LAN 137 Mbit/s on the same Wi-Fi); the race still
+    /// asks every address, Tailscale the fallback. (The iPhone and iPad app's `DirectoryDial` keeps the older order.)
     static func dialOrder(_ addresses: [HostAddress], lastWorking: String?,
-                          networks: OnLinkNetworks = .current()) -> [HostAddress] {
-        HostDialOrder.ordered(addresses, lastWorking: lastWorking, networks: networks)
+                          networks: OnLinkNetworks = .current(), freshLAN: [HostAddress] = []) -> [HostAddress] {
+        HostDialOrder.ordered(addresses, lastWorking: lastWorking, networks: networks, freshLAN: freshLAN)
+    }
+
+    /// The connect window's Nearby listings that may be `record`'s Mac (`HostDialOrder.lanSightings`): a Mac saved
+    /// over Tailscale, or by a `.local` name, is asked on the LAN first once it is listed here. The race pins every
+    /// address to the record's key, so a listing of another Mac only fails its handshake.
+    func lanSightings(for record: HostRecordV1) -> [HostAddress] {
+        let listed = app?.nearbyHosts.map { LANSighting(name: $0.name, host: $0.host, port: $0.port) } ?? []
+        return HostDialOrder.lanSightings(for: record, among: listed)
     }
 
     /// The session log's `dial` line: which address won (and over which interface, when on this link), how long
@@ -345,7 +352,7 @@ final class HostDirectoryModel {
         let clickedAt = ContinuousClock.now
         let networks = OnLinkNetworks.current()
         let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp),
-                                       networks: networks)
+                                       networks: networks, freshLAN: lanSightings(for: record))
         guard let first = addresses.first else { return }
         // This Connect chooses its own path (with its own relay pre-warm): a redial's pre-warm still in flight ends.
         pathDial.cancelPrewarm()
