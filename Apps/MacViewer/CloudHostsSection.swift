@@ -189,7 +189,9 @@ final class HostDirectoryModel {
     }
 
     /// Dial order (`HostDialOrder`): a LAN address verified on this Mac's link now (`OnLinkNetworks`: in one of its
-    /// subnets, IPv6 link-local, or an mDNS `.local` name) first, the one that last worked here first among them;
+    /// subnets, or IPv6 link-local) first, the one that last worked here first among them. A saved `.local` name
+    /// isn't verified by its suffix (it's asked on whatever link this Mac is on), and no Bonjour sighting is passed
+    /// here, so it keeps its old place:
     /// then the address that last worked here (by `pinKey`), LAN, Tailscale, MagicDNS, any other kind, each kind in
     /// the record's own order; one per `pinKey`. A remembered Tailscale address no longer leads while the Host's LAN
     /// address is on this link (live R7: Tailscale 80 vs LAN 137 Mbit/s on the same Wi-Fi); the race still asks
@@ -205,7 +207,8 @@ final class HostDirectoryModel {
                                 order: [HostAddress], since start: ContinuousClock.Instant) {
         let elapsed = ContinuousClock.now - start
         let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
-        let interface = address.flatMap { networks.interface(for: $0.host) } ?? "routed"
+        let interface = address.flatMap { networks.interface(for: $0.host) }
+            ?? (address.flatMap { OnLinkNetworks.mDNSName($0.host) } != nil ? "mdns" : "routed")
         SessionLog.shared.write("dial", "winner=\(winner)"
             + (address.map { " kind=\($0.kind.rawValue) host=\($0.host)" } ?? "")
             + " interface=\(interface) click_to_winner_ms=\(String(format: "%.0f", ms))"

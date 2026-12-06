@@ -39,12 +39,27 @@ import Testing
 
     @Test func theLastWorkingAddressBreaksTiesWithinItsLocality() {
         let all = [Self.lan, Self.lan2, Self.offLinkLAN, Self.tailscale]
-        #expect(order(all, lastWorking: Self.lan2)
+        let sighting = HostAddress(kind: .lan, host: "studio.local.") // Bonjour sees it now
+        #expect(order(all, lastWorking: Self.lan2, fresh: [sighting])
                     == ["Studio.local", "192.168.50.89", "203.0.113.9", "100.69.33.52"],
                 "on-link: the remembered one first; then the off-link LAN address ahead of Tailscale, as before")
-        #expect(order(all, lastWorking: Self.offLinkLAN)
+        #expect(order(all, lastWorking: Self.offLinkLAN, fresh: [sighting])
                     == ["192.168.50.89", "Studio.local", "203.0.113.9", "100.69.33.52"],
                 "an off-link address that last worked leads only the remote group")
+    }
+
+    /// A saved `.local` name, by its suffix alone, isn't on this link: away from home it led a remembered
+    /// Tailscale address, and its mDNS lookup held the race's 200 ms Happy Eyeballs grace.
+    @Test func awayFromHomeASavedLocalNameDoesntLeadTheLastWorkingAddress() {
+        let away = OnLinkNetworks(networks: [.init(address: [10, 0, 0, 5], mask: [255, 255, 255, 0], interface: "en0")])
+        let all = [Self.lan2, Self.tailscale]
+        #expect(order(all, lastWorking: Self.tailscale, networks: away) == ["100.69.33.52", "Studio.local"])
+        #expect(order(all, lastWorking: Self.tailscale) == ["100.69.33.52", "Studio.local"],
+                "at home too, until Bonjour sees it: the saved IP literal is what proves the link")
+        #expect(order(all, lastWorking: Self.tailscale, fresh: [HostAddress(kind: .lan, host: "STUDIO.local")])
+                    == ["Studio.local", "100.69.33.52"], "a fresh sighting of it leads (one entry: the same pin key)")
+        #expect(order(all, lastWorking: Self.tailscale, fresh: [HostAddress(kind: .lan, host: "Other.local")])
+                    == ["Other.local", "100.69.33.52", "Studio.local"], "another name's sighting proves nothing for it")
     }
 
     @Test func everyAddressIsKeptOnceInTheRecordsOrder() {
@@ -68,7 +83,10 @@ import Testing
         #expect(n.interface(for: "192.168.50.89") == "en0")
         #expect(!n.contains(host: "192.168.51.89"))
         #expect(!n.contains(host: "100.69.33.52"), "a tunnel's address isn't on the link")
-        #expect(n.contains(host: "Studio.local") && n.contains(host: "studio.local."), "mDNS resolves on the link only")
+        #expect(!n.contains(host: "Studio.local") && !n.contains(host: "studio.local."),
+                "an mDNS name proves nothing by itself (it's asked on whatever link this device is on)")
+        #expect(OnLinkNetworks.mDNSName(" Studio.LOCAL. ") == "studio.local")
+        #expect(OnLinkNetworks.mDNSName("studio.tail1234.ts.net") == nil && OnLinkNetworks.mDNSName("local") == nil)
         #expect(n.contains(host: "fe80::1%en0") && n.contains(host: "[fe80::1c:2]"), "IPv6 link-local")
         #expect(n.interface(for: "2001:db8:50::89") == "en0")
         #expect(!n.contains(host: "2001:db8:51::89"))

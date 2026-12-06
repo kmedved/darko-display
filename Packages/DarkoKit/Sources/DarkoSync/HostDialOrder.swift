@@ -65,14 +65,13 @@ public struct OnLinkNetworks: Sendable, Equatable {
         withUnsafeBytes(of: value) { Array($0) }
     }
 
-    /// The interface `host` is on-link through, or nil: an IP literal inside one of the networks, an IPv6
-    /// link-local address, or an mDNS `.local` name (resolved on the local link only; "link" when no network
-    /// says which).
+    /// The interface `host` is on-link through, or nil: an IP literal inside one of the networks, or an IPv6
+    /// link-local address ("link"). An mDNS `.local` name proves nothing by itself: a saved one resolves on
+    /// whatever link this device is on now, the Host's or not (a café's), so it counts only beside a fresh
+    /// sighting (`HostDialOrder.ordered`'s `freshLAN`).
     public func interface(for host: String) -> String? {
         var h = host.trimmingCharacters(in: .whitespaces)
         if h.hasPrefix("["), h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
-        let lowered = h.lowercased()
-        if lowered.hasSuffix(".local") || lowered.hasSuffix(".local.") { return "link" }
         if let percent = h.firstIndex(of: "%") { h = String(h[..<percent]) }
         var v4 = in_addr()
         if inet_pton(AF_INET, h, &v4) == 1 { return match(Self.bytes(of: v4)) }
@@ -86,6 +85,13 @@ public struct OnLinkNetworks: Sendable, Equatable {
     }
 
     public func contains(host: String) -> Bool { interface(for: host) != nil }
+
+    /// An mDNS name (`Studio.local`, `studio.local.`), lowercased without its trailing dot; nil otherwise.
+    public static func mDNSName(_ host: String) -> String? {
+        var h = host.trimmingCharacters(in: .whitespaces).lowercased()
+        if h.hasSuffix(".") { h.removeLast() }
+        return h.hasSuffix(".local") ? h : nil
+    }
 
     private func match(_ address: [UInt8]) -> String? {
         for n in networks where n.address.count == address.count && n.mask.count == address.count {
@@ -127,9 +133,15 @@ public enum HostDialOrder {
         return (lastWorkingFirst(local) + remoteSorted).filter { seen.insert($0.pinKey).inserted }
     }
 
-    /// `ordered` with addresses checked against this device's networks now.
+    /// `ordered` with addresses checked against this device's networks now. A saved `.local` name is on-link
+    /// only while `freshLAN` holds a sighting of the same name: by its suffix alone, a Mac saved at home led a
+    /// remembered Tailscale address at a café, and its mDNS lookup held the race's Happy Eyeballs grace.
     public static func ordered(_ addresses: [HostAddress], lastWorking: String?, networks: OnLinkNetworks,
                                freshLAN: [HostAddress] = []) -> [HostAddress] {
-        ordered(addresses, lastWorking: lastWorking, onLink: { networks.contains(host: $0.host) }, freshLAN: freshLAN)
+        let sighted = Set(freshLAN.compactMap { OnLinkNetworks.mDNSName($0.host) })
+        return ordered(addresses, lastWorking: lastWorking, onLink: { a in
+            if let name = OnLinkNetworks.mDNSName(a.host) { return sighted.contains(name) }
+            return networks.contains(host: a.host)
+        }, freshLAN: freshLAN)
     }
 }
