@@ -908,8 +908,8 @@ public final class DarkoViewerSession {
         case let .allowWithPrefixExtension(sub, body):
             engineQueue.async { [weak engine] in
                 guard let engine, engine.state == .running else { return }
-                engine.sendDarkoExtension(sub: sub, body: body)
-                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+                // One control write: the prefix and its input leave in one packet (glassact cdfa877).
+                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b, afterDarkoExtension: sub, body: body)
             }
         }
         return true
