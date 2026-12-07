@@ -85,18 +85,23 @@ import Testing
     }
 
     /// A Mac saved with only Tailscale: back home, its Bonjour listing (by name) joins the dial ahead of the
-    /// remembered Tailscale address; another Mac's listing joins nothing.
+    /// remembered Tailscale address; another saved Mac's listing joins nothing.
     @Test func aTailscaleOnlyMacJoinsItsOwnSightingOnly() {
         let saved = record(name: "Mac Studio", [Self.tailscale])
+        let alex = HostRecordV1(fp: String(repeating: "cd", count: 32), name: "Alex’s MacBook Air",
+                                addrs: [HostAddress(kind: .lan, host: "Alexs-MacBook-Air.local")],
+                                editedAt: Date(timeIntervalSince1970: 1_800_000_000))
         let mine = LANSighting(name: "Mac Studio", host: "Mac-Studio.local", port: 4433)
         let other = LANSighting(name: "Alex’s MacBook Air", host: "Alexs-MacBook-Air.local", port: 4433)
-        let fresh = HostDialOrder.lanSightings(for: saved, among: [other, mine])
+        let fresh = HostDialOrder.lanSightings(for: saved, among: [other, mine], networks: Self.home,
+                                               otherRecords: [alex, saved])
         #expect(fresh == [HostAddress(kind: .lan, host: "Mac-Studio.local", port: 4433)])
         #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: fresh) == ["Mac-Studio.local", "100.69.33.52"])
-        let none = HostDialOrder.lanSightings(for: saved, among: [other])
-        #expect(none.isEmpty, "another Mac's listing joins nothing")
+        let none = HostDialOrder.lanSightings(for: saved, among: [other], networks: Self.home, otherRecords: [alex])
+        #expect(none.isEmpty, "another saved Mac's listing joins nothing")
         #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: none) == ["100.69.33.52"], "as before")
-        #expect(HostDialOrder.lanSightings(for: saved, among: []).isEmpty, "nothing listed (away from home)")
+        #expect(HostDialOrder.lanSightings(for: saved, among: [], networks: Self.home).isEmpty,
+                "nothing listed (away from home)")
     }
 
     /// A listing whose TXT host is one of the record's own host names decides before a name match (a renamed Mac,
@@ -105,9 +110,74 @@ import Testing
         let saved = record(name: "Studio", [Self.lan2, Self.tailscale])
         let byHost = LANSighting(name: "Renamed", host: "studio.local.", port: 4433)
         let byName = LANSighting(name: "Studio", host: "Another-Mac.local", port: 4433)
-        let fresh = HostDialOrder.lanSightings(for: saved, among: [byName, byHost])
+        let fresh = HostDialOrder.lanSightings(for: saved, among: [byName, byHost], networks: Self.home)
         #expect(fresh.map(\.host) == ["studio.local."])
         #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: fresh) == ["Studio.local", "100.69.33.52"])
+    }
+
+    /// A Mac first saved over Tailscale is named after that IP (`HostRecordV1.defaultName`, the save path's own
+    /// rule): its Bonjour listing ("Mac Studio", "Mac-Studio.local") matches neither its host names nor its name.
+    /// With no saved address on this link, the unmatched listings join instead — every one not plainly another saved
+    /// Mac's, at most `unmatchedSightingLimit` — each asked pinned to the record's key.
+    @Test func anIPNamedMacJoinsTheUnmatchedSightingsBounded() {
+        let saved = record(name: HostRecordV1.defaultName(for: "100.69.33.52"), [Self.tailscale])
+        #expect(saved.name == "100.69.33.52", "the production default name")
+        let alex = HostRecordV1(fp: String(repeating: "cd", count: 32), name: "Alex’s MacBook Air",
+                                addrs: [HostAddress(kind: .lan, host: "Alexs-MacBook-Air.local")],
+                                editedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let alexs = LANSighting(name: "Alex’s MacBook Air", host: "Alexs-MacBook-Air.local", port: 4433)
+        let mine = LANSighting(name: "Mac Studio", host: "Mac-Studio.local", port: 9876)
+        let strangers = (1...10).map { LANSighting(name: "Mac \($0)", host: "Mac-\($0).local", port: 4433) }
+        let fresh = HostDialOrder.lanSightings(for: saved, among: [alexs, mine] + strangers, networks: Self.home,
+                                               otherRecords: [alex, saved])
+        #expect(fresh.count == HostDialOrder.unmatchedSightingLimit, "bounded")
+        #expect(fresh.first == HostAddress(kind: .lan, host: "Mac-Studio.local", port: 9876))
+        #expect(!fresh.contains { $0.host == "Alexs-MacBook-Air.local" }, "another saved Mac's listing is skipped")
+        #expect(order(saved.addrs, lastWorking: Self.tailscale, fresh: fresh).first == "Mac-Studio.local")
+        #expect(HostDialOrder.lanSightings(for: saved, among: [mine], networks: Self.home, limit: 0).isEmpty)
+    }
+
+    /// No fallback when the saved LAN address is on this link already (it leads the dial), nor for a match.
+    @Test func anOnLinkMacTakesNoUnmatchedSightings() {
+        let saved = record(name: "192.168.50.89", [Self.lan, Self.tailscale])
+        let stranger = LANSighting(name: "Mac 1", host: "Mac-1.local", port: 4433)
+        #expect(HostDialOrder.lanSightings(for: saved, among: [stranger], networks: Self.home).isEmpty)
+        let away = OnLinkNetworks(networks: [.init(address: [10, 0, 0, 5], mask: [255, 255, 255, 0], interface: "en0")])
+        #expect(HostDialOrder.lanSightings(for: saved, among: [stranger], networks: away).map(\.host) == ["Mac-1.local"],
+                "away from the saved LAN (its address off this link), the listing is asked too")
+    }
+
+    // MARK: - ConnectPlan (what a Connect dials)
+
+    /// A sighting raced ahead of the saved addresses: every fallback (relay, Direct Wireless, nothing answered) dials
+    /// a saved address, never the sighting; only the sighting's own answer makes it the target.
+    @Test func everyFallbackIsASavedAddress() throws {
+        let sighting = HostAddress(kind: .lan, host: "Mac-Studio.local", port: 9876)
+        let plan = try #require(ConnectPlan(saved: [Self.tailscale, Self.magic], lastWorking: Self.tailscale.pinKey,
+                                            networks: Self.home, sightings: [sighting]))
+        #expect(plan.race.map(\.host) == ["Mac-Studio.local", "100.69.33.52", "studio.tail1234.ts.net"])
+        #expect(plan.fallback == Self.tailscale, "the first saved address in dial order")
+        for outcome: ConnectPlan.Outcome in [.relay, .link, .unanswered] {
+            #expect(plan.target(outcome) == Self.tailscale, "\(outcome)")
+            #expect(plan.target(outcome) != sighting)
+        }
+        #expect(plan.target(.answered(sighting)) == sighting, "its own pinned handshake answered")
+        #expect(plan.target(.answered(Self.magic)) == Self.magic)
+    }
+
+    /// One saved address and a sighting: raced, never the one-address shortcut (which dials without asking), so a
+    /// sighting is dialed — and pinned — only after its own handshake showed the record's key.
+    @Test func aSightingIsNeverDialedUnasked() throws {
+        let sighting = HostAddress(kind: .lan, host: "Mac-Studio.local", port: 9876)
+        let raced = try #require(ConnectPlan(saved: [Self.tailscale], lastWorking: nil, networks: Self.home,
+                                             sightings: [sighting]))
+        #expect(raced.needsRace(relay: false, link: false))
+        let alone = try #require(ConnectPlan(saved: [Self.tailscale], lastWorking: nil, networks: Self.home,
+                                             sightings: []))
+        #expect(!alone.needsRace(relay: false, link: false) && alone.fallback == Self.tailscale)
+        #expect(alone.needsRace(relay: true, link: false) && alone.needsRace(relay: false, link: true))
+        #expect(ConnectPlan(saved: [], lastWorking: nil, networks: Self.home, sightings: [sighting]) == nil,
+                "no saved address: nothing to fall back to, so no Connect (as before)")
     }
 
     @Test func whatCountsAsOnLink() {

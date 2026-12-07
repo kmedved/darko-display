@@ -202,10 +202,12 @@ final class HostDirectoryModel {
 
     /// The connect window's Nearby listings that may be `record`'s Mac (`HostDialOrder.lanSightings`): a Mac saved
     /// over Tailscale, or by a `.local` name, is asked on the LAN first once it is listed here. The race pins every
-    /// address to the record's key, so a listing of another Mac only fails its handshake.
-    func lanSightings(for record: HostRecordV1) -> [HostAddress] {
+    /// address to the record's key, so a listing of another Mac only fails its handshake, and only the race's winner
+    /// is ever dialed (`ConnectPlan`).
+    func lanSightings(for record: HostRecordV1, networks: OnLinkNetworks) -> [HostAddress] {
         let listed = app?.nearbyHosts.map { LANSighting(name: $0.name, host: $0.host, port: $0.port) } ?? []
-        return HostDialOrder.lanSightings(for: record, among: listed)
+        return HostDialOrder.lanSightings(for: record, among: listed, networks: networks,
+                                          otherRecords: backend?.hosts ?? [])
     }
 
     /// The session log's `dial` line: which address won (and over which interface, when on this link), how long
@@ -351,17 +353,20 @@ final class HostDirectoryModel {
     func connect(_ record: HostRecordV1) {
         let clickedAt = ContinuousClock.now
         let networks = OnLinkNetworks.current()
-        let addresses = Self.dialOrder(record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp),
-                                       networks: networks, freshLAN: lanSightings(for: record))
-        guard let first = addresses.first else { return }
+        // The race asks the saved addresses and the Mac's LAN sightings; a sighting is dialed only if its own pinned
+        // handshake answered (`ConnectPlan.target`), every fallback is a saved address.
+        guard let plan = ConnectPlan(saved: record.addrs, lastWorking: lastWorkingAddress(fingerprint: record.fp),
+                                     networks: networks, sightings: lanSightings(for: record, networks: networks))
+        else { return }
+        let addresses = plan.race
         // This Connect chooses its own path (with its own relay pre-warm): a redial's pre-warm still in flight ends.
         pathDial.cancelPrewarm()
         let deviceName = ViewerSession.computerName
         let relay = pathDial.configuration(for: record, deviceName: deviceName)
         let nearby = !links.isConnected && (links.isRememberedP2P(fp: record.fp) || links.askedNearby)
-        guard addresses.count > 1 || relay != nil || nearby else {
-            Self.logDial(winner: "only", address: first, networks: networks, order: addresses, since: clickedAt)
-            return connect(record, via: first)
+        guard plan.needsRace(relay: relay != nil, link: nearby) else {
+            Self.logDial(winner: "only", address: plan.fallback, networks: networks, order: addresses, since: clickedAt)
+            return connect(record, via: plan.fallback)
         }
         let findLink: (@Sendable (ConnectionPathSelector.LinkStep) async -> LinkCandidate?)?
         if nearby {
@@ -389,24 +394,27 @@ final class HostDirectoryModel {
             switch winner {
             case .direct(let address):
                 Self.logDial(winner: "direct", address: address, networks: networks, order: addresses, since: clickedAt)
-                self.connect(record, via: address)
+                self.connect(record, via: plan.target(.answered(address)))
             case .relay(let session):
                 Self.logDial(winner: "relay", address: nil, networks: networks, order: addresses, since: clickedAt)
-                // The dial is made at the first address (the pin is checked there as for any dial); its controller
-                // runs over the relay path (`makeController(for:)`).
-                self.pathDial.hold(session, record: record, address: first)
-                self.connect(record, via: first)
+                // The dial is made at the first saved address (the pin is checked there as for any dial); its
+                // controller runs over the relay path (`makeController(for:)`).
+                let fallback = plan.target(.relay)
+                self.pathDial.hold(session, record: record, address: fallback)
+                self.connect(record, via: fallback)
             case .link(let candidate, let standby):
                 Self.logDial(winner: "direct-wireless", address: nil, networks: networks, order: addresses,
                              since: clickedAt)
                 // The same: its controller runs over the link, pinned to the record's key, with the relay that had
                 // already connected kept warm until that handshake passes.
-                self.pathDial.hold(link: candidate, standby: standby, record: record, address: first)
-                self.connect(record, via: first)
+                let fallback = plan.target(.link)
+                self.pathDial.hold(link: candidate, standby: standby, record: record, address: fallback)
+                self.connect(record, via: fallback)
             case .unanswered:
-                Self.logDial(winner: "unanswered", address: first, networks: networks, order: addresses,
+                let fallback = plan.target(.unanswered)
+                Self.logDial(winner: "unanswered", address: fallback, networks: networks, order: addresses,
                              since: clickedAt)
-                self.connect(record, via: first)
+                self.connect(record, via: fallback)
             }
         }
     }
@@ -558,11 +566,7 @@ final class HostDirectoryModel {
     }
 
     /// "studio.local" → "studio", "studio.tailnet.ts.net" → "studio"; an IP address stays as it is.
-    static func defaultName(for host: String) -> String {
-        let h = host.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        if h.contains(":") || h.split(separator: ".").allSatisfy({ UInt8($0) != nil }) { return h }
-        return h.split(separator: ".").first.map(String.init) ?? h
-    }
+    static func defaultName(for host: String) -> String { HostRecordV1.defaultName(for: host) }
 }
 
 // MARK: - The path race

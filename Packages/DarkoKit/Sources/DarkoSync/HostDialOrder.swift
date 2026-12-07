@@ -118,23 +118,38 @@ public struct LANSighting: Sendable, Equatable {
 }
 
 public enum HostDialOrder {
+    /// At most this many sightings join one Connect when none matches the record (`lanSightings`).
+    public static let unmatchedSightingLimit = 8
+
     /// The sightings that may be `record`'s Mac, as LAN addresses for `ordered`'s `freshLAN`: those whose TXT `host`
-    /// is one of the record's own host names; failing any, those whose service name is the record's name (a Mac
-    /// saved with only a Tailscale address has nothing else to match). The rule USB dials use
-    /// (`DirectLinkMatching.usbMatch`). A match is a guess, not trust: the race asks every address pinned to the
-    /// record's key, so a sighting of another Mac fails its handshake and is never dialed.
-    public static func lanSightings(for record: HostRecordV1, among sightings: [LANSighting]) -> [HostAddress] {
+    /// is one of the record's own host names; failing any, those whose service name is the record's name (the rule
+    /// USB dials use, `DirectLinkMatching.usbMatch`). Failing both, when none of the record's addresses is on this
+    /// device's link (a Mac first saved over Tailscale is named after that IP, `HostRecordV1.defaultName`, so neither
+    /// rule can ever match it), every sighting not plainly another saved Mac's (`otherRecords`: their host names and
+    /// names), at most `limit`. A match is a guess, not trust: the race asks every address pinned to the record's key
+    /// — a sighting of another Mac fails its handshake (nothing is sent to it) — and only the race's winner is ever
+    /// dialed (`ConnectPlan`).
+    public static func lanSightings(for record: HostRecordV1, among sightings: [LANSighting],
+                                    networks: OnLinkNetworks, otherRecords: [HostRecordV1] = [],
+                                    limit: Int = unmatchedSightingLimit) -> [HostAddress] {
         func normalized(_ host: String) -> String {
             var h = host.trimmingCharacters(in: .whitespaces).lowercased()
             while h.hasSuffix(".") { h.removeLast() }
             return h
         }
+        let listed = sightings.filter { !normalized($0.host).isEmpty }
         let hosts = Set(record.addrs.map { normalized($0.host) }.filter { !$0.isEmpty })
-        var matched = sightings.filter { hosts.contains(normalized($0.host)) && !$0.host.isEmpty }
+        var matched = listed.filter { hosts.contains(normalized($0.host)) }
         if matched.isEmpty, !record.name.isEmpty {
-            matched = sightings.filter { $0.name == record.name && !$0.host.isEmpty }
+            matched = listed.filter { $0.name == record.name }
         }
-        return matched.map { HostAddress(kind: .lan, host: $0.host, port: $0.port) }
+        if matched.isEmpty, !record.addrs.contains(where: { $0.kind == .lan && networks.contains(host: $0.host) }) {
+            let others = otherRecords.filter { $0.fp != record.fp }
+            let otherHosts = Set(others.flatMap { $0.addrs.map { normalized($0.host) } })
+            let otherNames = Set(others.map(\.name))
+            matched = listed.filter { !otherHosts.contains(normalized($0.host)) && !otherNames.contains($0.name) }
+        }
+        return matched.prefix(max(0, limit)).map { HostAddress(kind: .lan, host: $0.host, port: $0.port) }
     }
 
     /// The dial order: first the LAN addresses verified on this device's link now (`onLink`) and the Host's fresh
@@ -178,3 +193,44 @@ public enum HostDialOrder {
         }, freshLAN: freshLAN)
     }
 }
+
+/// One Connect's addresses (Wave 6): `race`, every address asked at once pinned to the record's key — the saved ones
+/// in dial order with the Mac's LAN sightings merged in (`HostDialOrder.ordered`'s `freshLAN`) — and `fallback`, the
+/// first saved address in dial order, which a Connect no address answered dials (the relay or a Direct Wireless link
+/// won and dials through it, or nothing answered). A sighting is unverified: only its own handshake in the race
+/// (`target(.answered)`) makes it a dial target, so only then can the dial pin it (`knownHosts`); a fallback is always
+/// a saved address, and a race with a sighting in it is never skipped (`needsRace`).
+public struct ConnectPlan: Sendable, Equatable {
+    public enum Outcome: Sendable, Equatable {
+        /// This address answered the race with the record's key.
+        case answered(HostAddress)
+        case relay
+        case link
+        case unanswered
+    }
+
+    public var race: [HostAddress]
+    public var fallback: HostAddress
+
+    /// Nil when the record has no saved address (nothing to fall back to: a Connect does nothing, as before).
+    public init?(saved: [HostAddress], lastWorking: String?, networks: OnLinkNetworks, sightings: [HostAddress]) {
+        guard let first = HostDialOrder.ordered(saved, lastWorking: lastWorking, networks: networks).first else {
+            return nil
+        }
+        fallback = first
+        race = HostDialOrder.ordered(saved, lastWorking: lastWorking, networks: networks, freshLAN: sightings)
+    }
+
+    /// Whether the addresses are raced: more than one address, a relay, or a link to look for. Otherwise the one
+    /// address — a saved one — is dialed at once.
+    public func needsRace(relay: Bool, link: Bool) -> Bool {
+        race.count > 1 || relay || link
+    }
+
+    /// Where the dial goes: the address that answered, else the fallback.
+    public func target(_ outcome: Outcome) -> HostAddress {
+        if case .answered(let address) = outcome { return address }
+        return fallback
+    }
+}
+

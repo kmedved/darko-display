@@ -231,6 +231,14 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
     /// Fingerprints compare as trimmed lower-case hex.
     public static func canonicalFingerprint(_ fp: String) -> String { HostFingerprint.canonical(fp) }
 
+    /// The name a Mac is saved under when nothing names it (its first address): "studio.local" → "studio",
+    /// "studio.tailnet.ts.net" → "studio"; an IP address stays as it is.
+    public static func defaultName(for host: String) -> String {
+        let h = host.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if h.contains(":") || h.split(separator: ".").allSatisfy({ UInt8($0) != nil }) { return h }
+        return h.split(separator: ".").first.map(String.init) ?? h
+    }
+
     /// Whole milliseconds (the JSON date's precision).
     public static func quantized(_ date: Date) -> Date {
         Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate * 1000).rounded() / 1000)
