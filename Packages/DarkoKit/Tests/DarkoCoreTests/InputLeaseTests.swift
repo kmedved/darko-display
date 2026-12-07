@@ -604,6 +604,51 @@ struct InputLeaseTests {
         #expect(gate.releaseAll() == [.keyUp(keyCode: 56)] && gate.releaseAll().isEmpty)
     }
 
+    /// A trackpad scroll gesture (kind 8, Glass Act Wave 8.1) a paused Viewer leaves open — its end dropped at the
+    /// closed gate — is ended by the Host with everything else held: the fingers' gesture cancelled, or its momentum
+    /// ended, once, at the last pointer. A gesture that ended on its own needs nothing.
+    @Test func anOpenScrollGestureEndsWithTheRest() {
+        func session() -> (HostInputLeaseGate, (UInt32, UInt8, Int, Int, Int, Int) -> HostInputDecision, UInt32) {
+            var gate = HostInputLeaseGate()
+            let l1 = gate.issueLease(nowUS: ms(0))
+            _ = gate.acceptResync(DarkoInputResync(generation: 1, token: l1.token, surfacePresentedSeq: 1), nowUS: ms(0))
+            return (gate, { _, _, _, _, _, _ in .allow }, l1.token)
+        }
+        func phased(_ gate: inout HostInputLeaseGate, _ token: UInt32, phase: Int, momentum: Int,
+                    at: UInt64) -> HostInputDecision {
+            gate.stageStamp(DarkoInputStamp(generation: 1, token: token,
+                                            isRelease: DarkoInputKind.isRelease(DarkoInputKind.phasedScroll)))
+            return gate.evaluateInput(kind: DarkoInputKind.phasedScroll, x: 0, y: 0, a: 0, b: phase | momentum << 8,
+                                      nowUS: at)
+        }
+        var (gate, _, token) = session()
+        gate.stageStamp(DarkoInputStamp(generation: 1, token: token, isRelease: false))
+        #expect(gate.evaluateInput(kind: DarkoInputKind.move, x: 30, y: 40, a: 0, b: 0, nowUS: ms(1)) == .allow)
+        #expect(phased(&gate, token, phase: 1, momentum: 0, at: ms(2)) == .allow) // began
+        #expect(phased(&gate, token, phase: 2, momentum: 0, at: ms(3)) == .allow) // changed — then the end is lost
+        #expect(gate.isHeldInputOverdue(nowUS: ms(5_000)), "an open gesture counts as held")
+        #expect(gate.releaseAll() == [.scrollGestureEnd(momentum: false, x: 30, y: 40)])
+        #expect(gate.releaseAll().isEmpty, "once")
+        #expect(SyntheticRelease.scrollGestureEnd(momentum: false, x: 1, y: 2)
+                    == SyntheticRelease(kind: 8, x: 1, y: 2, a: 0, b: 4), "the fingers' gesture: cancelled")
+
+        // Fingers lifted, momentum coasting: it's the momentum that ends.
+        (gate, _, token) = session()
+        #expect(phased(&gate, token, phase: 1, momentum: 0, at: ms(2)) == .allow)
+        #expect(phased(&gate, token, phase: 3, momentum: 0, at: ms(3)) == .allow) // ended
+        #expect(phased(&gate, token, phase: 0, momentum: 1, at: ms(4)) == .allow) // momentum began
+        #expect(gate.releaseAll() == [.scrollGestureEnd(momentum: true, x: 0, y: 0)])
+        #expect(SyntheticRelease.scrollGestureEnd(momentum: true, x: 0, y: 0).b == 3 << 8, "momentum: ended")
+
+        // A gesture that ends (and its momentum too) on its own leaves nothing to end.
+        (gate, _, token) = session()
+        #expect(phased(&gate, token, phase: 1, momentum: 0, at: ms(2)) == .allow)
+        #expect(phased(&gate, token, phase: 3, momentum: 0, at: ms(3)) == .allow)
+        #expect(phased(&gate, token, phase: 0, momentum: 1, at: ms(4)) == .allow)
+        #expect(phased(&gate, token, phase: 0, momentum: 3, at: ms(5)) == .allow)
+        #expect(gate.releaseAll().isEmpty && !gate.isHeldInputOverdue(nowUS: ms(5_000)))
+    }
+
     // MARK: Orphans
 
     @Test func upForARefusedDownIsNeverInjected() {
@@ -1000,7 +1045,7 @@ struct InputLeaseTests {
         #expect(v.pollExpiry(nowUS: t0 + 475_001))
         #expect(v.pollExpiry(nowUS: t0 + 600_000) && paused == [.leaseExpired])
         // Paused: presses, moves, scrolls and key downs are dropped; ups go out on the last stamp.
-        for kind: UInt8 in [1, 2, 4, 5, 7] { #expect(v.prepareInput(kind: kind, nowUS: t0 + 700_000) == .drop) }
+        for kind: UInt8 in [1, 2, 4, 5, 7, 8] { #expect(v.prepareInput(kind: kind, nowUS: t0 + 700_000) == .drop) }
         #expect(v.prepareInput(kind: 3, nowUS: t0 + 700_000)
                 == .stamp(DarkoInputStamp(generation: 1, token: 2, isRelease: true)))
 

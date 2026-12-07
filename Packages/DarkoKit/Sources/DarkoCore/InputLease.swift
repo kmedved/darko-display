@@ -36,6 +36,10 @@ public enum DarkoInputKind {
     public static let keyDown: UInt8 = 5
     public static let keyUp: UInt8 = 6
     public static let scrollPoints: UInt8 = 7
+    /// A trackpad scroll with its gesture's phases (Glass Act Wave 8.1, `PhasedScroll`): `a` = dx i16, dy i16;
+    /// `b` = phase u8 (1 began, 2 changed, 3 ended, 4 cancelled, 5 may begin, 6 stationary), momentum u8 (1 began,
+    /// 2 changed, 3 ended, 4 cancelled), 16 reserved bits. Not a release: its gesture is let go of with the rest.
+    public static let phasedScroll: UInt8 = 8
     public static let agentFlag: UInt8 = 0x80
 
     /// The kind without the agent flag.
@@ -71,6 +75,12 @@ public struct SyntheticRelease: Equatable, Sendable, CustomStringConvertible {
 
     public static func keyUp(keyCode: Int) -> SyntheticRelease {
         SyntheticRelease(kind: DarkoInputKind.keyUp, x: keyCode, y: 0, a: 0, b: 0)
+    }
+
+    /// The end of an open trackpad scroll gesture (kind 8, no delta): the fingers' gesture cancelled (phase 4), or
+    /// its momentum ended (momentum 3).
+    public static func scrollGestureEnd(momentum: Bool, x: Int, y: Int) -> SyntheticRelease {
+        SyntheticRelease(kind: DarkoInputKind.phasedScroll, x: x, y: y, a: 0, b: momentum ? 3 << 8 : 4)
     }
 
     public var description: String { "k\(kind)(\(x),\(y),\(a),\(b))" }
@@ -314,6 +324,10 @@ public struct HostInputLeaseGate: Sendable {
     private var staged: DarkoInputStamp?
     private var buttons: [Int: Held] = [:]
     private var keys: [Int: Held] = [:]
+    /// A trackpad scroll gesture this session left open (kind 8: fingers down, or its momentum coasting), with the
+    /// token of the INPUT that opened it: a paused Viewer drops its end, so the Host ends it with the rest
+    /// (`release`). Nil when none is open.
+    private var scrollGesture: (token: UInt32, momentum: Bool)?
 
     /// `heartbeatMs` is clamped to the wire's range; a `generation` or `firstToken` of 0 becomes 1.
     public init(heartbeatMs: UInt16 = HostInputLeaseGate.defaultHeartbeatMs, generation: UInt16 = 1,
@@ -448,6 +462,8 @@ public struct HostInputLeaseGate: Sendable {
             }
         case DarkoInputKind.keyUp:
             guard keys.removeValue(forKey: x) != nil else { return .drop(.orphanRelease, syntheticReleases: []) }
+        case DarkoInputKind.phasedScroll:
+            noteScrollGesture(b: b, token: stamp.token)
         default:
             break // scrolls and kinds the gate doesn't track
         }
@@ -542,7 +558,7 @@ public struct HostInputLeaseGate: Sendable {
     /// Host that looks on one queue and acts on another (its engine queue, where echoes are handled in arrival order)
     /// asks this first and acts once what arrived before `nowUS` has been handled.
     public func isHeldInputOverdue(nowUS: UInt64) -> Bool {
-        guard !buttons.isEmpty || !keys.isEmpty else { return false }
+        guard !buttons.isEmpty || !keys.isEmpty || scrollGesture != nil else { return false }
         let lastEcho = lastViewerEchoUS ?? 0
         return nowUS > lastEcho && nowUS - lastEcho > UInt64(heldInputMaxAgeMs) * 1000
     }
@@ -751,7 +767,29 @@ public struct HostInputLeaseGate: Sendable {
             keys[code] = nil
             out.append(.keyUp(keyCode: code))
         }
+        // An open scroll gesture ends where the pointer was, with no delta: the fingers' gesture cancelled, or its
+        // momentum ended (as the Host app ends one at the session's end).
+        if let gesture = scrollGesture, shouldRelease(gesture.token) {
+            scrollGesture = nil
+            out.append(.scrollGestureEnd(momentum: gesture.momentum, x: px, y: py))
+        }
         return out
+    }
+
+    /// A kind-8 INPUT's phases (`b`: phase, then momentum, a byte each): a gesture opens on its fingers (began,
+    /// changed, may begin, stationary) or momentum (began, changed) and closes when its last phase ends or cancels.
+    private mutating func noteScrollGesture(b: Int, token: UInt32) {
+        let phase = UInt8(truncatingIfNeeded: b), momentum = UInt8(truncatingIfNeeded: b >> 8)
+        switch (phase, momentum) {
+        case (1, _), (2, _), (5, _), (6, _):
+            scrollGesture = (scrollGesture?.token ?? token, false)
+        case (_, 1), (_, 2):
+            scrollGesture = (scrollGesture?.token ?? token, true)
+        case (3, 0), (4, 0), (_, 3), (_, 4):
+            scrollGesture = nil
+        default:
+            break
+        }
     }
 
     /// `a` was issued no later than `b` (serial-number order on 32 bits).
