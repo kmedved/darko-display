@@ -63,6 +63,7 @@ final class DarkoViewerExtension: ViewerExtension {
 
     func viewerDidLaunch(_ app: any ViewerAppControls) {
         directory.start(app: app)
+        leaseHUD.attach(app)
         // The sound's timing follows the panel's refresh rate: ProMotion, or the window moved to another display.
         for name in [NSApplication.didChangeScreenParametersNotification, NSWindow.didChangeScreenNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {

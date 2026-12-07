@@ -167,6 +167,84 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                                                            _ b: Int32) -> Void
     /// The link's round trip and jitter, µs (for the lease's adaptive age limit).
     public typealias LinkRTTLookup = @Sendable () -> (rttUS: UInt64, jitterUS: UInt64)?
+    /// A display's current mode (default: CoreGraphics, `cgDisplayMode`). Any thread.
+    public typealias DisplayModeLookup = @Sendable (_ display: CGDirectDisplayID) -> DisplayMode?
+
+    /// A display's mode: its pixels and its points (a HiDPI mode and its 1× twin differ in points alone).
+    public struct DisplayMode: Equatable, Sendable {
+        public var pixelWidth: Int
+        public var pixelHeight: Int
+        public var width: Int
+        public var height: Int
+
+        public init(pixelWidth: Int, pixelHeight: Int, width: Int, height: Int) {
+            self.pixelWidth = pixelWidth
+            self.pixelHeight = pixelHeight
+            self.width = width
+            self.height = height
+        }
+    }
+
+    /// What the capture shows, as far as telling a capture-scale change from a switch goes (Wave 10C): the shared
+    /// window, the physical and virtual displays (`captureTargetChanged`), and the mode of the display shown (the
+    /// virtual one, else the physical one), read when it is asked for. Equal before and after a rebuild, and at the
+    /// scale request that brought it: the same screen.
+    public struct CaptureSource: Equatable, Sendable {
+        public var windowID: UInt32
+        public var displayID: CGDirectDisplayID?
+        public var virtualDisplayID: CGDirectDisplayID?
+        public var mode: DisplayMode?
+
+        public init(windowID: UInt32 = 0, displayID: CGDirectDisplayID? = nil, virtualDisplayID: CGDirectDisplayID? = nil,
+                    mode: DisplayMode? = nil) {
+            self.windowID = windowID
+            self.displayID = displayID
+            self.virtualDisplayID = virtualDisplayID
+            self.mode = mode
+        }
+    }
+
+    /// Why an in-session rebuild came, as `configure` tells it (Wave 10C).
+    public enum RebuildReason: Equatable, Sendable, CustomStringConvertible {
+        /// The capture scale this session asked for (`reconcileCaptureScale`: Compressed's, or back to native).
+        case sessionCaptureScale
+        /// A Viewer's Scale Down re-fit (a RESIZE at scale).
+        case viewerScaleDown
+        /// The Host's auto-scale rung, halving the capture or bringing it back to exactly the size it halved.
+        case autoScaleRung
+        /// Anything else: a display, window, mode or virtual-display change, a request that lapsed or found the
+        /// capture showing something else by the rebuild, an unexplained rebuild.
+        case other
+
+        public var description: String {
+            switch self {
+            case .sessionCaptureScale: "this session's capture scale"
+            case .viewerScaleDown: "the Viewer's Scale Down"
+            case .autoScaleRung: "the auto-scale rung"
+            case .other: "another rebuild"
+            }
+        }
+    }
+
+    /// A capture-scale change asked for (`clock`), why, and what the capture showed as it was.
+    public struct ScaleRequest: Equatable, Sendable {
+        public var atUS: UInt64
+        public var reason: RebuildReason
+        public var source: CaptureSource
+
+        public init(atUS: UInt64, reason: RebuildReason, source: CaptureSource) {
+            self.atUS = atUS
+            self.reason = reason
+            self.source = source
+        }
+    }
+
+    /// `DisplayModeLookup` by CoreGraphics (any thread: the Host reads the mode on its engine queue too).
+    public static let cgDisplayMode: DisplayModeLookup = { display in
+        guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }
+        return DisplayMode(pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight, width: mode.width,
+                           height: mode.height)
+    }
 
     /// `relayedCeiling`'s default: Compressed's weak-link video and tile caps (`CompressedParams.default`).
     public static let relayedDefaultCeiling: CompressedParams? = CompressedParams.default
@@ -212,6 +290,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         /// session held a button or key). Each also counts in `inputGenerationsInvalidated`.
         public var heldInputDeadlinesExpired = 0
         public var inputGenerationsInvalidated = 0
+        /// In-session rebuilds that only scaled the capture (`keepsInputGeneration`): the generation stood.
+        public var inputGenerationsKeptAcrossRescale = 0
         public var relayCeilingChanges = 0
         // M3
         /// Host → Viewer sub-ops (or a newer Viewer's) that came from the Viewer: ignored.
@@ -255,6 +335,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var admissionLimitMs: UInt16
         public var heldButtons: [Int]
         public var heldKeys: [Int]
+        /// How long the Viewer may go without an echo while this session holds input (the held-input watchdog).
+        public var heldInputMaxAgeMs: UInt16
         /// Token ages at admission, the last resync's, and the Viewer's last silence (Host clock).
         public var diagnostics: HostInputLeaseGate.Diagnostics
     }
@@ -264,6 +346,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private let makeAudioSource: AudioSourceMaker?
     private let windowOwner: WindowOwnerLookup
     private let captureIsReduced: CaptureReductionLookup?
+    private let displayMode: DisplayModeLookup
     private let clock: @Sendable () -> UInt64
     /// `HostEngine`'s arrival stamps are on `clock` (`arrival(_:)`).
     private let arrivalsOnClock: Bool
@@ -306,6 +389,15 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var rungArmed = false
         /// The capture size before the rung halved it.
         var rungFull: (width: Int, height: Int)?
+        /// The last capture-scale change asked for: this session's own (`reconcileCaptureScale`), or a Viewer's RESIZE
+        /// in Scale Down, with what the capture showed then. The next engine's `configure` takes it (`rebuildReason`);
+        /// a window, display or virtual-display switch, or a RESIZE of another mode, drops it.
+        var scaleRequest: ScaleRequest?
+        /// What capture shows, as `captureTargetChanged` last said (no mode: `captureSourceNow` reads it). The
+        /// Host's, so it outlives a connection.
+        var captureShows = CaptureSource()
+        /// What the capture showed at the last engine's `configure` (`keepsInputGeneration`).
+        var engineSource: CaptureSource?
         /// The Host's own scaling has the capture below its full size (`captureIsReduced`), as last read on main:
         /// at each session's start and after each engine's `configure`. The Host's, so it outlives a connection.
         var hostCaptureReduced = false
@@ -339,6 +431,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             rungHalved = false
             rungArmed = false
             rungFull = nil
+            scaleRequest = nil
+            engineSource = nil
             lastFidelityState = nil
             lastAudioState = nil
             menuEpoch &+= 1
@@ -469,17 +563,20 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// on the engine's own arrival clock (`HostEngine.onFilterInputAt`'s `arrivedUS`), so arrivals are judged as
     /// stamped; otherwise an injected clock judges each at the moment the engine queue gets to it (always on with the
     /// default clock). `overviewCapturer`: All Screens' snapshots (default ScreenCaptureKit). `screenRecordingAllowed`:
-    /// default `CGPreflightScreenCaptureAccess`.
+    /// default `CGPreflightScreenCaptureAccess`. `displayMode`: a display's current mode, for telling a capture-scale
+    /// change from a mode switch (default `cgDisplayMode`).
     public init(encodeQueue: DispatchQueue, options: Options = Options(), makeAudioSource: AudioSourceMaker? = nil,
                 windowOwner: WindowOwnerLookup? = nil, captureIsReduced: CaptureReductionLookup? = nil,
                 clock: (@Sendable () -> UInt64)? = nil, arrivalsOnClock: Bool = false,
                 overviewCapturer: (any OverviewCapturing)? = nil,
-                screenRecordingAllowed: (@MainActor () -> Bool)? = nil) {
+                screenRecordingAllowed: (@MainActor () -> Bool)? = nil,
+                displayMode: DisplayModeLookup? = nil) {
         self.encodeQueue = encodeQueue
         self.options = options
         self.makeAudioSource = makeAudioSource
         self.windowOwner = windowOwner ?? Self.cgWindowOwner
         self.captureIsReduced = captureIsReduced
+        self.displayMode = displayMode ?? Self.cgDisplayMode
         self.clock = clock ?? { ContinuousMonotonicClock.nowUS }
         self.arrivalsOnClock = clock == nil || arrivalsOnClock
         arrivalsFromUptime = clock == nil
@@ -509,6 +606,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     public var viewerHello: DarkoExtHello? { shared.withLockUnchecked { $0.viewerHello } }
     /// The features in force: the Viewer's `EXT_HELLO` and `options.features` (none before its `EXT_HELLO`).
     public var activeFeatures: DarkoFeatures { shared.withLockUnchecked { $0.activeFeatures } }
+    /// The capture-scale request standing for the next rebuild, if any (`rebuildReason`).
+    public var scaleRequestStanding: ScaleRequest? { shared.withLockUnchecked { $0.scaleRequest } }
     /// The connection's packet path is relayed, so `options.relayedCeiling` caps Hybrid and Compressed.
     public var isRelayedPath: Bool { shared.withLockUnchecked { $0.relayed } }
     /// The last `FIDELITY_STATE` sent.
@@ -617,8 +716,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         dispatchPrecondition(condition: .onQueue(encodeQueue))
         let width = engine.grid.width, height = engine.grid.height
         let relayed = darkoStream.pathInfo.route == .relayed
-        let (connection, adopted, knobs, old) = shared.withLockUnchecked {
-            s -> (UInt64, Bool, HostFidelityKnobs, (width: Int, height: Int)) in
+        let configuredUS = clock()
+        // What this engine's capture shows (its mode read now, on this queue, as the Host builds the engine).
+        let sourceNow = captureSourceNow()
+        let (connection, adopted, knobs, old, rebuild) = shared.withLockUnchecked {
+            s -> (UInt64, Bool, HostFidelityKnobs, (width: Int, height: Int), (reason: RebuildReason, keeps: Bool)) in
             var adopted = false
             let old = (width: s.engineWidth, height: s.engineHeight)
             if s.stream !== darkoStream {
@@ -633,18 +735,31 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             }
             s.requestScaleChange = requestScaleChange
             // The auto-scale rung: an engine at half the last size after `allowsAutoScale` let it come down.
+            var rungMoved = false
             if s.rungArmed, s.engineWidth > 0, width == (s.engineWidth / 2) & ~1, height == (s.engineHeight / 2) & ~1 {
                 s.rungArmed = false
                 s.rungHalved = true
                 s.rungFull = (s.engineWidth, s.engineHeight)
+                rungMoved = true
             } else if s.rungHalved, let full = s.rungFull, width >= full.width, height >= full.height {
                 s.rungHalved = false   // recovered (`onLinkRoomForFullResolution`, or a scale back to native)
                 s.rungFull = nil
+                // The rung's own way back is to exactly the size it halved; anything larger is another picture.
+                rungMoved = width == full.width && height == full.height
             }
+            let request = s.scaleRequest
+            s.scaleRequest = nil
+            let reason = Self.rebuildReason(rungMoved: rungMoved, request: request, sourceNow: sourceNow,
+                                            configuredUS: configuredUS)
+            let keeps = Self.keepsInputGeneration(reason: reason,
+                                                  viewerDropsStaleGrid: s.activeFeatures.contains(.leaseAcrossRescale),
+                                                  sourceBefore: s.engineSource, sourceNow: sourceNow, old: old,
+                                                  new: (width: width, height: height))
+            s.engineSource = sourceNow
             s.engineWidth = width
             s.engineHeight = height
             s.counters.enginesConfigured += 1
-            return (s.connection, adopted, s.knobs, old)
+            return (s.connection, adopted, s.knobs, old, (reason, keeps))
         }
         if adopted {
             installStreamReset(darkoStream)
@@ -665,7 +780,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             leaseLock.withLockUnchecked { l in
                 l.gate?.remapPointer(fromWidth: old.width, fromHeight: old.height, toWidth: width, toHeight: height)
             }
-            invalidateOnEncodeQueue(.reconnect, sendLease: false)
+            if rebuild.keeps {
+                keepGenerationAcrossRescale(engine: engine, reason: rebuild.reason)
+            } else {
+                invalidateOnEncodeQueue(.reconnect, sendLease: false)
+            }
         }
         leaseLock.withLockUnchecked { l in
             // Nothing goes from the lease queue until the engine queue has seen this engine past its HELLO.
@@ -689,6 +808,17 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         engine.onLinkRoomForFullResolution = { [weak self] in
             recovery?()
             self?.shared.withLockUnchecked { $0.rungArmed = false }
+        }
+        // Scale Down's re-fit to the Viewer's window: the same screen at another scale (`keepsInputGeneration`). Any
+        // other mode (a display mode switch, a virtual display, back to native) is not, and drops a request standing.
+        let resize = engine.onResizeRequested
+        engine.onResizeRequested = { [weak self] mode, width, height, scale in
+            if mode == Int(GeometryMode.scale) {
+                self?.noteScaleRebuildRequested(.viewerScaleDown)
+            } else {
+                self?.shared.withLockUnchecked { $0.scaleRequest = nil }
+            }
+            resize?(mode, width, height, scale)
         }
         apply(knobs, to: engine)
         startStateTimer()
@@ -1314,6 +1444,76 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         say("darko: input generation \(tick.gate.generation) (held input, Viewer silent past \(tick.gate.heldInputMaxAgeMs) ms)")
     }
 
+    /// How long a capture-scale request stands for the rebuild it brings (`scaleRequest`): the capture's restart takes
+    /// a few hundred ms; a request that brought none (already at that scale) lapses.
+    public static let scaleRebuildWindowUS: UInt64 = 3_000_000
+
+    /// Why the rebuild configured at `configuredUS` came: the auto-scale rung (`rungMoved`: halved, or back to exactly
+    /// the size it halved), else the capture-scale `request` standing, if it was asked for within
+    /// `scaleRebuildWindowUS` with the capture showing then what it shows now (`sourceNow`), else `.other`. A request
+    /// made before a switch to another display, window or mode never stands for the rebuild the switch brings.
+    public static func rebuildReason(rungMoved: Bool, request: ScaleRequest?, sourceNow: CaptureSource,
+                                     configuredUS: UInt64) -> RebuildReason {
+        if rungMoved { return .autoScaleRung }
+        guard let request, configuredUS >= request.atUS, configuredUS - request.atUS <= scaleRebuildWindowUS,
+              request.source == sourceNow else { return .other }
+        return request.reason
+    }
+
+    /// Whether an in-session rebuild keeps the input lease's generation (Wave 10C): a capture-scale change
+    /// (`reason`, from `rebuildReason`) with the capture showing what it showed at the last engine (`sourceBefore`,
+    /// `sourceNow`: the same window, displays and mode), to a picture of the same shape and another size, for a Viewer
+    /// that drops input mapped in a grid it has left (`viewerDropsStaleGrid`: `.leaseAcrossRescale` in force). That is
+    /// the same screen, resampled: nothing on it moved, so the Viewer's gate needn't close and resync (a 283 ms
+    /// "Resyncing" blackout at every such change). Anything else (a display, window, mode or virtual-display change,
+    /// an unexplained rebuild, a Viewer from before the feature, which would send old-grid coordinates under the kept
+    /// generation) starts a new generation.
+    public static func keepsInputGeneration(reason: RebuildReason, viewerDropsStaleGrid: Bool,
+                                            sourceBefore: CaptureSource?, sourceNow: CaptureSource,
+                                            old: (width: Int, height: Int), new: (width: Int, height: Int)) -> Bool {
+        guard reason != .other, viewerDropsStaleGrid, sourceBefore == sourceNow,
+              old.width > 0, old.height > 0, new.width > 0, new.height > 0,
+              old.width != new.width || old.height != new.height else { return false }
+        let shape = (Double(old.width) * Double(new.height)) / (Double(old.height) * Double(new.width))
+        return abs(shape - 1) < 0.01
+    }
+
+    /// What the capture shows now (any thread): the target as `captureTargetChanged` last said, and the shown
+    /// display's mode read now.
+    private func captureSourceNow() -> CaptureSource {
+        var source = shared.withLockUnchecked { $0.captureShows }
+        if let display = source.virtualDisplayID ?? source.displayID { source.mode = displayMode(display) }
+        return source
+    }
+
+    /// A capture-scale change was asked for (any thread): the rebuild it brings is a rescale of what the capture
+    /// shows now.
+    private func noteScaleRebuildRequested(_ reason: RebuildReason) {
+        let source = captureSourceNow()
+        let now = clock()
+        shared.withLockUnchecked { $0.scaleRequest = ScaleRequest(atUS: now, reason: reason, source: source) }
+    }
+
+    /// A pure capture-scale rebuild (`keepsInputGeneration`, engine queue): the generation stands, so the Viewer's
+    /// gate stays open. What this session held is let go of at the pointer carried into the new picture (already
+    /// remapped), as at an invalidation: the Viewer's own release for it would be mapped in the old picture's pixels,
+    /// and now comes as an orphan, refused. Input the Viewer maps in the old picture meanwhile never reaches the Mac:
+    /// the new engine takes none before its HELLO_OK, and the Viewer (`.leaseAcrossRescale`) drops a move or a press
+    /// mapped in a grid its engine has left, at recognition (`ViewerController.inputGridIsCurrent`) and again right
+    /// before the send (`dropsInputMappedInLeftGrid`), after which a HELLO_OK may already have gone.
+    private func keepGenerationAcrossRescale(engine: HostEngine, reason: RebuildReason) {
+        let done = leaseLock.withLockUnchecked { l -> (releases: [SyntheticRelease], generation: UInt16)? in
+            guard var gate = l.gate else { return nil }
+            let releases = gate.releaseAll()
+            l.gate = gate
+            return (releases, gate.generation)
+        }
+        guard let done else { return }
+        shared.withLockUnchecked { $0.counters.inputGenerationsKeptAcrossRescale += 1 }
+        inject(done.releases, engine: engine)
+        say("darko: input generation \(done.generation) kept across a capture-scale change (\(reason))")
+    }
+
     /// Every token outstanding stops counting (display or window switch, engine rebuild, wake, blackout): what this
     /// session holds is let go of, and a new generation's lease goes at once. Any thread; the work runs on the
     /// engine queue. Without the lease in force, nothing.
@@ -1437,7 +1637,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private static func status(_ gate: HostInputLeaseGate) -> InputLeaseStatus {
         InputLeaseStatus(generation: gate.generation, awaitingResync: gate.awaitingResync, maxAgeMs: gate.maxAgeMs,
                          admissionLimitMs: gate.admissionLimitMs, heldButtons: gate.heldButtons,
-                         heldKeys: gate.heldKeys, diagnostics: gate.diagnostics)
+                         heldKeys: gate.heldKeys, heldInputMaxAgeMs: gate.heldInputMaxAgeMs,
+                         diagnostics: gate.diagnostics)
     }
 
     // MARK: - Main actor
@@ -1557,6 +1758,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         guard new != target else { return }
         let old = target
         target = new
+        let shows = CaptureSource(windowID: windowID, displayID: sharedDisplayID, virtualDisplayID: virtualDisplayID)
+        shared.withLockUnchecked { s in
+            // Another window or display: a capture-scale request made before it is not for the rebuild it brings.
+            if s.captureShows != shows { s.scaleRequest = nil }
+            s.captureShows = shows
+        }
         refreshInputViewOnly()
         if sessionActive {
             if new.windowID != old.windowID {
@@ -1802,8 +2009,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             guard want != appliedCaptureScale else { return }
         }
         appliedCaptureScale = want
+        let source = captureSourceNow()
+        let requestedUS = clock()
         shared.withLockUnchecked { s in
             s.captureScaled = want != nil
+            s.scaleRequest = ScaleRequest(atUS: requestedUS, reason: .sessionCaptureScale, source: source)
             s.counters.captureScaleRequests += 1
             if want == nil {   // setCaptureScale(nil) clears the rung too
                 s.rungHalved = false

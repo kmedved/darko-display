@@ -24,7 +24,7 @@ extension DarkoEngineTests {
     @Test func m2_extHello_intersectsEveryFeatureBit() async throws {
         let bits: [DarkoFeatures] = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease]
         #expect(bits.reduce(DarkoFeatures()) { $0.union($1) } == DarkoFeatures(rawValue: 0x3F))
-        #expect(DarkoFeatures.all.rawValue == 0xFF)
+        #expect(DarkoFeatures.all.rawValue == 0x1FF)
         for bit in bits {
             for hostLacks in [true, false] {
                 var options = M2Rig.options

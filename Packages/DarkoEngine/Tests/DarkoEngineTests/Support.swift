@@ -112,7 +112,8 @@ final class DarkoPair: @unchecked Sendable {
 
     let queue: DispatchQueue
     let link: InProcLink
-    let host: HostEngine
+    /// The Host's engine: the first, or the last in-session rebuild's (`rebuildHost`).
+    private(set) var host: HostEngine
     let viewer: ViewerEngine
     let encoders = EncoderLog()
     var frame: TestFrame
@@ -235,6 +236,20 @@ final class DarkoPair: @unchecked Sendable {
             if case .message(let m) = event { viewerReceived.append(m) }
         }
         viewer.handleControl(data, nowUS: link.nowUS)
+    }
+
+    /// The Host's in-session rebuild (§4.10), as the Host app's: a new engine at `width` × `height` on the same link,
+    /// continuing the last one's session and frame numbering, set up by `configure` (the session's `configure`, say),
+    /// then started: its HELLO goes, and the next `run` delivers it. No video. Queue-confined.
+    func rebuildHost(width: Int, height: Int, configure: (HostEngine) -> Void) {
+        let previous = host
+        let engine = HostEngine(width: width, height: height, transport: link.a,
+                                startFrameSeq: previous.currentFrameSeq)
+        engine.continueSession(from: previous)
+        host = engine
+        frame = TestFrame(width: width, height: height)
+        configure(engine)
+        engine.start(nowUS: now)
     }
 
     /// The host's HELLO, and the handshake (control latency is 0 on this link).

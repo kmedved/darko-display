@@ -275,7 +275,10 @@ struct InputLeaseTests {
                 && DarkoWire.Sub.inputResync == 0x52 && DarkoWire.Sub.inputResyncAck == 0x53
                 && DarkoWire.Sub.inputLeaseAck == 0x54)
         #expect(DarkoFeatures.inputLease.rawValue == 1 << 5)
-        #expect(DarkoFeatures.all.rawValue == 0xFF && DarkoFeatures.all.contains(.inputLease))
+        #expect(DarkoFeatures.all.rawValue == 0x1FF && DarkoFeatures.all.contains(.inputLease))
+        #expect(DarkoFeatures.leaseAcrossRescale.rawValue == 1 << 8 && DarkoFeatures.all.contains(.leaseAcrossRescale))
+        // An M3 peer (0xFF) keeps the lease across a rescale off.
+        #expect(!DarkoFeatures.all.intersection(DarkoFeatures(rawValue: 0xFF)).contains(.leaseAcrossRescale))
         // A peer without the bit keeps it off: the features in force are the intersection.
         #expect(!DarkoFeatures.all.intersection([.fidelity, .audio, .overview]).contains(.inputLease))
         #expect(DarkoInputLease.payloadLength == 10 && DarkoInputStamp.payloadLength == 7
@@ -1107,6 +1110,132 @@ struct InputLeaseTests {
         #expect(v.prepareInput(kind: 3, nowUS: t0 + 9_010_000) == .drop)
     }
 
+    // MARK: The first lease (Wave 10C)
+
+    /// Carbon, at connect: the first lease aged out while the session window was being made (~450 ms of main thread),
+    /// and the gate turned that into "Connection paused" and started over (a new lease, a surface, a round trip):
+    /// 1,087 ms to the first input. Before the gate has opened once there is no pause: the lease and surface already
+    /// in hand count, and the next lease, a heartbeat later, carries the resync.
+    @Test @MainActor func firstLeaseNeverExpiresBeforeTheGateOpens() {
+        let v = ViewerInputLeaseState()
+        var paused: [ViewerInputPauseReason] = []
+        var resyncs: [DarkoInputResync] = []
+        v.onPaused = { paused.append($0) }
+        v.onNeedsResync = { resyncs.append($0) }
+        let t0 = ms(0)
+        v.receiveLease(lease(1, 1), nowUS: t0)
+        // The window takes 450 ms of main thread; the lease (350 ms limit) ages out meanwhile.
+        #expect(!v.pollExpiry(nowUS: t0 + 450_000), "no pause before the gate has ever opened")
+        #expect(v.status == .closed(.awaitingFirstLease) && !v.isPaused && paused.isEmpty && v.recovery == nil)
+        #expect(v.prepareInput(kind: 2, nowUS: t0 + 450_000) == .drop, "still closed")
+        // The first picture: a surface, but no resync goes on an aged lease.
+        v.noteSurfacePresented(seq: 1, nowUS: t0 + 460_000)
+        #expect(resyncs.isEmpty && v.awaitingHostConfirmation == nil)
+        // The next lease carries it at once: the surface after the first lease still counts.
+        v.receiveLease(lease(1, 5), nowUS: t0 + 500_000)
+        let r = DarkoInputResync(generation: 1, token: 5, surfacePresentedSeq: 1)
+        #expect(resyncs == [r] && paused.isEmpty)
+        #expect(v.receiveResyncAck(DarkoInputResyncAck(acking: r), nowUS: t0 + 560_000))
+        #expect(v.isOpen && paused.isEmpty && v.recovery == nil, "opened without ever pausing")
+        // Once it has opened, an aged lease is a pause as always.
+        #expect(v.pollExpiry(nowUS: t0 + 900_000) && paused == [.leaseExpired])
+    }
+
+    /// The first resync's lease ages out before its ack: the wait is kept, since the Host answers a resync of its
+    /// generation either way (a fresh lease and the ack, or a new generation's lease), and the ack reopens the gate.
+    @Test @MainActor func firstResyncWaitOutlivesAnAgedLease() {
+        let v = ViewerInputLeaseState()
+        var paused: [ViewerInputPauseReason] = []
+        var resyncs: [DarkoInputResync] = []
+        v.onPaused = { paused.append($0) }
+        v.onNeedsResync = { resyncs.append($0) }
+        let t0 = ms(0)
+        v.receiveLease(lease(1, 1), nowUS: t0)
+        v.noteSurfacePresented(seq: 1, nowUS: t0 + 10_000)
+        let r1 = DarkoInputResync(generation: 1, token: 1, surfacePresentedSeq: 1)
+        #expect(resyncs == [r1] && v.awaitingHostConfirmation == r1)
+        #expect(!v.pollExpiry(nowUS: t0 + 400_000) && v.awaitingHostConfirmation == r1, "the wait is kept")
+        // The Host's answer: its fresh lease, then the ack.
+        v.receiveLease(lease(1, 4), nowUS: t0 + 420_000)
+        #expect(v.receiveResyncAck(DarkoInputResyncAck(acking: r1), nowUS: t0 + 421_000))
+        #expect(v.isOpen && resyncs == [r1] && paused.isEmpty)
+
+        // A new generation instead (the Host found the token aged): resync on it, no pause either.
+        let w = ViewerInputLeaseState()
+        var wPaused: [ViewerInputPauseReason] = []
+        var wResyncs: [DarkoInputResync] = []
+        w.onPaused = { wPaused.append($0) }
+        w.onNeedsResync = { wResyncs.append($0) }
+        w.receiveLease(lease(1, 1), nowUS: t0)
+        w.noteSurfacePresented(seq: 1, nowUS: t0 + 10_000)
+        #expect(!w.pollExpiry(nowUS: t0 + 800_000))
+        w.receiveLease(lease(2, 9), nowUS: t0 + 820_000)
+        #expect(w.awaitingHostConfirmation == nil && wResyncs.count == 1 && wPaused.isEmpty)
+        w.noteSurfacePresented(seq: 2, nowUS: t0 + 830_000)
+        let r2 = DarkoInputResync(generation: 2, token: 9, surfacePresentedSeq: 2)
+        #expect(wResyncs.last == r2)
+        #expect(w.receiveResyncAck(DarkoInputResyncAck(acking: r2), nowUS: t0 + 840_000) && w.isOpen)
+        #expect(wPaused.isEmpty)
+    }
+
+    /// Sol: main gets to the first resync's ack after the lease it rode on aged out (a session window being made).
+    /// The Host has the Viewer resynced and answers a resync once: refusing the ack and still waiting for it wedged
+    /// the gate for the whole generation, every later lease only keeping the wait. The ack ends the wait instead, and
+    /// the generation's next lease (a heartbeat later) opens the gate, with no second resync.
+    @Test @MainActor func aLateFirstResyncAckNeverWedgesTheGate() throws {
+        let t0 = ms(0)
+        let v = ViewerInputLeaseState()
+        var paused: [ViewerInputPauseReason] = []
+        var resyncs: [DarkoInputResync] = []
+        var resumed = 0
+        v.onPaused = { paused.append($0) }
+        v.onNeedsResync = { resyncs.append($0) }
+        v.onResumed = { resumed += 1 }
+        v.receiveLease(lease(1, 1), nowUS: t0)
+        v.noteSurfacePresented(seq: 1, nowUS: t0 + 10_000)
+        let r1 = DarkoInputResync(generation: 1, token: 1, surfacePresentedSeq: 1)
+        #expect(resyncs == [r1])
+        // The Host's answer: its fresh lease, then the ack; main takes both in 400 ms late (the lease, 350 ms, aged).
+        v.receiveLease(lease(1, 4), nowUS: t0 + 20_000)
+        #expect(!v.receiveResyncAck(DarkoInputResyncAck(acking: r1), nowUS: t0 + 420_000), "not on an aged lease")
+        #expect(!v.isOpen && v.awaitingHostConfirmation == nil && paused.isEmpty)
+        #expect(v.prepareInput(kind: 2, nowUS: t0 + 420_000) == .drop)
+        // The next heartbeat of the generation opens the gate: no second resync, no pause.
+        v.receiveLease(lease(1, 5), nowUS: t0 + 430_000)
+        #expect(v.isOpen && resumed == 1 && resyncs == [r1] && paused.isEmpty)
+        #expect(v.prepareInput(kind: 2, nowUS: t0 + 431_000) == .stamp(DarkoInputStamp(generation: 1, token: 5)))
+        // Once open, an aged lease is a pause as always.
+        #expect(v.pollExpiry(nowUS: t0 + 800_000) && paused == [.leaseExpired])
+
+        // The Host moved to a new generation instead: the late ack opens nothing; the new generation resyncs.
+        let w = ViewerInputLeaseState()
+        var wResyncs: [DarkoInputResync] = []
+        var wResumed = 0
+        w.onNeedsResync = { wResyncs.append($0) }
+        w.onResumed = { wResumed += 1 }
+        w.receiveLease(lease(1, 1), nowUS: t0)
+        w.noteSurfacePresented(seq: 1, nowUS: t0 + 10_000)
+        let w1 = try #require(wResyncs.first)
+        #expect(!w.receiveResyncAck(DarkoInputResyncAck(acking: w1), nowUS: t0 + 420_000))
+        w.receiveLease(lease(2, 9), nowUS: t0 + 430_000)
+        #expect(!w.isOpen && wResumed == 0 && wResyncs == [w1], "another generation's lease opens nothing")
+        w.noteSurfacePresented(seq: 2, nowUS: t0 + 440_000)
+        let w2 = DarkoInputResync(generation: 2, token: 9, surfacePresentedSeq: 2)
+        #expect(wResyncs == [w1, w2])
+        #expect(w.receiveResyncAck(DarkoInputResyncAck(acking: w2), nowUS: t0 + 450_000) && w.isOpen && wResumed == 1)
+
+        // An ack of no resync awaited is never latched: a later lease opens nothing.
+        let x = ViewerInputLeaseState()
+        var xResyncs: [DarkoInputResync] = []
+        x.onNeedsResync = { xResyncs.append($0) }
+        x.receiveLease(lease(1, 1), nowUS: t0)
+        #expect(!x.receiveResyncAck(DarkoInputResyncAck(acking: DarkoInputResync(generation: 1, token: 1,
+                                                                                  surfacePresentedSeq: 7)),
+                                    nowUS: t0 + 420_000))
+        x.receiveLease(lease(1, 2), nowUS: t0 + 430_000)
+        #expect(!x.isOpen && xResyncs.isEmpty)
+    }
+
     // MARK: Astra's live recovery race (INPUT_RESYNC_ACK)
 
     /// Astra, Mac Studio over Tailscale: the Viewer's first INPUT_RESYNC after a blackout carried a token that aged out
@@ -1476,14 +1605,26 @@ struct InputLeaseTests {
         w.receiveLease(lease(2, 20), nowUS: t0)
         #expect(w.sendReadyResync(nowUS: t0) == nil && wResyncs.isEmpty)
 
-        // The lease aged out before the flush: nothing goes out; "Connection paused".
+        // The lease aged out before the flush: nothing goes out. Before the gate has ever opened that is no pause
+        // (Wave 10C, `firstLeaseNeverExpiresBeforeTheGateOpens`); once it has, it is "Connection paused".
         let x = ViewerInputLeaseState()
         var xResyncs: [DarkoInputResync] = []
         x.onResyncReady = {}
         x.onNeedsResync = { xResyncs.append($0) }
         x.receiveLease(lease(1, 10), nowUS: t0)
         x.noteSurfacePresented(seq: 1, nowUS: t0)
-        #expect(x.sendReadyResync(nowUS: t0 + 351_000) == nil && xResyncs.isEmpty && x.isPaused)
+        #expect(x.sendReadyResync(nowUS: t0 + 351_000) == nil && xResyncs.isEmpty)
+        #expect(!x.isPaused && x.status == .closed(.awaitingFirstLease))
+        let y = ViewerInputLeaseState()
+        var yResyncs: [DarkoInputResync] = []
+        y.onNeedsResync = { yResyncs.append($0) }
+        y.receiveLease(lease(1, 10), nowUS: t0)
+        y.noteSurfacePresented(seq: 1, nowUS: t0)
+        #expect(y.receiveResyncAck(DarkoInputResyncAck(acking: try #require(yResyncs.first)), nowUS: t0) && y.isOpen)
+        y.onResyncReady = {}
+        y.receiveLease(lease(2, 20), nowUS: t0 + 1000)
+        y.noteSurfacePresented(seq: 2, nowUS: t0 + 1000)
+        #expect(y.sendReadyResync(nowUS: t0 + 352_000) == nil && yResyncs.count == 1 && y.isPaused)
     }
 
     // MARK: Jitter headroom

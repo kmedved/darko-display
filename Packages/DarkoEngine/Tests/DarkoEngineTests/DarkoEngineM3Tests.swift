@@ -16,11 +16,11 @@ import DarkoViewerEngine
 extension DarkoEngineTests {
     // MARK: M3.1 Negotiation
 
-    /// Both bits in `.all` (0xFF): with every bit on both sides the menu bar and the curtain are in force and the
+    /// Both bits in `.all` (0x1FF): with every bit on both sides the menu bar and the curtain are in force and the
     /// Host's `CURTAIN_STATE` follows its `EXT_HELLO`; with either bit missing on either side, or an M2 peer (0x3F) on
     /// either side, that feature is off: nothing of it is sent, and the Viewer's calls refuse.
     @Test func m3_extHello_menuBarAndCurtainBits() async throws {
-        #expect(DarkoFeatures.all.rawValue == 0xFF)
+        #expect(DarkoFeatures.all.rawValue == 0x1FF)
         #expect(DarkoFeatures.menuBar.rawValue == 0x40 && DarkoFeatures.privacyCurtain.rawValue == 0x80)
         let m2 = DarkoFeatures(rawValue: 0x3F)
         let m3: DarkoFeatures = [.menuBar, .privacyCurtain]

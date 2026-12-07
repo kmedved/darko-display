@@ -844,7 +844,8 @@ public enum ViewerInputLeaseDecision: Equatable, Sendable {
 /// and a surface has been presented since then, `onNeedsResync` fires (send that `INPUT_RESYNC` now) and the gate
 /// waits, still closed, for the Host's word (`awaitingHostConfirmation`). It reopens, and `onResumed` fires, only on
 /// the `INPUT_RESYNC_ACK` that echoes that very resync (`receiveResyncAck`) while its generation is current and the
-/// lease fresh. If the resync's token aged out on the way, the Host answers with a new generation's lease instead:
+/// lease fresh (before the gate first opened, an ack that finds the lease aged reopens it at the generation's next
+/// lease instead). If the resync's token aged out on the way, the Host answers with a new generation's lease instead:
 /// the wait ends, still closed, and the Viewer resyncs on the new generation once a surface follows it. Any other
 /// ack (an earlier resync's, an older generation's) is ignored. So the first click after `onResumed` always carries a
 /// token the Host is admitting.
@@ -924,6 +925,11 @@ public final class ViewerInputLeaseState {
     private var surfaceSinceLease = false
     /// A due resync waits for `sendReadyResync` (`onResyncReady` fired).
     private var resyncScheduled = false
+    /// The Host acknowledged the resync awaited, but the lease had aged out by the time the ack was handled (main
+    /// busy, before the gate first opened: `checkExpiry` keeps that wait). The Host has this Viewer resynced on that
+    /// generation and answers a resync once, so the next lease of it, fresh as it arrives, reopens the gate
+    /// (`receiveLease`). Another generation's lease, a close or a reset drop it.
+    private var ackedOnAgedLease: DarkoInputResync?
 
     public init() {}
 
@@ -941,6 +947,7 @@ public final class ViewerInputLeaseState {
                 // The Host has moved on, whether past the resync on its way or because that resync's token had aged
                 // out: no ack for it will come. Resync on the new generation, once its surface has been presented.
                 awaitingHostConfirmation = nil
+                ackedOnAgedLease = nil
                 surfaceSinceLease = false
             }
         }
@@ -952,6 +959,11 @@ public final class ViewerInputLeaseState {
         }
         // Open, or waiting for the ack of a resync in this generation (the lease only keeps the wait fresh).
         guard status != .open, awaitingHostConfirmation == nil else { return }
+        // The Host already acknowledged this generation's resync (late, `receiveResyncAck`): open now.
+        if let acked = ackedOnAgedLease, acked.generation == newLease.generation {
+            reopen(nowUS: nowUS)
+            return
+        }
         if !freshLeaseSinceClose {
             freshLeaseSinceClose = true
             surfaceSinceLease = false
@@ -973,17 +985,22 @@ public final class ViewerInputLeaseState {
 
     /// An `INPUT_RESYNC_ACK` arrived at `nowUS`. The gate reopens (`onResumed`, true) only when it echoes the resync
     /// still awaited, of the current generation, with the lease still fresh; any other ack is ignored (false).
+    ///
+    /// The awaited resync's ack with the lease aged out (only before the gate first opened, where an aged lease keeps
+    /// the wait: `checkExpiry`) is false too, but ends the wait: the next lease of its generation reopens the gate
+    /// (`ackedOnAgedLease`). Refused and left waiting, the gate wedged for the rest of the generation: the Host
+    /// answers a resync once, and every later lease of it only kept the wait.
     @discardableResult
     public func receiveResyncAck(_ ack: DarkoInputResyncAck, nowUS: UInt64) -> Bool {
         checkExpiry(nowUS: nowUS) // a lease that aged out meanwhile ends the wait: resync again first
         guard status != .open, let pending = awaitingHostConfirmation, ack.acks(pending), let lease,
-              lease.generation == pending.generation, !isExpired(nowUS: nowUS) else { return false }
-        awaitingHostConfirmation = nil
-        status = .open
-        freshLeaseSinceClose = false
-        surfaceSinceLease = false
-        updateRecovery { $0.resumedAtUS = nowUS }
-        onResumed?()
+              lease.generation == pending.generation else { return false }
+        guard !isExpired(nowUS: nowUS) else {
+            awaitingHostConfirmation = nil
+            ackedOnAgedLease = pending
+            return false
+        }
+        reopen(nowUS: nowUS)
         return true
     }
 
@@ -1031,6 +1048,7 @@ public final class ViewerInputLeaseState {
         leaseReceivedAtUS = 0
         lastPresentedSeq = 0
         awaitingHostConfirmation = nil
+        ackedOnAgedLease = nil
         freshLeaseSinceClose = false
         surfaceSinceLease = false
         resyncScheduled = false
@@ -1047,17 +1065,38 @@ public final class ViewerInputLeaseState {
 
     /// An aged-out lease closes an open gate; a closed one needs a fresh lease (and a surface after it) again, and a
     /// resync awaiting its ack is abandoned (a later ack for it is ignored).
+    ///
+    /// Not before the gate has opened at all (`.awaitingFirstLease`, which only `init` and `reset` set): nothing was
+    /// admitted yet, so there is no pause to show and nothing to start over. An aged lease there only can't carry a
+    /// resync (`isReadyToResync`) or take an ack (`receiveResyncAck`) until the next one arrives, a heartbeat later,
+    /// and the lease, surface and resync already under way all count. Closing instead turned a slow first picture
+    /// (the session window made on main while the first lease aged) into "Connection paused" and a second wait for
+    /// a lease, a surface and a round trip: 1,087 ms to the first input. A resync sent there is answered either way,
+    /// a fresh lease and its ack or a new generation's lease (`HostInputLeaseGate.acceptResync`), so its wait is kept.
     private func checkExpiry(nowUS: UInt64) {
-        guard isExpired(nowUS: nowUS) else { return }
+        guard isExpired(nowUS: nowUS), status != .closed(.awaitingFirstLease) else { return }
         awaitingHostConfirmation = nil
+        ackedOnAgedLease = nil
         freshLeaseSinceClose = false
         surfaceSinceLease = false
         if status != .closed(.leaseExpired) { close(.leaseExpired, nowUS: nowUS) }
     }
 
+    /// The Host acknowledged this generation's resync: the gate opens.
+    private func reopen(nowUS: UInt64) {
+        awaitingHostConfirmation = nil
+        ackedOnAgedLease = nil
+        status = .open
+        freshLeaseSinceClose = false
+        surfaceSinceLease = false
+        updateRecovery { $0.resumedAtUS = nowUS }
+        onResumed?()
+    }
+
     private func close(_ reason: ViewerInputPauseReason, nowUS: UInt64) {
         status = .closed(reason)
         awaitingHostConfirmation = nil
+        ackedOnAgedLease = nil
         freshLeaseSinceClose = false
         surfaceSinceLease = false
         // A pause that closes again before reopening (an expiry while resyncing) is still the same recovery.

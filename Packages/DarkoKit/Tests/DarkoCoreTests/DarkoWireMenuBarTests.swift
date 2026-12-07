@@ -15,7 +15,7 @@ struct DarkoWireMenuBarTests {
         #expect(DarkoWire.Sub.curtainSet == 0x70 && DarkoWire.Sub.curtainState == 0x71)
         #expect(DarkoWire.Sub.reserved.contains(0x60) && DarkoWire.Sub.reserved.contains(0x71))
         #expect(DarkoFeatures.menuBar.rawValue == 1 << 6 && DarkoFeatures.privacyCurtain.rawValue == 1 << 7)
-        #expect(DarkoFeatures.all.rawValue == 0xFF)
+        #expect(DarkoFeatures.all.rawValue == 0x1FF)
         #expect(DarkoFeatures.all.contains([.menuBar, .privacyCurtain]))
         // An M2 peer (0x3F) keeps both off.
         let m2 = DarkoFeatures(rawValue: 0x3F)

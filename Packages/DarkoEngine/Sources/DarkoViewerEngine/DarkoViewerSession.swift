@@ -55,6 +55,19 @@ import os
 /// Host's age limit alone: the path's away (`isAwayPath`, peer-to-peer Wi‑Fi included) is the sound's and never
 /// loosens it.
 ///
+/// A lease is taken in on the controller's queue, not main (Wave 10C): stamped with its arrival there (`leaseClock`)
+/// and echoed there at once, so a busy main thread (a session window being made, a menu open) neither ages it nor
+/// holds its echo. The gate itself stays on main; every read of it there first hands it the leases already in
+/// (`drainLeases`), in order, with their arrival times. The echo goes off main only while main is alive
+/// (`mainAliveWindowUS`, refreshed by the 100 ms housekeeping): a Viewer whose UI is wedged stops echoing, and the
+/// Host's held-input watchdog lets go of what it holds, as before.
+///
+/// With `.leaseAcrossRescale` in force the Host keeps the generation across an in-session rebuild that only rescales
+/// the capture. A move or a press mapped in a grid the engine has already left is dropped: at recognition
+/// (`ViewerController.inputGridIsCurrent`), and again on the controller's queue right before the send
+/// (`ViewerController.dropsInputMappedInLeftGrid`), since a HELLO already queued there can install the new grid and
+/// answer HELLO_OK in between. Releases, keys and scrolls go.
+///
 /// Main actor; observable for SwiftUI. The engine hooks run on the controller's queue and hop here.
 @MainActor
 @Observable
@@ -118,8 +131,15 @@ public final class DarkoViewerSession {
     /// What this Viewer offers in its `EXT_HELLO` (default: everything this build implements).
     public let features: DarkoFeatures
 
-    /// The clock the input lease reads (monotonic µs). Tests drive it.
-    @ObservationIgnored public var leaseClock: @MainActor () -> UInt64 = { MonotonicClock.nowUS }
+    /// The clock the input lease reads (monotonic µs), on main and on the controller's queue (a lease's arrival,
+    /// main's liveness). Tests drive it.
+    public var leaseClock: @Sendable () -> UInt64 {
+        get { clock.withLock { $0 } }
+        set { clock.withLock { $0 = newValue } }
+    }
+    private nonisolated let clock = OSAllocatedUnfairLock<@Sendable () -> UInt64>(initialState: { MonotonicClock.nowUS })
+    /// `leaseClock`, from any thread.
+    private nonisolated func leaseNowUS() -> UInt64 { clock.withLock { $0 }() }
 
     private var mode: FidelityMode
     private var params: CompressedParams
@@ -263,7 +283,20 @@ public final class DarkoViewerSession {
         var hostCapsKnown = false
         var darko = false
         var keyframesAtHello = 0
+        /// The lossless-keyframe poll runs (`pollKeyframes`): only on a stock Host dialed in Strict Lossless, the one
+        /// session whose picture waits for that keyframe. `keyframePollToken` names the run that may go on.
         var keyframePollArmed = false
+        var keyframePollToken: UInt64 = 0
+        /// The mode this connection was dialed in (`dialedMode`).
+        var dialedMode = FidelityMode.hybridAuto
+        /// `.inputLease` is in force as the controller's queue sees it (from the Host's `EXT_HELLO`).
+        var leaseActive = false
+        /// Leases the controller's queue took in and main's gate hasn't yet (`drainLeases`), in order.
+        var pendingLeases: [PendingLease] = []
+        /// Leases dropped from a full `pendingLeases` (main wedged for over `maxPendingLeases` heartbeats).
+        var pendingLeasesDropped = 0
+        /// `sendInput`'s inputs dropped on the engine queue (`InputLeaseCounters.droppedForLeftGridOnQueue`).
+        var leftGridDropsOnQueue = 0
         var sentSet: DarkoFidelitySet?
         var sentAudio: DarkoAudioSet?
         var extensionsSent = 0
@@ -271,6 +304,43 @@ public final class DarkoViewerSession {
         var lastQualityScalePct = 0
     }
     private nonisolated let shared = OSAllocatedUnfairLock(initialState: Shared())
+
+    /// One `INPUT_LEASE` as the controller's queue took it in: its arrival (`leaseClock`), and whether it was echoed
+    /// there.
+    struct PendingLease: Sendable {
+        var lease: DarkoInputLease
+        var arrivalUS: UInt64
+        var echoedOffMain: Bool
+    }
+
+    /// At most this many leases wait for main (the oldest go first): 32 s of heartbeats at 125 ms. The newest is the
+    /// one that matters; an older one of its generation adds nothing.
+    nonisolated static let maxPendingLeases = 256
+
+    /// When main last showed it was alive (`leaseClock`): the housekeeping tick, and every hand-over of leases. The
+    /// controller's queue echoes a lease itself only while this is within `mainAliveWindowUS`.
+    private nonisolated let mainAliveUS = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    /// How long main may go quiet and the controller's queue still echo leases for it (2 s). Longer, the Viewer is
+    /// treated as gone: nothing is echoed until main is back, so the Host lets go of the input it holds.
+    public nonisolated static let mainAliveWindowUS: UInt64 = 2_000_000
+
+    /// The controller's queue echoes a lease arriving at `nowUS` itself: main was alive within `mainAliveWindowUS`.
+    public nonisolated static func echoesOffMain(nowUS: UInt64, mainAliveUS: UInt64) -> Bool {
+        nowUS <= mainAliveUS || nowUS - mainAliveUS <= mainAliveWindowUS
+    }
+
+    /// Main: main is alive now.
+    private func noteMainAlive() {
+        let now = leaseClock()
+        mainAliveUS.withLock { $0 = max($0, now) }
+    }
+
+    /// Whether the lossless-keyframe poll runs for a HELLO: on a stock Host (no `DarkoWire.capsBit`), on a connection
+    /// dialed in Strict Lossless. Nowhere else does anything wait for that keyframe (`shouldHidePictureUntilExactKeyframe`
+    /// needs both); a darko Host's Hybrid or video session may never send one, and the poll ran at 40 Hz for good.
+    public nonisolated static func armsKeyframePoll(hostSupportsDarko: Bool, dialedMode: FidelityMode) -> Bool {
+        !hostSupportsDarko && dialedMode == .strictLossless
+    }
 
     /// The darko stream's bytes, deframed on `audioQueue`.
     private nonisolated let audioQueue = DispatchQueue(label: "darko.viewer.audio-stream", qos: .userInteractive)
@@ -313,6 +383,8 @@ public final class DarkoViewerSession {
     /// The Host's HELLOs this connection (the first starts the grid the connection opened with).
     @ObservationIgnored private var hellosThisConnection = 0
     @ObservationIgnored private var leaseCountersStorage = InputLeaseCounters()
+    /// `drainLeases` is handing leases over now.
+    @ObservationIgnored private var drainingLeases = false
     /// The away the app set (`setAway`), and the controller's packet path's.
     @ObservationIgnored private var appAway = false
     @ObservationIgnored private var pathAway = false
@@ -470,6 +542,9 @@ public final class DarkoViewerSession {
         controller.onPrepareInput = { [weak self] kind, x, y, a, b in
             MainActor.assumeIsolated { self?.prepareInput(kind: kind, x: x, y: y, a: a, b: b) ?? .allow }
         }
+        // `.leaseAcrossRescale`'s Viewer half: a move or a press mapped in a grid the engine has left by its send is
+        // dropped there too (a HELLO_OK may have gone ahead of it).
+        controller.dropsInputMappedInLeftGrid = true
         let session = controller.session
         controller.queue.async { [weak self] in
             guard let self else { return }
@@ -498,16 +573,21 @@ public final class DarkoViewerSession {
     private func begin(engine: ViewerEngine, queue: DispatchQueue, away: Bool, dialedWithVideo: Bool?,
                        appQuality: QualityPrefs) -> UInt64 {
         detach()
+        let dialed = mode
         let generation = shared.withLock { s -> UInt64 in
             s.generation &+= 1
             s.hostCapsKnown = false
             s.darko = false
             s.keyframesAtHello = 0
             s.keyframePollArmed = false
+            s.dialedMode = dialed
+            s.leaseActive = false
+            s.pendingLeases.removeAll()
             s.sentSet = nil
             s.sentAudio = nil
             return s.generation
         }
+        noteMainAlive()
         self.engine = engine
         engineQueue = queue
         isAttached = true
@@ -542,8 +622,8 @@ public final class DarkoViewerSession {
                 guard let self, let engine else { return }
                 self.hostSaidHello(caps: caps, engine: engine, queue: queue, generation: generation)
             }
-            engine.onDarkoExtension = { [weak self] sub, body in
-                self?.hostSent(sub: sub, body: body, generation: generation)
+            engine.onDarkoExtension = { [weak self, weak engine] sub, body in
+                self?.hostSent(sub: sub, body: body, generation: generation, engine: engine)
             }
         }
         startHousekeeping()
@@ -559,6 +639,8 @@ public final class DarkoViewerSession {
             s.hostCapsKnown = false
             s.darko = false
             s.keyframePollArmed = false
+            s.leaseActive = false
+            s.pendingLeases.removeAll()
             return s.generation
         }
         stopHousekeeping()
@@ -567,6 +649,7 @@ public final class DarkoViewerSession {
             controller.onPictureReady = chainedPictureReady
             controller.onPathChange = chainedPathChange
             controller.onPrepareInput = nil
+            controller.dropsInputMappedInLeftGrid = false
             let session = controller.session
             controller.queue.async {
                 session.onDarkoStream = nil
@@ -849,6 +932,7 @@ public final class DarkoViewerSession {
         guard activeFeatures.contains(.menuBar) else { return false }
         var stamped = invoke
         if activeFeatures.contains(.inputLease) {
+            drainLeases()
             guard let fresh = lease.freshLease(nowUS: leaseClock()) else {
                 leaseCountersStorage.menuInvokesRefused += 1
                 return false
@@ -879,6 +963,16 @@ public final class DarkoViewerSession {
     public func prepareInput(kind: UInt8, x: Int32 = 0, y: Int32 = 0, a: Int32 = 0,
                              b: Int32 = 0) -> ViewerController.PreparedInputAction {
         guard activeFeatures.contains(.inputLease), kind & DarkoInputKind.agentFlag == 0 else { return .allow }
+        drainLeases()
+        // An in-session reconfigure not yet handed to the app: a move or a press was mapped in the old grid's pixels,
+        // and the Host, which keeps the generation across a pure capture-scale change (`.leaseAcrossRescale`), would
+        // admit it at the new grid's. Releases still go (the Host let go of what it held at that change), and so do
+        // keys and scrolls, which carry no position (`ViewerController.inputNeedsItsGrid`). The controller checks
+        // again right before the send (`dropsInputMappedInLeftGrid`).
+        if let controller, !controller.inputGridIsCurrent, ViewerController.inputNeedsItsGrid(kind: kind) {
+            leaseCountersStorage.droppedForStaleGrid += 1
+            return .drop
+        }
         switch lease.prepareInput(kind: kind, nowUS: leaseClock()) {
         case .stamp(let stamp):
             leaseCountersStorage.stamped += 1
@@ -891,25 +985,36 @@ public final class DarkoViewerSession {
     }
 
     /// One input through `prepareInput` onto the engine (a session attached with `attach(engine:queue:)`; a
-    /// controller's go through `controller.sendInput`). False when dropped.
+    /// controller's go through `controller.sendInput`). False when dropped here. `gridEpoch`: the engine's
+    /// `ViewerEngine.gridEpoch` for the grid `x`, `y` were mapped in (nil: unchecked); a move or a press whose grid
+    /// the engine has left by its send is dropped there (`ViewerController.queuedInputStillMaps`), as a controller's
+    /// (`dropsInputMappedInLeftGrid`), and counted in `droppedForLeftGridOnQueue`.
     @discardableResult
-    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
+    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int, gridEpoch: UInt64? = nil) -> Bool {
         guard let engine, let engineQueue else { return false }
         let action = prepareInput(kind: kind, x: Int32(clamping: x), y: Int32(clamping: y), a: Int32(clamping: a),
                                   b: Int32(clamping: b))
+        let prefix: (sub: UInt8, body: [UInt8])?
         switch action {
         case .drop:
             return false
         case .allow:
-            engineQueue.async { [weak engine] in
-                guard let engine, engine.state == .running else { return }
-                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
-            }
+            prefix = nil
         case let .allowWithPrefixExtension(sub, body):
-            engineQueue.async { [weak engine] in
-                guard let engine, engine.state == .running else { return }
+            prefix = (sub, body)
+        }
+        engineQueue.async { [weak self, weak engine] in
+            guard let engine, engine.state == .running else { return }
+            guard ViewerController.queuedInputStillMaps(kind: kind, mappedInGridEpoch: gridEpoch,
+                                                        engineGridEpoch: engine.gridEpoch) else {
+                self?.shared.withLock { $0.leftGridDropsOnQueue += 1 }
+                return
+            }
+            if let prefix {
                 // One control write: the prefix and its input leave in one packet (glassact cdfa877).
-                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b, afterDarkoExtension: sub, body: body)
+                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b, afterDarkoExtension: prefix.sub, body: prefix.body)
+            } else {
+                engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
             }
         }
         return true
@@ -931,21 +1036,66 @@ public final class DarkoViewerSession {
         /// Menu presses (`MENUBAR_INVOKE`) stamped with the lease, and those refused unsent while the gate was closed.
         public var menuInvokesStamped = 0
         public var menuInvokesRefused = 0
+        /// Of `leaseAcksSent`, those the controller's queue sent at the lease's arrival (main was alive); the rest
+        /// went from main as it took the lease in.
+        public var leaseAcksSentOffMain = 0
+        /// Leases dropped while waiting for a wedged main (`maxPendingLeases`).
+        public var leasesDroppedWaiting = 0
+        /// Inputs dropped because they were mapped in a grid the engine had already left (`inputGridIsCurrent`).
+        public var droppedForStaleGrid = 0
+        /// Of `sendInput`'s (`attach(engine:queue:)`), those dropped on the engine queue: mapped in a grid the engine
+        /// left between recognition and the send. A controller counts its own (`inputsDroppedForLeftGrid`).
+        public var droppedForLeftGridOnQueue = 0
     }
 
-    public var inputLeaseCounters: InputLeaseCounters { leaseCountersStorage }
+    public var inputLeaseCounters: InputLeaseCounters {
+        var counters = leaseCountersStorage
+        counters.droppedForLeftGridOnQueue = shared.withLock { $0.leftGridDropsOnQueue }
+        return counters
+    }
 
     /// The lease's pause in progress, or its last one, timed on the lease clock (`leaseClock`): the pause, the first
     /// lease and surface after it, the resync, and the `INPUT_RESYNC_ACK` that reopened the gate.
     public var inputLeaseRecovery: ViewerInputLeaseState.Recovery? { lease.recovery }
 
-    private func leaseArrived(_ newLease: DarkoInputLease) {
+    /// Hands the gate every lease the controller's queue has taken in since the last hand-over, in order, each at
+    /// its arrival (main). Each lease's own hop calls it, and so does everything on main that reads the gate first,
+    /// so the gate never judges by a lease older than one already here. Leases wait while `.inputLease` isn't in
+    /// force on main yet (the `EXT_HELLO` still on its way here).
+    private func drainLeases() {
+        // Not from inside a hand-over (a lease's pause lets go of held input, whose releases come back through
+        // `prepareInput`): the leases still to come wait their turn, in order.
+        guard isAttached, activeFeatures.contains(.inputLease), !drainingLeases else { return }
+        drainingLeases = true
+        defer { drainingLeases = false }
+        noteMainAlive()
+        let taken = shared.withLock { s -> (leases: [PendingLease], dropped: Int)? in
+            guard !s.pendingLeases.isEmpty || s.pendingLeasesDropped > 0 else { return nil }
+            var leases: [PendingLease] = []
+            swap(&leases, &s.pendingLeases)
+            let dropped = s.pendingLeasesDropped
+            s.pendingLeasesDropped = 0
+            return (leases, dropped)
+        }
+        guard let taken else { return }
+        leaseCountersStorage.leasesDroppedWaiting += taken.dropped
+        for pending in taken.leases {
+            leaseArrived(pending.lease, arrivalUS: pending.arrivalUS, echoedOffMain: pending.echoedOffMain)
+        }
+    }
+
+    private func leaseArrived(_ newLease: DarkoInputLease, arrivalUS: UInt64, echoedOffMain: Bool) {
         leaseCountersStorage.leasesReceived += 1
-        // The echo first, whatever the gate's state: the Host's held-input watchdog lives on it.
+        // The echo, whatever the gate's state: the Host's held-input watchdog lives on it. Sent at the arrival on
+        // the controller's queue while main is alive; from here otherwise (late, and the Host may not count it).
         leaseCountersStorage.leaseAcksSent += 1
-        sendToHost(.inputLeaseAck(DarkoInputLeaseAck(echoing: newLease)))
+        if echoedOffMain {
+            leaseCountersStorage.leaseAcksSentOffMain += 1
+        } else {
+            sendToHost(.inputLeaseAck(DarkoInputLeaseAck(echoing: newLease)))
+        }
         let previousGeneration = lease.lease?.generation
-        lease.receiveLease(newLease, nowUS: leaseClock())
+        lease.receiveLease(newLease, nowUS: arrivalUS)
         // Open, or a resync already awaits the Host's ack: no checkpoint needed.
         guard !lease.isOpen, lease.awaitingHostConfirmation == nil else { return }
         // A new generation while closed: only its own leases count toward the checkpoint.
@@ -960,6 +1110,7 @@ public final class DarkoViewerSession {
 
     private func noteSurfacePresented() {
         guard activeFeatures.contains(.inputLease) else { return }
+        drainLeases()
         surfaceSeq = surfaceSeq == .max ? 1 : surfaceSeq + 1
         leaseCountersStorage.surfacesNoted += 1
         lease.noteSurfacePresented(seq: surfaceSeq, nowUS: leaseClock())
@@ -1033,10 +1184,13 @@ public final class DarkoViewerSession {
 
     private func flushReadyResync(generation: UInt64) {
         guard isAttached, generation == self.generation, activeFeatures.contains(.inputLease) else { return }
+        drainLeases()
         lease.sendReadyResync(nowUS: leaseClock())
     }
 
     private func resyncAckArrived(_ ack: DarkoInputResyncAck) {
+        // The lease the Host sent ahead of this ack is taken in first.
+        drainLeases()
         leaseCountersStorage.resyncAcksReceived += 1
         if lease.receiveResyncAck(ack, nowUS: leaseClock()) { leaseCountersStorage.resyncAcksAccepted += 1 }
     }
@@ -1058,11 +1212,16 @@ public final class DarkoViewerSession {
         housekeeping = nil
     }
 
-    /// Every 100 ms (main): "Connection paused" the moment the lease ages out, before the person touches anything;
-    /// every second, the link's round trip for the sound.
+    /// Every 100 ms (main): main is alive (the controller's queue echoes leases for it), and "Connection paused" the
+    /// moment the lease ages out, before the person touches anything; every second, the link's round trip for the
+    /// sound.
     private func housekeep() {
         guard isAttached else { return }
-        if activeFeatures.contains(.inputLease) { lease.pollExpiry(nowUS: leaseClock()) }
+        noteMainAlive()
+        if activeFeatures.contains(.inputLease) {
+            drainLeases()
+            lease.pollExpiry(nowUS: leaseClock())
+        }
         housekeepingTicks += 1
         if housekeepingTicks % 10 == 0, let controller {
             updateTransportRTT(controller.transportRTTMedianUS)
@@ -1076,13 +1235,18 @@ public final class DarkoViewerSession {
                                            generation: UInt64) {
         let darko = DarkoWire.hostSupportsExtensions(caps: caps)
         let keyframes = engine.stats.keyframesApplied
-        let plan = shared.withLock { s -> (messages: [DarkoExtMessage], mode: FidelityMode, poll: Bool)? in
+        let plan = shared.withLock { s -> (messages: [DarkoExtMessage], mode: FidelityMode, poll: UInt64?)? in
             guard s.generation == generation else { return nil }
             s.hostCapsKnown = true
             s.darko = darko
             s.keyframesAtHello = keyframes
-            let poll = !s.keyframePollArmed
-            s.keyframePollArmed = true
+            // A run already going carries on against this HELLO's count; otherwise one starts where it is needed.
+            var poll: UInt64?
+            if !s.keyframePollArmed, Self.armsKeyframePoll(hostSupportsDarko: darko, dialedMode: s.dialedMode) {
+                s.keyframePollArmed = true
+                s.keyframePollToken &+= 1
+                poll = s.keyframePollToken
+            }
             guard darko else {
                 s.sentSet = nil
                 s.sentAudio = nil
@@ -1104,14 +1268,19 @@ public final class DarkoViewerSession {
             engine.initialQualityPolicy = (quality.floor, quality.prefersSharpness, quality.prefersSmoothMotion)
         }
         onMain { $0.hostHello(darko: darko, handshakeQuality: quality, generation: generation) }
-        if plan.poll { pollKeyframes(engine: engine, queue: queue, generation: generation) }
+        if let token = plan.poll { pollKeyframes(engine: engine, queue: queue, generation: generation, token: token) }
     }
 
-    /// Until a lossless keyframe has applied since the HELLO (engine queue, every 25 ms).
-    private nonisolated func pollKeyframes(engine: ViewerEngine, queue: DispatchQueue, generation: UInt64) {
+    /// Until a lossless keyframe has applied since the HELLO (engine queue, every 25 ms), while armed
+    /// (`armsKeyframePoll`; main disarms it once nothing waits for the keyframe, `stopKeyframePollIfMoot`).
+    private nonisolated func pollKeyframes(engine: ViewerEngine, queue: DispatchQueue, generation: UInt64,
+                                           token: UInt64) {
         let applied = engine.stats.keyframesApplied
         let state = shared.withLock { s -> Bool? in
-            guard s.generation == generation else { s.keyframePollArmed = false; return nil }
+            guard s.generation == generation, s.keyframePollArmed, s.keyframePollToken == token else {
+                if s.keyframePollToken == token { s.keyframePollArmed = false }
+                return nil
+            }
             if applied > s.keyframesAtHello {
                 s.keyframePollArmed = false
                 return true
@@ -1125,19 +1294,63 @@ public final class DarkoViewerSession {
         }
         queue.asyncAfter(deadline: .now() + 0.025) { [weak self, weak engine] in
             guard let self, let engine else { return }
-            self.pollKeyframes(engine: engine, queue: queue, generation: generation)
+            self.pollKeyframes(engine: engine, queue: queue, generation: generation, token: token)
         }
     }
 
-    /// `DARKO_EXT` from the Host (engine queue).
-    private nonisolated func hostSent(sub: UInt8, body: [UInt8], generation: UInt64) {
+    /// Whether the lossless-keyframe poll is running (tests).
+    public nonisolated var keyframePollRunning: Bool { shared.withLock { $0.keyframePollArmed } }
+
+    /// `DARKO_EXT` from the Host (engine queue). `INPUT_LEASE` is taken in right here (`leaseArrivedOnQueue`);
+    /// everything else hops to main.
+    private nonisolated func hostSent(sub: UInt8, body: [UInt8], generation: UInt64, engine: ViewerEngine?) {
         guard let message = DarkoExtMessage.decode(sub: sub, payload: body[...]) else {
             let line = sub == DarkoWire.Sub.unlockRequest ? "darko: malformed UNLOCK_REQUEST dropped"
                 : "darko: malformed DARKO_EXT sub \(sub) (\(body.count) B) dropped"
             onMain { $0.say(line) }
             return
         }
+        switch message {
+        case .extHello(let hello):
+            // What is in force, as this queue sees it: the leases right behind it are taken in here.
+            shared.withLock { s in
+                guard s.generation == generation else { return }
+                s.leaseActive = s.features.intersection(hello.features).contains(.inputLease)
+            }
+        case .inputLease(let newLease):
+            leaseArrivedOnQueue(newLease, generation: generation, engine: engine)
+            return
+        default:
+            break
+        }
         onMain { $0.hostMessage(message, generation: generation) }
+    }
+
+    /// An `INPUT_LEASE`, on the controller's queue as it arrives: stamped with its arrival (`leaseClock`), queued for
+    /// main's gate (`drainLeases`), and, while main is alive (`echoesOffMain`), echoed to the Host here and now
+    /// (`INPUT_LEASE_ACK`), ahead of anything main still has to do. A stamped input is one control write with its
+    /// `INPUT_STAMP` (`allowWithPrefixExtension`), so no echo can come between them.
+    private nonisolated func leaseArrivedOnQueue(_ newLease: DarkoInputLease, generation: UInt64,
+                                                 engine: ViewerEngine?) {
+        let nowUS = leaseNowUS()
+        let aliveUS = mainAliveUS.withLock { $0 }
+        let echo = shared.withLock { s -> Bool? in
+            guard s.generation == generation, s.leaseActive else { return nil }
+            let echo = s.darko && engine != nil && Self.echoesOffMain(nowUS: nowUS, mainAliveUS: aliveUS)
+            if s.pendingLeases.count >= Self.maxPendingLeases {
+                s.pendingLeases.removeFirst()
+                s.pendingLeasesDropped += 1
+            }
+            s.pendingLeases.append(PendingLease(lease: newLease, arrivalUS: nowUS, echoedOffMain: echo))
+            if echo { s.extensionsSent += 1 }
+            return echo
+        }
+        guard let echo else { return }
+        if echo, let engine {
+            let ack = DarkoExtMessage.inputLeaseAck(DarkoInputLeaseAck(echoing: newLease))
+            engine.sendDarkoExtension(sub: ack.sub, body: ack.encodePayload())
+        }
+        onMain { $0.drainLeases() }
     }
 
     private nonisolated func onMain(_ body: @escaping @MainActor @Sendable (DarkoViewerSession) -> Void) {
@@ -1192,6 +1405,7 @@ public final class DarkoViewerSession {
                     self.say("darko: no lossless keyframe after \(self.strictKeyframeGraceSeconds) s; "
                              + "showing the picture, best effort")
                 }
+                self.stopKeyframePollIfMoot()
             }
         }
     }
@@ -1215,9 +1429,18 @@ public final class DarkoViewerSession {
                       self.awaitingTileOnlyReconnect else { return }
                 self.awaitingTileOnlyReconnect = false
                 self.say("darko: no reconnect without video came; showing the picture, best effort")
+                self.stopKeyframePollIfMoot()
             }
         }
         reconnect()
+    }
+
+    /// The picture waits for a lossless keyframe no longer (`shouldHidePictureUntilExactKeyframe` can't hold whatever
+    /// comes): its poll stops.
+    private func stopKeyframePollIfMoot() {
+        let waits = (!dialedOffersVideo && !keyframeWaitTimedOut) || awaitingTileOnlyReconnect
+        guard !waits else { return }
+        shared.withLock { $0.keyframePollArmed = false }
     }
 
     private func keyframeApplied(generation: UInt64) {
@@ -1239,6 +1462,7 @@ public final class DarkoViewerSession {
             } else if !lease.isOpen {
                 inputLeaseOpen = false
             }
+            drainLeases()
         case .fidelityState(let state):
             fidelityState = state
             onFidelityStateChange?(state)
@@ -1260,9 +1484,8 @@ public final class DarkoViewerSession {
         case .windowAaState(let state):
             windowAaState = state
             onWindowAaState?(state)
-        case .inputLease(let newLease):
-            guard activeFeatures.contains(.inputLease) else { return }
-            leaseArrived(newLease)
+        case .inputLease:
+            break   // taken in on the controller's queue (`leaseArrivedOnQueue`)
         case .inputResyncAck(let ack):
             guard activeFeatures.contains(.inputLease) else { return }
             resyncAckArrived(ack)
@@ -1302,6 +1525,7 @@ public final class DarkoViewerSession {
     public func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
         playback?.picturePresented(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS)
         if isAttached { surfaceShownForGrid = true }
+        drainLeases()
         if !lease.isOpen { noteSurfacePresented() }
     }
 
@@ -1311,6 +1535,7 @@ public final class DarkoViewerSession {
     public func pictureReady() {
         guard isAttached else { return }
         surfaceShownForGrid = true
+        drainLeases()
         if !lease.isOpen { noteSurfacePresented() }
     }
 

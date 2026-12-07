@@ -1153,9 +1153,8 @@ final class SessionModel {
             guard let self, let controller, self.controller === controller else { return }
             self.hostNoticeChanged(code)
         }
-        controller.onGeometryChanged = { [weak self, weak controller] _, _ in
-            guard let self, let controller, self.controller === controller,
-                  let grid = controller.configuredGrid() else { return }
+        controller.onGeometryChanged = { [weak self, weak controller] grid in
+            guard let self, let controller, self.controller === controller else { return }
             self.geometryChanged(grid)
         }
         controller.onDisplayPickerChanged = { [weak self, weak controller] in

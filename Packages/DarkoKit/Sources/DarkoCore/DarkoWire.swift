@@ -101,10 +101,20 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable {
     public static let menuBar = DarkoFeatures(rawValue: 1 << 6)
     /// `CURTAIN_SET` / `CURTAIN_STATE` (the Mac's own screens dark while the Viewer sees them).
     public static let privacyCurtain = DarkoFeatures(rawValue: 1 << 7)
-    /// Everything this build implements (`0xFF`). The features in force are the intersection of both `EXT_HELLO`s,
-    /// so an M2 peer (`0x3F`) keeps the menu bar and the curtain off. Picture in Picture is the Viewer's own: no bit.
+    /// The input lease's generation may stand across a capture-scale change (Wave 10C; with `.inputLease`). The
+    /// Viewer's half: it drops input mapped in a grid its engine has already left (a move or a press, checked at
+    /// recognition and again right before the send, `ViewerController.dropsInputMappedInLeftGrid`), so nothing it
+    /// mapped in the old picture's pixels reaches the Host after the new grid's HELLO_OK. The Host's half: an
+    /// in-session rebuild that only rescales the capture keeps the generation, so the Viewer's gate stays open
+    /// (`DarkoHostSession.keepsInputGeneration`). Without it in force (a Viewer from before it, Build 9d or an older
+    /// iOS build, which would send old-grid coordinates under the kept generation) every rebuild starts a new
+    /// generation, as before.
+    public static let leaseAcrossRescale = DarkoFeatures(rawValue: 1 << 8)
+    /// Everything this build implements (`0x1FF`). The features in force are the intersection of both `EXT_HELLO`s,
+    /// so an M2 peer (`0x3F`) keeps the menu bar and the curtain off, and an M3 peer (`0xFF`) the lease across a
+    /// rescale. Picture in Picture is the Viewer's own: no bit.
     public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
-                                            .menuBar, .privacyCurtain]
+                                            .menuBar, .privacyCurtain, .leaseAcrossRescale]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
