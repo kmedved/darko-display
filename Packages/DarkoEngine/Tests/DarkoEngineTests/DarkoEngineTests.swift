@@ -105,6 +105,32 @@ struct DarkoEngineTests {
     /// Live switches from the Viewer: Hybrid with a live region → Strict Lossless dissolves it at once and vetoes
     /// auto-scale; → Compressed applies its caps (tile rate limit, encoder ceiling on every encoder, quiet floor,
     /// no overlay handoff) and asks the Host for its capture scale.
+    /// The Compressed-mode wrapper forwards every encoder call Glass Act's engine makes, the Wave 7 ones included:
+    /// a call left to the protocol's default would be swallowed (Wave 7.5's 4:4:4 request, every region 4:2:0).
+    @Test func theCeilingWrapperForwardsTheWave7EncoderCalls() {
+        final class Probe: VideoRegionEncoder {
+            let codecID = MockVideoEncoder.mockCodecID
+            var chroma444Asked: [Bool] = []
+            func start(width: Int, height: Int,
+                       onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool { true }
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {}
+            func stop() {}
+            func setChroma444(_ wanted: Bool) { chroma444Asked.append(wanted) }
+            var chroma444Active: Bool { chroma444Asked.last ?? false }
+            var ceilings: [Int?] = []
+            func setBitrateCeiling(_ bitsPerSecond: Int?) { ceilings.append(bitsPerSecond) }
+        }
+        let probe = Probe()
+        let wrapped = BitrateCeilingEncoder(wrapping: probe, ceilingBitsPerSecond: 3_000_000)
+        wrapped.setChroma444(true)
+        #expect(probe.chroma444Asked == [true] && wrapped.chroma444Active, "the 4:4:4 request reaches the encoder")
+        wrapped.setChroma444(false)
+        #expect(probe.chroma444Asked == [true, false] && !wrapped.chroma444Active)
+        wrapped.setBitrateCeiling(80_000_000)
+        wrapped.setBitrateCeiling(nil)
+        #expect(probe.ceilings == [80_000_000, nil], "Wave 7.4's base-bitrate ceiling reaches the encoder")
+    }
+
     @Test func liveSwitch_hybridToStrictAndCompressed() async {
         // The ceiling's clamp, alone.
         #expect(BitrateCeilingEncoder.clamp(requested: nil, ceiling: nil) == nil)

@@ -87,6 +87,16 @@ public final class BitrateCeilingEncoder: VideoRegionEncoder {
 
     public func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }
 
+    /// Glass Act Wave 7.5: the region's HEVC 4:4:4 request, and whether the wrapped encoder took it (the protocol's
+    /// defaults would leave every region 4:2:0).
+    public func setChroma444(_ wanted: Bool) { inner.setChroma444(wanted) }
+
+    public var chroma444Active: Bool { inner.chroma444Active }
+
+    /// Glass Act Wave 7.4: the encoder's own base-bitrate ceiling (the LAN headroom unlock's 80 Mbit/s), not the
+    /// link cap this wrapper clamps — Compressed mode's ceiling still bounds what the encoder is given.
+    public func setBitrateCeiling(_ bitsPerSecond: Int?) { inner.setBitrateCeiling(bitsPerSecond) }
+
     public var maxPendingFrames: Int { inner.maxPendingFrames }
 
     public func stop() {
