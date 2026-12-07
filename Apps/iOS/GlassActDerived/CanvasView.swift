@@ -144,7 +144,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         self.sink = sink
         self.touch = touch
         self.grid = grid
-        presenter = SurfacePresenter(grid: grid)
+        // The flip pair made during the handshake (Glass Act Wave 8.3, `fastColdConnect`) when it's for this grid;
+        // asking also lets go of one made for another size.
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid))
         pipBox = PiPQueueBox(presenter: presenter, generation: 0)
         super.init(frame: .zero)
         backgroundColor = .black
@@ -202,7 +204,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid)
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presenterGeneration += 1
         let box = pipBox, newPresenter = presenter, generation = presenterGeneration
         controller.queue.async {
