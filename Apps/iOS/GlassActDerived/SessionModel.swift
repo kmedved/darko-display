@@ -132,6 +132,9 @@ final class SessionModel {
         var startsControllers = true
         var defaults: UserDefaults = .standard
         var knownHostsURL: URL = AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts)
+        /// The pin store (nil: the app's one for `knownHostsURL`, `KnownHosts.shared`, so every window reads and
+        /// writes one copy: separate copies let one window's stale file bring back pins another had replaced).
+        var knownHosts: KnownHosts?
         /// Watches the device's network (`PathMonitor`): a change of interfaces re-runs the path selector.
         var monitorsNetwork = true
         /// Where Mac passwords are kept (nil: this device's Keychain, `MacPasswordVault.shared`).
@@ -163,6 +166,7 @@ final class SessionModel {
                                                keepsIdleDirectLinks: idleDirectLinks,
                                                startsControllers: startsControllers, defaults: defaults,
                                                knownHostsURL: dir.appendingPathComponent("known_host_keys"),
+                                               knownHosts: KnownHosts(url: dir.appendingPathComponent("known_host_keys")),
                                                monitorsNetwork: false, vault: vault, livePictureInPicture: false,
                                                pipHub: PiPHub()))
     }
@@ -434,7 +438,7 @@ final class SessionModel {
     /// leaked each time). Everything live starts in `start()`, once, as the window appears.
     init(directory: HostDirectoryModel, services: Services = .live) {
         self.services = services
-        knownHosts = KnownHosts(url: services.knownHostsURL)
+        knownHosts = services.knownHosts ?? KnownHosts.shared(url: services.knownHostsURL)
         self.directory = directory
         vault = services.vault ?? MacPasswordVault.shared
         pathMonitor = services.monitorsNetwork ? PathMonitor() : nil
