@@ -66,7 +66,10 @@ import os
 /// the capture. A move or a press mapped in a grid the engine has already left is dropped: at recognition
 /// (`ViewerController.inputGridIsCurrent`), and again on the controller's queue right before the send
 /// (`ViewerController.dropsInputMappedInLeftGrid`), since a HELLO already queued there can install the new grid and
-/// answer HELLO_OK in between. Releases, keys and scrolls go.
+/// answer HELLO_OK in between. Releases, keys and scrolls go. Offered by default on macOS only
+/// (`defaultFeatures`): on iOS the canvas and trackpad mappers take a new grid asynchronously (`updateUIView`), after
+/// the engine's `gridEpoch` has moved, and its input carries no epoch (`sendInput`), so a tap in between would carry
+/// old-grid coordinates under the kept generation (Wave 10C-1 review, Sol).
 ///
 /// Main actor; observable for SwiftUI. The engine hooks run on the controller's queue and hop here.
 @MainActor
@@ -275,7 +278,7 @@ public final class DarkoViewerSession {
     /// What the controller's queue reads (in `onHello`) and the main actor writes.
     private struct Shared: Sendable {
         var generation: UInt64 = 0
-        var features: DarkoFeatures = .all
+        var features: DarkoFeatures = DarkoViewerSession.defaultFeatures
         var set = DarkoFidelitySet(mode: .hybridAuto)
         var mode = FidelityMode.hybridAuto
         var audio = DarkoAudioSet(enabled: false)
@@ -396,11 +399,26 @@ public final class DarkoViewerSession {
     @ObservationIgnored private var housekeepingTicks = 0
     private static let log = Logger(subsystem: "darko.engine", category: "viewer")
 
+    /// What a Viewer offers by default: everything on macOS; elsewhere all but `.leaseAcrossRescale`, whose stale-grid
+    /// drop needs input mapped in step with the engine's grid (iOS maps it asynchronously and sends no `gridEpoch`).
+    /// Without it the Host starts a new generation at every rebuild, as before Wave 10C-1.
+    public static nonisolated let defaultFeatures = defaultFeatures(macOS: isMacOS)
+
+    public static nonisolated func defaultFeatures(macOS: Bool) -> DarkoFeatures {
+        macOS ? .all : DarkoFeatures.all.subtracting(.leaseAcrossRescale)
+    }
+
+    #if os(macOS)
+    private static nonisolated let isMacOS = true
+    #else
+    private static nonisolated let isMacOS = false
+    #endif
+
     /// `playback`: the sound's output (default: a new `AudioOutput` at the first attach). `features`: what this
-    /// Viewer offers in its `EXT_HELLO`.
+    /// Viewer offers in its `EXT_HELLO` (`defaultFeatures`).
     public init(fidelityMode: FidelityMode = .default, compressedParams: CompressedParams = .automatic,
                 audioEnabled: Bool = true, audioSource: AudioRequestSource = .followSharedContent,
-                av1Available: Bool = false, features: DarkoFeatures = .all,
+                av1Available: Bool = false, features: DarkoFeatures = DarkoViewerSession.defaultFeatures,
                 playback: (any DarkoAudioPlayback)? = nil) {
         mode = fidelityMode
         params = compressedParams

@@ -1055,6 +1055,13 @@ final class SessionModel {
         loadIdentityIfNeeded()
         let typed = hostKey.trimmingCharacters(in: .whitespaces)
         let fingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
+        // Other spellings of this address hold different saved keys (an older Viewer's): never trust on first use,
+        // never pick one (Wave 10B-2 review).
+        if fingerprint.isEmpty, knownHosts.isConflicted(host: host, port: port) {
+            notice = .init(kind: .problem, title: "Different keys are saved for \(host)",
+                           text: "Enter its host key, or forget the keys you don’t trust in Settings.")
+            return
+        }
         trustingOnFirstUse = fingerprint.isEmpty
         dialHost = host
         dialPort = port

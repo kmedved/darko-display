@@ -232,6 +232,16 @@ extension DarkoEngineTests {
     /// Fable: a Viewer from before `.leaseAcrossRescale` (Build 9d, an iOS build from before it) has no grid check and
     /// would send coordinates mapped in the old picture under a kept generation. With it, a pure capture-scale rebuild
     /// starts a new generation, as every rebuild did before Wave 10C.
+    /// Sol: the lease across a rescale is offered by default on macOS only; an iOS Viewer (mappers that take a new
+    /// grid asynchronously, input without a `gridEpoch`) is a Viewer without the feature (below).
+    @Test func w10c_onlyAMacViewerOffersTheLeaseAcrossARescale() {
+        #expect(DarkoViewerSession.defaultFeatures(macOS: true) == .all)
+        let iOS = DarkoViewerSession.defaultFeatures(macOS: false)
+        #expect(!iOS.contains(.leaseAcrossRescale))
+        #expect(iOS == DarkoFeatures.all.subtracting(.leaseAcrossRescale), "everything else as before")
+        #expect(DarkoViewerSession.defaultFeatures == .all, "these tests run on macOS")
+    }
+
     @Test func w10c_aViewerWithoutTheFeatureGetsANewGenerationAtARescale() async throws {
         let rig = W10Rig("legacy", viewerFeatures: DarkoFeatures.all.subtracting(.leaseAcrossRescale))
         try await rig.startAndOpen()
