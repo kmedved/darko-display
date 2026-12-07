@@ -1406,7 +1406,9 @@ final class SessionModel {
         for a in HostDirectoryRules.seedablePins(for: record, localPin: {
             self.knownHosts.fingerprint(host: $0.host, port: $0.port)
         }) {
-            try? knownHosts.remember(host: a.host, port: a.port, fingerprint: record.fp)
+            // Only where nothing is pinned in any spelling: keys that disagree across spellings (an older Viewer's)
+            // stay for the person to settle; the dial still pins the directory's key.
+            _ = try? knownHosts.seed(host: a.host, port: a.port, fingerprint: record.fp)
         }
         dial(record: record, addresses: addresses)
     }

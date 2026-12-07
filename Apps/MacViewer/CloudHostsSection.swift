@@ -653,7 +653,9 @@ final class HostDirectoryModel {
         case .matches:
             dial(record, via: address)
         case .newHost:
-            try? app.knownHosts.remember(host: address.host, port: address.port, fingerprint: record.fp)
+            // Nothing pinned here: the directory's key is. Other spellings of the address holding keys that disagree
+            // (an older Viewer's) are left for the user to settle; the dial still pins the directory's key.
+            _ = try? app.knownHosts.seed(host: address.host, port: address.port, fingerprint: record.fp)
             dial(record, via: address)
         case .keyChanged(let localFP, _):
             pendingPinConflict = PinConflict(record: record, address: address, localFingerprint: localFP)
