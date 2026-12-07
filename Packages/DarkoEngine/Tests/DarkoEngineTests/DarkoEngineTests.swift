@@ -127,6 +127,11 @@ struct DarkoEngineTests {
                             completion: @escaping (_ started: Bool) -> Void) { pendingStart = completion }
             var concurrent = true
             var supportsConcurrentReplacement: Bool { concurrent }
+            var gapCaps: [UInt64?] = []
+            func setPTSGapCap(_ us: UInt64?) { gapCaps.append(us) }
+            var scale = 100
+            func setMotionScale(_ percent: Int) { scale = percent }
+            var motionScalePercent: Int { scale }
         }
         let probe = Probe()
         let wrapped = BitrateCeilingEncoder(wrapping: probe, ceilingBitsPerSecond: 3_000_000)
@@ -154,6 +159,13 @@ struct DarkoEngineTests {
         #expect(wrapped.supportsConcurrentReplacement)
         probe.concurrent = false
         #expect(!wrapped.supportsConcurrentReplacement, "Glass Act's AV1 isn't replaced beside itself")
+
+        // The stamp-gap cap (dropped by the protocol's default before Wave 10A) and Wave 10A's motion scale.
+        wrapped.setPTSGapCap(70_000)
+        wrapped.setPTSGapCap(nil)
+        #expect(probe.gapCaps == [70_000, nil], "the stamp-gap cap reaches the encoder")
+        wrapped.setMotionScale(50)
+        #expect(probe.scale == 50 && wrapped.motionScalePercent == 50, "the motion scale reaches the encoder")
     }
 
     @Test func liveSwitch_hybridToStrictAndCompressed() async {
@@ -282,6 +294,146 @@ struct DarkoEngineTests {
         #expect(scales.requests == [nil, 75, nil])
         #expect(!host.isCaptureScaled)
         #expect(host.counters.fidelitySetsApplied == 4)
+        viewer.detach()
+        host.sessionEnded()
+    }
+
+    /// Wave 10A: with a Viewer that shows reduced HEVC (`WireCaps.videoReducedHEVC`) and HEVC the codec, a live switch
+    /// to Compressed scales the motion, not the capture: the engine's motion-scale ceiling takes the 75 %, the capture
+    /// stays native (no engine rebuild, no new geometry), and leaving Compressed lifts the ceiling. Without the bit, or
+    /// on a codec that doesn't take the ceiling (the mock's, as Glass Act's AV1), the capture is scaled as before.
+    @Test(arguments: [(true, true), (false, true), (true, false)])
+    func compressedScalesTheMotionNotTheCaptureWithTheViewersBit(_ c: (bit: Bool, hevc: Bool)) async {
+        let queue = DispatchQueue(label: "test.engine.motion-scale")
+        let box = HostSessionBox()
+        let pair = queue.sync {
+            DarkoPair(queue: queue, width: Self.side, height: Self.side, video: true,
+                      viewerDecoders: c.hevc ? DarkoPair.hevcDecoders(reducedHEVC: c.bit)
+                          : ViewerVideoDecoders(caps: WireCaps.bit(forVideoCodec: MockVideoEncoder.mockCodecID)
+                                                | (c.bit ? WireCaps.videoReducedHEVC : 0)) { _ in MockVideoDecoder() },
+                      hostCodecs: [c.hevc ? VideoCodec.hevc : MockVideoEncoder.mockCodecID]) {
+                box.session?.wrapEncoder($0) ?? $0
+            }
+        }
+        let scales = ScaleRequests()
+        let host = hostSession(for: pair, stream: TestDarkoStream(), scales: scales)
+        box.session = host
+        let viewer = DarkoViewerSession(fidelityMode: .hybridAuto, audioEnabled: false, playback: RecordingPlayback())
+        viewer.attach(engine: pair.viewer, queue: queue)
+        var rng = SplitMix64(seed: 0x10A)
+        queue.sync {
+            pair.start()
+            pair.frame.fillRandom(&rng)
+            pair.encodeFrame()
+        }
+        #expect(queue.sync { pair.settle(maxSimMS: 120_000) })
+        #expect(queue.sync { pair.host.motionScaleUsable } == (c.bit && c.hevc), "setup: \(c)")
+        #expect(queue.sync { pair.host.motionScaleCeilingPercent } == nil, "Hybrid: no ceiling")
+
+        viewer.compressedParams = CompressedParams(maxVideoKbps: 2500, maxTileKbps: 1000, captureScalePct: 75,
+                                                   holdVideo: true)
+        viewer.fidelityMode = .compressed
+        let applied = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .compressed }
+        #expect(applied)
+        #expect(queue.sync { pair.host.motionScaleCeilingPercent } == (c.bit && c.hevc ? 75 : nil),
+                "the ceiling only where it takes effect")
+        await drainMain()
+        if c.bit && c.hevc {
+            #expect(!scales.requests.contains(75), "the capture stays native: \(scales.requests)")
+            #expect(!host.isCaptureScaled)
+        } else {
+            #expect(scales.requests.contains(75), "no motion scale here: the capture is scaled, \(scales.requests)")
+        }
+
+        viewer.fidelityMode = .hybridAuto
+        let back = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .hybridAuto }
+        #expect(back)
+        #expect(queue.sync { pair.host.motionScaleCeilingPercent } == nil, "Hybrid again: no ceiling")
+        viewer.detach()
+        host.sessionEnded()
+    }
+
+    /// Wave 10A: never both scales. A Viewer with the reduced-HEVC bit that also takes AV1 first (Glass Act's AV1
+    /// preferred): the region's codec doesn't take the motion scale, so Compressed scales the capture and leaves the
+    /// ceiling off (both would code the video at 75 % of a 75 % capture).
+    @Test func compressedNeverScalesBothOnAMixedAV1Peer() async {
+        let queue = DispatchQueue(label: "test.engine.mixed-av1")
+        let box = HostSessionBox()
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoHEVC | WireCaps.videoAV1GlassAct | WireCaps.videoReducedHEVC) { _ in
+            DarkoPair.FlatDecoder()
+        }
+        let pair = queue.sync {
+            DarkoPair(queue: queue, width: Self.side, height: Self.side, video: true, viewerDecoders: decoders,
+                      hostCodecs: [VideoCodec.av1, VideoCodec.hevc], av1FromGlassAct: true) {
+                box.session?.wrapEncoder($0) ?? $0
+            }
+        }
+        let scales = ScaleRequests()
+        let host = hostSession(for: pair, stream: TestDarkoStream(), scales: scales)
+        box.session = host
+        let viewer = DarkoViewerSession(fidelityMode: .hybridAuto, audioEnabled: false, playback: RecordingPlayback())
+        viewer.attach(engine: pair.viewer, queue: queue)
+        var rng = SplitMix64(seed: 0x10C)
+        queue.sync {
+            pair.start()
+            pair.frame.fillRandom(&rng)
+            pair.encodeFrame()
+        }
+        #expect(queue.sync { pair.settle(maxSimMS: 120_000) })
+        #expect(queue.sync { pair.host.reducedHEVCNegotiated && !pair.host.motionScaleUsable }, "setup: AV1 first")
+        viewer.compressedParams = CompressedParams(maxVideoKbps: 2500, maxTileKbps: 1000, captureScalePct: 75,
+                                                   holdVideo: true)
+        viewer.fidelityMode = .compressed
+        let applied = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .compressed }
+        #expect(applied)
+        await drainMain()
+        #expect(scales.requests.contains(75), "the capture is scaled: \(scales.requests)")
+        #expect(queue.sync { pair.host.motionScaleCeilingPercent } == nil, "and the motion isn't, on top")
+        viewer.detach()
+        host.sessionEnded()
+    }
+
+    /// Wave 10A: a dial into Compressed — its `FIDELITY_SET` comes before HELLO_OK, so the Viewer's caps aren't known
+    /// yet. The video and tile caps apply at once; whether the capture or only the motion is scaled waits for HELLO_OK:
+    /// a capable Viewer's capture stays native (no rebuild at connect), a legacy one's is scaled as before.
+    @Test(arguments: [true, false])
+    func aDialIntoCompressedDecidesTheCaptureScaleAfterHello(_ capable: Bool) async {
+        let queue = DispatchQueue(label: "test.engine.dial-compressed")
+        let box = HostSessionBox()
+        let pair = queue.sync {
+            DarkoPair(queue: queue, width: Self.side, height: Self.side, video: true,
+                      viewerDecoders: DarkoPair.hevcDecoders(reducedHEVC: capable), hostCodecs: [VideoCodec.hevc]) {
+                box.session?.wrapEncoder($0) ?? $0
+            }
+        }
+        let scales = ScaleRequests()
+        let host = hostSession(for: pair, stream: TestDarkoStream(), scales: scales)
+        box.session = host
+        let viewer = DarkoViewerSession(fidelityMode: .compressed, audioEnabled: false, playback: RecordingPlayback())
+        viewer.compressedParams = CompressedParams(maxVideoKbps: 2500, maxTileKbps: 1000, captureScalePct: 75,
+                                                   holdVideo: true)
+        viewer.attach(engine: pair.viewer, queue: queue)
+        var rng = SplitMix64(seed: 0x10B)
+        queue.sync {
+            pair.start()
+            pair.frame.fillRandom(&rng)
+            pair.encodeFrame()
+        }
+        let applied = await waitUntil(pair, stepMS: 1) { host.fidelity.mode == .compressed }
+        #expect(applied)
+        #expect(host.encoderCeilingBitsPerSecond == 2_500_000, "the video cap at once")
+        let decided = await waitUntil(pair) { host.counters.captureScaleRequests > 0 || queue.sync { pair.host.state == .running } }
+        #expect(decided)
+        // A few state polls after HELLO_OK.
+        _ = await waitUntil(pair, timeout: 1) { false }
+        await drainMain()
+        #expect(queue.sync { pair.host.motionScaleCeilingPercent } == (capable ? 75 : nil), "never both scales")
+        if capable {
+            #expect(!scales.requests.contains(75), "capable: the capture stays native, \(scales.requests)")
+            #expect(!host.isCaptureScaled)
+        } else {
+            #expect(scales.requests.contains(75), "legacy: the 75 % capture, \(scales.requests)")
+        }
         viewer.detach()
         host.sessionEnded()
     }

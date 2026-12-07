@@ -132,6 +132,28 @@ final class DarkoPair: @unchecked Sendable {
 
     var now: UInt64 { link.nowUS }
 
+    /// A Viewer that takes HEVC-id streams (the mock's frames under HEVC's id, Glass Act Wave 10A's tests) and shows
+    /// the reduced-HEVC bit (`WireCaps.videoReducedHEVC`) when `reducedHEVC`: a flat picture for any frame.
+    static func hevcDecoders(reducedHEVC: Bool) -> ViewerVideoDecoders {
+        ViewerVideoDecoders(caps: WireCaps.videoHEVC | (reducedHEVC ? WireCaps.videoReducedHEVC : 0)) { _ in FlatDecoder() }
+    }
+
+    final class FlatDecoder: VideoRegionDecoder {
+        private var buffer: [UInt8] = []
+        private var width = 0
+        func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
+            self.width = width
+            buffer = [UInt8](repeating: 0x40, count: width * height * 4)
+            return true
+        }
+        func decode(_ data: [UInt8], sync: Bool,
+                    onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool {
+            buffer.withUnsafeBytes { onPixels($0, width * 4) }
+            return true
+        }
+        func stop() {}
+    }
+
     /// The mock codec's decoders, as a Viewer app's `ViewerVideoDecoders`.
     static let mockDecoders = ViewerVideoDecoders(caps: WireCaps.bit(forVideoCodec: MockVideoEncoder.mockCodecID)) {
         $0 == MockVideoEncoder.mockCodecID ? MockVideoDecoder() : nil
@@ -140,7 +162,8 @@ final class DarkoPair: @unchecked Sendable {
     /// `wrap`: the Host app's `wrapEncoder` seam, applied to each video encoder. `viewerDecoders`: what the Viewer
     /// dials with (default: the mock codec when `video`).
     init(queue: DispatchQueue, width: Int, height: Int, video: Bool,
-         viewerDecoders: ViewerVideoDecoders? = nil,
+         viewerDecoders: ViewerVideoDecoders? = nil, hostCodecs: [UInt8] = [MockVideoEncoder.mockCodecID],
+         av1FromGlassAct: Bool = false,
          wrap: ((any VideoRegionEncoder) -> any VideoRegionEncoder)? = nil) {
         self.queue = queue
         frame = TestFrame(width: width, height: height)
@@ -152,7 +175,7 @@ final class DarkoPair: @unchecked Sendable {
                               log.made.append(encoder)
                               return wrap?(encoder) ?? encoder
                           } : nil,
-                          videoCodecPreference: [MockVideoEncoder.mockCodecID])
+                          videoCodecPreference: hostCodecs, videoAV1FromGlassAct: av1FromGlassAct)
         viewer = ViewerEngine(transport: link.b, videoDecoders: viewerDecoders ?? (video ? Self.mockDecoders : nil))
         link.a.onControl = { [weak self] data in
             guard let self else { return }

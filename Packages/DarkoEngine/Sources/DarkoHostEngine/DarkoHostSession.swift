@@ -92,7 +92,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         /// filter in either order; a display switch settles in a few hundred ms). `AUDIO_SET` waits for it too, and
         /// at a session's start for at most this long, so the sound's first source is the settled one.
         public var captureTargetDebounceSeconds: Double
-        /// `regionQuietFloorTicks` for Compressed with `holdVideo` (~30 s of video ticks at 20 fps).
+        /// `regionQuietFloorTicks` for Compressed with `holdVideo`: 215, ~5 s by the engine's wall-time rule
+        /// (`videoQuietUSLimit` 2.1 s × 215 / `videoQuietTicksLimit` 90; Wave 10A, was 600, ~14 s by that rule and
+        /// ~30 s of ticks at 20 fps, during which still text stayed soft video with no overlay handoff).
         public var holdVideoQuietFloorTicks: Int
         /// A synthetic Host (glassact-testhost, tests): the test tone instead of ScreenCaptureKit.
         public var testTone: Bool
@@ -121,7 +123,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         public var audioTelemetrySeconds: Double
 
         public init(stateDebounceSeconds: Double = 0.25, statePollSeconds: Double = 0.05,
-                    captureTargetDebounceSeconds: Double = 0.4, holdVideoQuietFloorTicks: Int = 600,
+                    captureTargetDebounceSeconds: Double = 0.4, holdVideoQuietFloorTicks: Int = 215,
                     testTone: Bool = false, loopbackRule: AudioSourcePolicy.LoopbackRule = .excludeViewer,
                     viewerBundleIDs: Set<String> = AudioSourcePolicy.defaultViewerBundleIDs(),
                     watchesScreenLock: Bool = true, windowOwnerRetrySeconds: Double = 0.5,
@@ -291,6 +293,13 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var audioRequest: DarkoAudioSet?
         /// A capture scale this session asked for (Compressed) is in force.
         var captureScaled = false
+        /// The engine takes a motion-scale ceiling (`HostEngine.motionScaleUsable`: the Viewer's reduced-HEVC bit, HEVC
+        /// the codec), as the last `apply` past HELLO_OK read it: Compressed's capture scale becomes the motion scale's
+        /// ceiling, with no capture rebuild.
+        var motionScaleCapable = false
+        /// A `FIDELITY_SET` came before HELLO_OK (a dial into Compressed): its capture scale waits for the Viewer's
+        /// caps (`pollFidelityState` reconciles it once the engine runs).
+        var captureScaleAwaitsHello = false
         /// The Host's auto-scale rung halved the capture.
         var rungHalved = false
         /// `allowsAutoScale` let the rung come down; the next engine at half size confirms it.
@@ -887,6 +896,34 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         say("darko: fidelity \(set.mode.title)")
         pendingState = nil
         sendFidelityState(currentFidelityState(engine), engine: engine)
+        // Before HELLO_OK (a dial into Compressed) the Viewer's caps aren't known: whether the capture or only the
+        // motion is scaled waits for them (`pollFidelityState`); the video and tile caps apply now.
+        guard engine.state == .running else {
+            shared.withLockUnchecked { $0.captureScaleAwaitsHello = true }
+            return
+        }
+        shared.withLockUnchecked { $0.captureScaleAwaitsHello = false }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.reconcileCaptureScale(knobs, connection: connection) }
+        }
+    }
+
+    /// A dial's `FIDELITY_SET` that came before HELLO_OK, once the engine runs (engine queue): the knobs again (the
+    /// motion scale's ceiling and whether it's usable now that the caps are in), then the capture scale on main.
+    private func reconcileAfterHello(engine: HostEngine) {
+        guard engine.state == .running else { return }
+        let usable = engine.motionScaleUsable
+        let pending = shared.withLockUnchecked { s -> (UInt64, HostFidelityKnobs)? in
+            guard s.connection == engineConnection else { return nil }
+            // A dial's FIDELITY_SET waiting for the caps, or a Compressed session whose codec now does (or no
+            // longer does) take the motion scale (Glass Act's AV1 ready, the link's room): the knobs again.
+            let changed = s.knobs.captureScalePct != nil && !s.knobs.restoresNativeCapture && s.motionScaleCapable != usable
+            guard s.captureScaleAwaitsHello || changed else { return nil }
+            s.captureScaleAwaitsHello = false
+            return (s.connection, s.knobs)
+        }
+        guard let (connection, knobs) = pending else { return }
+        apply(knobs, to: engine)
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.reconcileCaptureScale(knobs, connection: connection) }
         }
@@ -899,6 +936,16 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         if engine.videoSuppressed != knobs.videoSuppressed { engine.videoSuppressed = knobs.videoSuppressed }
         engine.overlayHandoff = knobs.overlayHandoff
         engine.regionQuietFloorTicks = knobs.holdVideo ? options.holdVideoQuietFloorTicks : nil
+        // Wave 10A: Compressed's capture scale is the motion scale's ceiling: the region's HEVC coded at that share
+        // of its size, the Viewer scaling it up (the engine honours it only with the Viewer's bit). With the bit,
+        // the capture itself stays native (`reconcileCaptureScale`): no engine rebuild, no new geometry for the
+        // Viewer, pointer and lossless text at full size.
+        // Strictly one or the other: the motion scale's ceiling only where it takes effect (the Viewer's bit, HEVC
+        // the codec, past HELLO_OK), and then the capture stays native; otherwise the capture is scaled and the
+        // ceiling stays off (both would code a 75 % capture's video at 75 % again: 56 %).
+        let motionCapable = engine.state == .running && engine.motionScaleUsable
+        engine.motionScaleCeilingPercent = knobs.restoresNativeCapture || !motionCapable ? nil : knobs.captureScalePct
+        shared.withLockUnchecked { $0.motionScaleCapable = motionCapable }
         engine.rateLimit = Self.rateLimit(base: baseRateLimit, tileCapKbps: knobs.tileCapKbps)
         let ceiling = knobs.encoderCeilingKbps.map { Int($0) * 1000 }
         ceilingEncoders.removeAll { $0.encoder == nil }
@@ -972,7 +1019,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// The debounce (engine queue): a state that differs from the last sent goes once it has held for
     /// `stateDebounceSeconds`.
     private func pollFidelityState() {
-        if let engine { checkPath(engine: engine) }
+        if let engine {
+            checkPath(engine: engine)
+            reconcileAfterHello(engine: engine)
+        }
         guard let engine, engine.state == .running || engine.state == .helloSent,
               shared.withLockUnchecked({ $0.viewerSpeaksDarko && $0.connection == engineConnection }) else {
             pendingState = nil
@@ -1739,11 +1789,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     @MainActor
     private func reconcileCaptureScale(_ knobs: HostFidelityKnobs, connection: UInt64) {
         guard sessionActive else { return }
-        let (current, rung, reduced, request) = shared.withLockUnchecked {
-            ($0.connection, $0.rungHalved, $0.hostCaptureReduced, $0.requestScaleChange)
+        let (current, rung, reduced, request, motionCapable) = shared.withLockUnchecked {
+            ($0.connection, $0.rungHalved, $0.hostCaptureReduced, $0.requestScaleChange, $0.motionScaleCapable)
         }
         guard current == connection, let request else { return }
-        let want = knobs.restoresNativeCapture ? nil : knobs.captureScalePct
+        // (With the Viewer's reduced-HEVC bit, Compressed scales the motion, not the capture: `apply`.)
+        let want = knobs.restoresNativeCapture || motionCapable ? nil : knobs.captureScalePct
         if knobs.restoresNativeCapture {
             guard !nativeScaleRequestedForSession || rung || reduced || appliedCaptureScale != nil else { return }
             nativeScaleRequestedForSession = true

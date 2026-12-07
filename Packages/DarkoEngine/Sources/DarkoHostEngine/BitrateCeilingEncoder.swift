@@ -117,6 +117,17 @@ public final class BitrateCeilingEncoder: VideoRegionEncoder {
     /// leave a Compressed-mode AV1 region without video.
     public var supportsConcurrentReplacement: Bool { inner.supportsConcurrentReplacement }
 
+    /// Glass Act's stamp-gap cap (`HostEngine.videoPTSGapCapUS` on a link with room; Wave 10A's thin-link motion
+    /// relief). Not forwarded before Wave 10A: the protocol's default dropped it, so a Darko Host's HEVC never got
+    /// the cap and a frame after a run of gate skips spent the whole run's bits.
+    public func setPTSGapCap(_ us: UInt64?) { inner.setPTSGapCap(us) }
+
+    /// Glass Act Wave 10A: the motion scale, set before `start` (the protocol's default would code every region at
+    /// full size), and the scale the wrapped encoder took.
+    public func setMotionScale(_ percent: Int) { inner.setMotionScale(percent) }
+
+    public var motionScalePercent: Int { inner.motionScalePercent }
+
     public func stop() {
         started = false
         inner.stop()
