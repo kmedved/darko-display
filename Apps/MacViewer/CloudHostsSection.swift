@@ -356,6 +356,9 @@ final class HostDirectoryModel {
     /// If nothing answers, the first address is dialed anyway and the Viewer's own redials and messages take it from
     /// there.
     func connect(_ record: HostRecordV1) {
+        // Whatever this Connect dials (one address at once included), a probe still running for an earlier one dials
+        // nothing (review: a single-address Mac's Connect returned before ending it, which then opened the first Mac).
+        cancelProbe()
         let clickedAt = ContinuousClock.now
         let networks = OnLinkNetworks.current()
         // The race asks the saved addresses and the Mac's LAN sightings; a sighting is dialed only if its own pinned
@@ -382,11 +385,9 @@ final class HostDirectoryModel {
         } else {
             findLink = nil
         }
-        probeTask?.cancel()
         probeGeneration += 1
         let generation = probeGeneration
         probingRecord = record.recordName
-        connectProblem = nil
         let fp = record.fp
         probeTask = Task { [weak self] in
             let winner = await HostDirectoryModel.selectPath(addresses: addresses, fingerprint: fp,
@@ -513,9 +514,17 @@ final class HostDirectoryModel {
         return true
     }
 
+    /// A row's Connect at the one address the user picked: it ends a probe still running for an earlier Connect too.
+    func connectChosen(_ record: HostRecordV1, via address: HostAddress) {
+        cancelProbe()
+        connect(record, via: address)
+    }
+
     /// Ends the probe still running for an earlier Connect, if any (its answer dials nothing; a relay session it won
-    /// is closed), and clears what an earlier typed Connect had to say.
-    private func cancelProbe() {
+    /// is closed), and clears what an earlier typed Connect had to say. Every user Connect starts with it: a row's
+    /// (`connect(_:)`, `connectChosen`, `connectNearby`), a typed one (`connectTyped`), and the connect window's
+    /// Connect or Cancel before the Viewer checks what was typed (`ViewerExtension.connectsSuperseded`).
+    func cancelProbe() {
         probeTask?.cancel()
         probeTask = nil
         probeGeneration += 1
@@ -527,13 +536,11 @@ final class HostDirectoryModel {
     /// is dialed at once, pinned to the record's key; nothing to race. Nil candidate (no longer listed, or refused
     /// after a failure): a normal Connect.
     func connectNearby(_ record: HostRecordV1) {
+        cancelProbe()
         guard !links.isConnected, let first = Self.dialOrder(record.addrs,
                                                              lastWorking: lastWorkingAddress(fingerprint: record.fp)).first
         else { return }
         guard let candidate = links.nearbyCandidate(for: record) else { return connect(record) }
-        probeTask?.cancel()
-        probeGeneration += 1
-        probingRecord = nil
         pathDial.hold(link: candidate, standby: nil, record: record, address: first)
         connect(record, via: first)
     }
@@ -823,7 +830,7 @@ struct CloudHostsSection: View {
                                          autoUnlock: model.autoUnlockOn(record),
                                          nearby: model.isNearby(record),
                                          onConnectAll: { model.connect(record) },
-                                         onConnect: { model.connect(record, via: $0) },
+                                         onConnect: { model.connectChosen(record, via: $0) },
                                          onConnectNearby: { model.connectNearby(record) },
                                          onShowConflict: { model.shownKeyConflict = $0 },
                                          onAutoUnlock: { model.autoUnlockRecord = record },

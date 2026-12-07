@@ -89,6 +89,11 @@ final class DarkoViewerExtension: ViewerExtension {
         directory.connectTyped(request)
     }
 
+    /// The connect window's Connect or Cancel: a saved Mac's probe still running dials nothing (Wave 10B-2 review).
+    func connectsSuperseded() {
+        directory.cancelProbe()
+    }
+
     /// Strict Lossless against a stock Glass Act Host offers no video, so that Host sends lossless tiles only. Which
     /// Hosts are stock is remembered per address from their HELLOs; an address not seen yet is dialed as a darko
     /// Host, and if it turns out stock in Strict Lossless the session asks for one redial without video

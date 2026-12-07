@@ -157,6 +157,55 @@ import Testing
         #expect(exact.awaited(at: 0) == .withinGrace(0), "a saved endpoint: the fast race")
     }
 
+    // MARK: - Second review: IPv6 spellings, an explicit custom port
+
+    /// Every spelling of a saved IPv6 endpoint is that endpoint (review: `2001:db8:0:0:0:0:0:89` typed for a saved
+    /// `2001:db8::89` missed it and was dialed on trust on first use). Its `%scope` and port still count.
+    @Test func everySpellingOfASavedIPv6EndpointIsIt() throws {
+        let saved = HostAddress(kind: .lan, host: "2001:db8::89")
+        let linkLocal = HostAddress(kind: .lan, host: "fe80::1%en0")
+        let v6 = HostRecordV1(fp: Self.studioFP, name: "Studio", addrs: [saved, linkLocal],
+                              editedAt: Self.studio.editedAt)
+        for spelling in ["2001:db8:0:0:0:0:0:89", "2001:DB8::0:89", "[2001:0db8:0000::0089]", " 2001:db8::89 "] {
+            let match = try #require(find(spelling, among: [v6]), "\(spelling)")
+            #expect(match.basis == .address && match.typed == saved, "\(spelling): the saved endpoint itself")
+            #expect(match.pin == Self.studioFP)
+        }
+        #expect(find("FE80:0:0:0:0:0:0:1%en0", among: [v6])?.typed == linkLocal, "its scope kept")
+        #expect(find("fe80::1%en1", among: [v6]) == nil, "another interface's fe80::1 isn't it")
+        #expect(find("fe80::1", among: [v6]) == nil, "nor one with no scope")
+        #expect(find("2001:db8:0:0:0:0:0:89", port: 4434, among: [v6]) == nil, "nor another port")
+        let one = HostRecordV1(fp: Self.studioFP, name: "Studio", addrs: [saved], editedAt: Self.studio.editedAt)
+        let alone = try #require(find("2001:db8:0::89", among: [one]))
+        #expect(alone.withoutRace() == .pinned(saved), "alone, dialed at once pinned to the Mac's key")
+    }
+
+    /// A custom port is the user's explicit choice of endpoint: a Mac's saved Tailscale endpoint on 5000, typed, races
+    /// only the Mac's addresses on 5000 (review: it raced the LAN address on 4433 and could open that). Alone on its
+    /// port it is dialed at once, pinned to the Mac's key.
+    @Test func anExplicitCustomPortIsntRacedAway() throws {
+        let tailnet5000 = HostAddress(kind: .tailscale, host: "100.69.33.52", port: 5000)
+        let record = HostRecordV1(fp: Self.studioFP, name: "Studio", addrs: [tailnet5000, Self.lan],
+                                  editedAt: Self.studio.editedAt)
+        let match = try #require(find("100.69.33.52", port: 5000, among: [record]))
+        let sighting = HostAddress(kind: .lan, host: "Studio.local") // Bonjour lists it on 4433
+        let plan = ConnectPlan(typed: match, lastWorking: Self.lan.pinKey, networks: Self.home, sightings: [sighting])
+        #expect(plan.race == [tailnet5000], "only the typed endpoint's port")
+        #expect(!plan.needsRace(relay: false, link: false))
+        #expect(match.withoutRace() == .pinned(tailnet5000), "dialed at once, pinned to the Mac's key")
+        // The Mac's other addresses on 5000 still race, LAN first.
+        let lan5000 = HostAddress(kind: .lan, host: "192.168.50.89", port: 5000)
+        let both = HostRecordV1(fp: Self.studioFP, name: "Studio", addrs: [tailnet5000, lan5000, Self.lan],
+                                editedAt: Self.studio.editedAt)
+        let raced = try #require(find("100.69.33.52", port: 5000, among: [both]))
+        #expect(ConnectPlan(typed: raced, lastWorking: nil, networks: Self.home, sightings: [sighting]).race
+                    == [lan5000, tailnet5000])
+        // The default port races the Mac's addresses on every port, as before.
+        let byDefault = try #require(find("192.168.50.89", among: [both]))
+        let defaultPlan = ConnectPlan(typed: byDefault, lastWorking: nil, networks: Self.home, sightings: [])
+        #expect(Set(defaultPlan.race.map(\.port)) == [4433, 5000])
+    }
+
     @Test func anUnknownHostIsLeftAlone() {
         #expect(find("192.168.50.77") == nil, "not a saved address")
         #expect(find("printer.local") == nil, "not a saved name")

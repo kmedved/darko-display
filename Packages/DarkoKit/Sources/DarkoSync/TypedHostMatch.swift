@@ -149,12 +149,31 @@ public struct TypedHostMatch: Sendable, Equatable {
 
     // MARK: Names
 
-    /// Trimmed, lower-case, without brackets or a trailing dot.
+    /// Trimmed, lower-case, without brackets or a trailing dot; an IPv6 literal in its canonical form
+    /// (`canonicalIPv6`), so every spelling of a saved IPv6 endpoint is that endpoint (review: `2001:db8:0:0:0:0:0:89`
+    /// typed for a saved `2001:db8::89` missed it and was dialed on trust on first use).
     static func hostKey(_ host: String) -> String {
         var h = host.trimmingCharacters(in: .whitespaces).lowercased()
         if h.hasPrefix("["), h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
         while h.hasSuffix(".") { h.removeLast() }
-        return h
+        return canonicalIPv6(h) ?? h
+    }
+
+    /// An IPv6 literal's canonical text (RFC 5952, as `inet_ntop` writes it: `2001:DB8:0:0:0:0:0:89` is
+    /// `2001:db8::89`), its `%scope` kept as written; nil for anything else.
+    static func canonicalIPv6(_ host: String) -> String? {
+        var address = Substring(host)
+        var scope: Substring = ""
+        if let percent = host.firstIndex(of: "%") {
+            address = host[..<percent]
+            scope = host[percent...]
+        }
+        var v6 = in6_addr()
+        guard address.contains(":"), inet_pton(AF_INET6, String(address), &v6) == 1 else { return nil }
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &v6, &text, socklen_t(text.count)) != nil else { return nil }
+        let canonical = text.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        return canonical + scope
     }
 
     /// The machine name a host name carries: the first label of a bare name (`studio`), an mDNS name
@@ -210,11 +229,17 @@ extension ConnectPlan {
     /// A typed Connect's race (Wave 10B-2): the matched Mac's own — its saved addresses in dial order with its LAN
     /// sightings merged in — with the typed address among them where its kind puts it (a typed Tailscale address
     /// behind the Mac's LAN address on this link), each asked once, all pinned to the Mac's key
-    /// (`TypedHostMatch.pin`). The typed address is the fallback.
+    /// (`TypedHostMatch.pin`). The typed address is the fallback. A custom port (not `HostAddress.defaultPort`) is
+    /// the user's explicit choice of endpoint: only the Mac's addresses on that port are raced (review: a saved
+    /// Tailscale endpoint on 5000, typed, raced the Mac's LAN address on 4433 and could open it), so a Mac with no
+    /// other address there dials the typed one at once, pinned (`TypedHostMatch.withoutRace`).
     public init(typed match: TypedHostMatch, lastWorking: String?, networks: OnLinkNetworks,
                 sightings: [HostAddress]) {
-        race = HostDialOrder.ordered(match.record.addrs + [match.typed], lastWorking: lastWorking,
-                                     networks: networks, freshLAN: sightings)
+        let port = match.typed.port
+        let explicit = port != HostAddress.defaultPort
+        func allowed(_ address: HostAddress) -> Bool { !explicit || address.port == port }
+        race = HostDialOrder.ordered(match.record.addrs.filter(allowed) + [match.typed], lastWorking: lastWorking,
+                                     networks: networks, freshLAN: sightings.filter(allowed))
         fallback = match.typed
     }
 }
