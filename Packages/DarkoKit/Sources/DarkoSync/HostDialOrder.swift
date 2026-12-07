@@ -234,3 +234,62 @@ public struct ConnectPlan: Sendable, Equatable {
     }
 }
 
+/// Which of a saved Mac's addresses a Connect dials, from the answers so far (in dial order). Pure: the Mac Viewer's
+/// probe (`AddressRace`) feeds it the answers as they come (moved here from the app in Wave 10B-2, with `awaiting`).
+public enum AddressProbeRule {
+    public enum Verdict: Equatable, Sendable {
+        /// An address ahead of the first that answered (or the awaited one) may still answer, within its grace.
+        case wait
+        case dial(Int)
+        /// Every address failed (or the one whose proof was awaited never gave it).
+        case noneAnswered
+    }
+
+    /// A typed Connect's typed address (`TypedHostMatch.awaited(at:)`), by index, waited for besides the addresses
+    /// ahead of the first that answered.
+    public enum Awaited: Equatable, Sendable {
+        /// A saved endpoint: waited for within the Happy Eyeballs grace wherever it stands, so its answer with
+        /// another key can still end the probe (`TypedHostMatch.target`'s `typedPresentedAnotherKey`); it never
+        /// changes which address is dialed.
+        case withinGrace(Int)
+        /// A name only: its answer with the record's key is the proof that it is the Mac. Until it comes nothing is
+        /// dialed, whatever else answered and however long the grace; without it (it failed, or the deadline came)
+        /// nothing answered (Wave 10B-2 review: no silent redirect to the Mac's other addresses).
+        case proof(Int)
+
+        /// The awaited address, in dial order.
+        public var index: Int {
+            switch self {
+            case .withinGrace(let index), .proof(let index): index
+            }
+        }
+    }
+
+    /// `answers`: per address, nil while it hasn't answered, else whether it reached the record's key. The first
+    /// address that answered is dialed once every address ahead of it has failed, or once `graceOver` (the Happy
+    /// Eyeballs grace since the first answer ran out) whatever those still pending do. `awaiting`: `Awaited`.
+    public static func verdict(_ answers: [Bool?], graceOver: Bool, awaiting: Awaited? = nil) -> Verdict {
+        if case .proof(let index)? = awaiting {
+            guard answers.indices.contains(index) else { return .noneAnswered }
+            switch answers[index] {
+            case nil: return .wait
+            case false?: return .noneAnswered
+            case true?: break
+            }
+        }
+        guard let first = answers.firstIndex(where: { $0 == true }) else {
+            return answers.contains(where: { $0 == nil }) ? .wait : .noneAnswered
+        }
+        let aheadPending = answers[..<first].contains { $0 == nil }
+        var awaitedPending = false
+        if case .withinGrace(let index)? = awaiting {
+            awaitedPending = answers.indices.contains(index) && answers[index] == nil
+        }
+        return (aheadPending || awaitedPending) && !graceOver ? .wait : .dial(first)
+    }
+
+    /// At the probe's deadline: an address still pending failed.
+    public static func verdictAtDeadline(_ answers: [Bool?], awaiting: Awaited? = nil) -> Verdict {
+        verdict(answers.map { $0 ?? false }, graceOver: true, awaiting: awaiting)
+    }
+}

@@ -84,6 +84,11 @@ final class DarkoViewerExtension: ViewerExtension {
         menu.items()
     }
 
+    /// A typed address that is plainly one saved Mac runs that Mac's LAN-first race (`HostDirectoryModel.connectTyped`).
+    func connectTyped(_ request: ViewerTypedConnect) -> Bool {
+        directory.connectTyped(request)
+    }
+
     /// Strict Lossless against a stock Glass Act Host offers no video, so that Host sends lossless tiles only. Which
     /// Hosts are stock is remembered per address from their HELLOs; an address not seen yet is dialed as a darko
     /// Host, and if it turns out stock in Strict Lossless the session asks for one redial without video

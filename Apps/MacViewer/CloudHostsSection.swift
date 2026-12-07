@@ -9,6 +9,9 @@
 // link is looked for between the LAN and the other addresses (`DirectLinks`; the Mac Host advertises it only while
 // idle and only with Direct Wireless on). Auto-Unlock and "Curtain Screen While Connected" are set per Mac from the
 // context menu (`AutoUnlockSheet`; `HostRecordV1.curtainOnConnect`, synced with the record).
+// A Connect for a typed address that is plainly one saved Mac runs that Mac's race too, the typed address among its
+// addresses and its fallback (`connectTyped`, Wave 10B-2): a saved endpoint always pinned to the Mac's key, a name
+// only once the typed endpoint proved it holds that key; a newer Connect or Cancel ends the probe for an older one.
 // Synced through the user's private CloudKit database in team-signed builds (`DARKO_CLOUDKIT`), else kept on
 // this Mac.
 
@@ -339,6 +342,8 @@ final class HostDirectoryModel {
     @ObservationIgnored private var probeGeneration = 0
     /// The saved Mac whose addresses are being asked (its row shows it), by record name.
     private(set) var probingRecord: String?
+    /// Why the last typed Connect dialed nothing (`connectTyped`), until the next Connect.
+    private(set) var connectProblem: String?
 
     /// Connect (the row's button, a double-click): every saved address of the Mac, raced against the Zero-VPN relay
     /// when it is on (`ConnectionPathSelector`), with a Direct Wireless step when the Mac was reached over it before
@@ -381,6 +386,7 @@ final class HostDirectoryModel {
         probeGeneration += 1
         let generation = probeGeneration
         probingRecord = record.recordName
+        connectProblem = nil
         let fp = record.fp
         probeTask = Task { [weak self] in
             let winner = await HostDirectoryModel.selectPath(addresses: addresses, fingerprint: fp,
@@ -417,6 +423,104 @@ final class HostDirectoryModel {
                 self.connect(record, via: fallback)
             }
         }
+    }
+
+    /// The connect window's Connect for a typed address (`ViewerExtension.connectTyped`, Wave 10B-2). Any such Connect
+    /// first ends a probe still running for an earlier one (a row's or a typed one's), whatever it dials, so a
+    /// probe's answer for a Connect the user moved on from never dials (`cancelProbe`). Then `TypedHostMatch.resolve`:
+    /// - a saved endpoint of one Mac (host and port): that Mac's LAN-first race (`ConnectPlan(typed:…)`), every
+    ///   address asked at once pinned to its key, the typed one waited for within the Happy Eyeballs grace wherever it
+    ///   stands; the first in dial order to answer with the key is dialed, pinned. Everything about it is pinned to
+    ///   the Mac's key: nothing to race (it is the Mac's only address) dials it pinned at once, and when it presents
+    ///   another key it is dialed pinned all the same, so the Viewer stops at the mismatch and says so — never trust
+    ///   on first use (review fix);
+    /// - only the name of one Mac: the same race, but nothing is dialed until the typed endpoint itself answers with
+    ///   the Mac's key (`AddressProbeRule.Awaited.proof`); without that proof, or with another key there, what was
+    ///   typed is dialed as before (review fix: no silent redirect from `studio.other.ts.net` to a Mac saved as
+    ///   `studio.home.ts.net`);
+    /// - a saved endpoint of two Macs with no key to pick: not dialed (`connectProblem` says why);
+    /// - anything else: false, the Viewer dials what was typed.
+    /// Direct addresses only (no relay pre-warm or Direct Wireless step: what was typed asked for neither). Taken over,
+    /// the Viewer shows it connecting, with Cancel, until `request.finish()`; Cancel or a newer Connect makes that
+    /// refuse, and nothing is dialed for this one.
+    func connectTyped(_ request: ViewerTypedConnect) -> Bool {
+        cancelProbe()
+        guard let app else { return false }
+        let typedKey = request.typedKey.isEmpty ? "" : QUICIdentity.normalize(request.typedKey)
+        let resolution = TypedHostMatch.resolve(host: request.host, port: request.port, typedKey: typedKey,
+                                                localPin: app.knownHosts.fingerprint(host: request.host,
+                                                                                     port: request.port),
+                                                among: hosts)
+        let match: TypedHostMatch
+        switch resolution {
+        case .asTyped:
+            return false
+        case .ambiguousSavedEndpoint(let records):
+            guard request.finish() else { return true }
+            SessionLog.shared.write("typed_connect", "basis=ambiguous typed=\(request.host) macs=\(records.count)")
+            connectProblem = "\(request.host) is saved for more than one of Your Macs ("
+                + records.map { "“\($0.name)”" }.joined(separator: ", ")
+                + "). Connect from its row, or enter its host key under Advanced."
+            return true
+        case .match(let found):
+            match = found
+        }
+        let clickedAt = ContinuousClock.now
+        let networks = OnLinkNetworks.current()
+        let record = match.record
+        let plan = ConnectPlan(typed: match, lastWorking: lastWorkingAddress(fingerprint: record.fp),
+                               networks: networks, sightings: lanSightings(for: record, networks: networks))
+        let addresses = plan.race
+        SessionLog.shared.write("typed_connect", "basis=\(match.basis == .address ? "address" : "name")"
+            + " typed=\(match.typed.host) host_fp=\(record.fp.prefix(16))")
+        guard plan.needsRace(relay: false, link: false),
+              let typedIndex = addresses.firstIndex(where: { $0.pinKey == match.typed.pinKey }) else {
+            // Only what was typed: nothing to race. A saved endpoint is still the Mac's, dialed pinned to its key.
+            guard case .pinned(let address) = match.withoutRace() else { return false }
+            guard request.finish() else { return true }
+            Self.logDial(winner: "only", address: address, networks: networks, order: addresses, since: clickedAt)
+            connect(record, via: address)
+            return true
+        }
+        pathDial.cancelPrewarm()
+        probeGeneration += 1
+        let generation = probeGeneration
+        let deviceName = ViewerSession.computerName
+        let pin = match.pin
+        let awaited = match.awaited(at: typedIndex)
+        probeTask = Task { [weak self] in
+            let result = await HostDirectoryModel.probe(addresses, fingerprint: pin, deviceName: deviceName,
+                                                        awaiting: awaited)
+            guard let self, self.probeGeneration == generation else { return }
+            self.probeTask = nil
+            var answered: HostAddress?
+            if case .answered(let index) = result { answered = addresses[index] }
+            let outcome: ConnectPlan.Outcome = answered.map { .answered($0) } ?? .unanswered
+            let vetoed = result == .vetoed
+            switch match.target(outcome, typedPresentedAnotherKey: vetoed) {
+            case .pinned(let address):
+                // Cancelled, or a newer Connect: nothing is dialed for this one.
+                guard request.finish() else { return }
+                let winner = vetoed ? "typed-other-key-pinned" : answered == nil ? "unanswered" : "direct"
+                Self.logDial(winner: winner, address: address, networks: networks, order: addresses, since: clickedAt)
+                self.connect(record, via: address)
+            case .asTyped:
+                guard request.dialAsTyped() else { return }
+                Self.logDial(winner: vetoed ? "typed-other-key" : "typed", address: match.typed,
+                             networks: networks, order: addresses, since: clickedAt)
+            }
+        }
+        return true
+    }
+
+    /// Ends the probe still running for an earlier Connect, if any (its answer dials nothing; a relay session it won
+    /// is closed), and clears what an earlier typed Connect had to say.
+    private func cancelProbe() {
+        probeTask?.cancel()
+        probeTask = nil
+        probeGeneration += 1
+        probingRecord = nil
+        connectProblem = nil
     }
 
     /// "Connect over Direct Wireless": the Mac is listed nearby now (its tag verified against its key), so the link
@@ -502,14 +606,27 @@ final class HostDirectoryModel {
     /// answered by `probeTimeout`).
     nonisolated static func firstAnswering(_ addresses: [HostAddress], fingerprint: String,
                                            deviceName: String) async -> HostAddress? {
-        guard !addresses.isEmpty else { return nil }
+        let result = await probe(addresses, fingerprint: fingerprint, deviceName: deviceName, awaiting: nil)
+        if case .answered(let index) = result { return addresses[index] }
+        return nil
+    }
+
+    /// `firstAnswering`'s probe, by index. `awaiting` (a typed Connect's typed address, `AddressProbeRule.Awaited`):
+    /// the decision waits for its answer — within the Happy Eyeballs grace for a saved endpoint, for its proof for a
+    /// name — and its answer with another key ends the probe at once (`.vetoed`).
+    nonisolated static func probe(_ addresses: [HostAddress], fingerprint: String, deviceName: String,
+                                  awaiting: AddressProbeRule.Awaited?) async -> AddressProbeResult {
+        guard !addresses.isEmpty else { return .noneAnswered }
         let fp = HostRecordV1.canonicalFingerprint(fingerprint)
-        let index: Int? = await withCheckedContinuation { (done: CheckedContinuation<Int?, Never>) in
-            let race = AddressRace(count: addresses.count, grace: happyEyeballsGrace) { done.resume(returning: $0) }
+        return await withCheckedContinuation { (done: CheckedContinuation<AddressProbeResult, Never>) in
+            let race = AddressRace(count: addresses.count, grace: happyEyeballsGrace, awaiting: awaiting) {
+                done.resume(returning: $0)
+            }
             for (index, address) in addresses.enumerated() {
                 SignInClient.send(SignInRequest(op: .query, device: deviceName), host: address.host,
                                   port: address.port, pinnedFingerprint: fp, identity: nil,
                                   timeout: probeTimeout) { outcome in
+                    if index == awaiting?.index, outcome.hostKeyMismatch { return race.veto() }
                     // The handshake saw the record's key at this address.
                     let reached = !outcome.hostKeyMismatch
                         && outcome.hostFingerprint.map(HostRecordV1.canonicalFingerprint) == fp
@@ -518,7 +635,6 @@ final class HostDirectoryModel {
             }
             race.armDeadline(after: probeTimeout)
         }
-        return index.map { addresses[$0] }
     }
 
     /// Dials a directory host at one address, pinned to its key. An address with no pin here takes the directory's;
@@ -556,14 +672,8 @@ final class HostDirectoryModel {
 
     // MARK: Naming
 
-    static func kind(of host: String) -> HostAddress.Kind {
-        let h = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if h.hasSuffix(".ts.net") { return .magicDNS }
-        if h.hasPrefix("fd7a:115c:a1e0:") { return .tailscale }   // Tailscale's IPv6 range
-        let octets = h.split(separator: ".").compactMap { UInt8($0) }
-        if octets.count == 4, octets[0] == 100, (64 ... 127).contains(octets[1]) { return .tailscale } // 100.64/10
-        return .lan
-    }
+    /// MagicDNS (`*.ts.net`), Tailscale (100.64/10, its IPv6 range) or LAN (`HostAddress.Kind.inferred`).
+    static func kind(of host: String) -> HostAddress.Kind { .inferred(forHost: host) }
 
     /// "studio.local" → "studio", "studio.tailnet.ts.net" → "studio"; an IP address stays as it is.
     static func defaultName(for host: String) -> String { HostRecordV1.defaultName(for: host) }
@@ -592,35 +702,17 @@ enum DirectoryPathWinner: Sendable {
     }
 }
 
-/// Which of a saved Mac's addresses a Connect dials, from the answers so far (in dial order). Pure.
-enum AddressProbeRule {
-    enum Verdict: Equatable {
-        /// An address ahead of the first that answered may still answer, within its grace.
-        case wait
-        case dial(Int)
-        /// Every address failed.
-        case noneAnswered
-    }
-
-    /// `answers`: per address, nil while it hasn't answered, else whether it reached the record's key. The first
-    /// address that answered is dialed once every address ahead of it has failed, or once `graceOver` (the Happy
-    /// Eyeballs grace since the first answer ran out) whatever those still pending do.
-    static func verdict(_ answers: [Bool?], graceOver: Bool) -> Verdict {
-        guard let first = answers.firstIndex(where: { $0 == true }) else {
-            return answers.contains(where: { $0 == nil }) ? .wait : .noneAnswered
-        }
-        let aheadPending = answers[..<first].contains { $0 == nil }
-        return aheadPending && !graceOver ? .wait : .dial(first)
-    }
-
-    /// At the probe's deadline: an address still pending failed.
-    static func verdictAtDeadline(_ answers: [Bool?]) -> Verdict {
-        verdict(answers.map { $0 ?? false }, graceOver: true)
-    }
+/// What one Connect's probe found (`HostDirectoryModel.probe`).
+enum AddressProbeResult: Equatable, Sendable {
+    /// This address (by index, in dial order) answered with the record's key.
+    case answered(Int)
+    case noneAnswered
+    /// The awaited (typed) address answered with another key (`AddressRace.veto`).
+    case vetoed
 }
 
-/// One Connect's probe: answers as they come (any queue), decided once (`AddressProbeRule`), with the Happy Eyeballs
-/// grace armed at the first answer and a deadline.
+/// One Connect's probe: answers as they come (any queue), decided once (`AddressProbeRule`, DarkoSync), with the Happy
+/// Eyeballs grace armed at the first answer and a deadline.
 private final class AddressRace: @unchecked Sendable {
     private let lock = NSLock()
     private var answers: [Bool?]
@@ -628,12 +720,24 @@ private final class AddressRace: @unchecked Sendable {
     private var graceArmed = false
     private var decided = false
     private let grace: Double
-    private let finish: @Sendable (Int?) -> Void
+    private let awaiting: AddressProbeRule.Awaited?
+    private let finish: @Sendable (AddressProbeResult) -> Void
 
-    init(count: Int, grace: Double, finish: @escaping @Sendable (Int?) -> Void) {
+    init(count: Int, grace: Double, awaiting: AddressProbeRule.Awaited? = nil,
+         finish: @escaping @Sendable (AddressProbeResult) -> Void) {
         answers = Array(repeating: nil, count: count)
         self.grace = grace
+        self.awaiting = awaiting
         self.finish = finish
+    }
+
+    /// The awaited address answered with another key: decided at once, nothing dialed from the race.
+    func veto() {
+        lock.lock()
+        guard !decided else { return lock.unlock() }
+        decided = true
+        lock.unlock()
+        finish(.vetoed)
     }
 
     func answer(_ index: Int, reached: Bool) {
@@ -652,8 +756,8 @@ private final class AddressRace: @unchecked Sendable {
         lock.lock()
         guard !decided else { return lock.unlock() }
         change()
-        let verdict = atDeadline ? AddressProbeRule.verdictAtDeadline(answers)
-            : AddressProbeRule.verdict(answers, graceOver: graceOver)
+        let verdict = atDeadline ? AddressProbeRule.verdictAtDeadline(answers, awaiting: awaiting)
+            : AddressProbeRule.verdict(answers, graceOver: graceOver, awaiting: awaiting)
         var armGrace = false
         var finished = false
         var chosen: Int?
@@ -677,7 +781,7 @@ private final class AddressRace: @unchecked Sendable {
                 race.settle(atDeadline: false) { race.graceOver = true }
             }
         }
-        if finished { finish(chosen) }
+        if finished { finish(chosen.map(AddressProbeResult.answered) ?? .noneAnswered) }
     }
 
     private func schedule(after seconds: Double, _ work: @escaping @Sendable (AddressRace) -> Void) {
@@ -728,7 +832,7 @@ struct CloudHostsSection: View {
                         }
                     }
                 }
-                if let problem = model.problem {
+                if let problem = model.connectProblem ?? model.problem {
                     Label(problem, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
