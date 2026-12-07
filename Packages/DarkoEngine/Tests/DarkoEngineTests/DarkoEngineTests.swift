@@ -119,6 +119,12 @@ struct DarkoEngineTests {
             var chroma444Active: Bool { chroma444Asked.last ?? false }
             var ceilings: [Int?] = []
             func setBitrateCeiling(_ bitsPerSecond: Int?) { ceilings.append(bitsPerSecond) }
+            var caps: [Int?] = []
+            func setBitrateCap(_ bitsPerSecond: Int?) { caps.append(bitsPerSecond) }
+            var pendingStart: ((Bool) -> Void)?
+            func startAsync(width: Int, height: Int,
+                            onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void,
+                            completion: @escaping (_ started: Bool) -> Void) { pendingStart = completion }
         }
         let probe = Probe()
         let wrapped = BitrateCeilingEncoder(wrapping: probe, ceilingBitsPerSecond: 3_000_000)
@@ -129,6 +135,17 @@ struct DarkoEngineTests {
         wrapped.setBitrateCeiling(80_000_000)
         wrapped.setBitrateCeiling(nil)
         #expect(probe.ceilings == [80_000_000, nil], "Wave 7.4's base-bitrate ceiling reaches the encoder")
+
+        // Wave 7.4B: the replacement's start goes to the encoder's own async start (not the blocking `start`), and
+        // the wrapper settles at its answer: started, and Compressed mode's ceiling pushed, before the engine hears.
+        var answered: Bool?
+        wrapped.startAsync(width: 64, height: 64, onFrame: { _, _, _ in }, completion: { answered = $0 })
+        #expect(probe.pendingStart != nil && answered == nil, "forwarded, not started inline")
+        #expect(probe.caps.isEmpty, "the encoder is left alone until it answers")
+        wrapped.ceilingBitsPerSecond = 2_000_000 // a fidelity change meanwhile
+        #expect(probe.caps.isEmpty)
+        probe.pendingStart?(true)
+        #expect(answered == true && probe.caps == [2_000_000], "started, the ceiling pushed at the answer")
     }
 
     @Test func liveSwitch_hybridToStrictAndCompressed() async {

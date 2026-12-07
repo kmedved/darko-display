@@ -65,6 +65,19 @@ public final class BitrateCeilingEncoder: VideoRegionEncoder {
         return ok
     }
 
+    /// Glass Act Wave 7.4B: a generation skip's replacement starts without holding the engine's queue. The wrapped
+    /// encoder's answer settles this one's state (as `start` does) before the engine hears it; until then the
+    /// engine — and so this wrapper — leaves the encoder alone (a ceiling set meanwhile is pushed at the answer).
+    public func startAsync(width: Int, height: Int,
+                           onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void,
+                           completion: @escaping (_ started: Bool) -> Void) {
+        inner.startAsync(width: width, height: height, onFrame: onFrame) { [self] ok in
+            started = ok
+            if ok, ceilingBitsPerSecond != nil { push() }
+            completion(ok)
+        }
+    }
+
     public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
         inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
     }
