@@ -640,6 +640,23 @@ struct InputLeaseTests {
         #expect(gate.releaseAll() == [.scrollGestureEnd(momentum: true, x: 0, y: 0)])
         #expect(SyntheticRelease.scrollGestureEnd(momentum: true, x: 0, y: 0).b == 3 << 8, "momentum: ended")
 
+        // New fingers touch while the last flick's momentum still coasts; then that momentum ends. The fingers are
+        // still down: only they are left to end (each part apart, as the Host app keeps them).
+        (gate, _, token) = session()
+        #expect(phased(&gate, token, phase: 1, momentum: 0, at: ms(2)) == .allow) // began
+        #expect(phased(&gate, token, phase: 3, momentum: 0, at: ms(3)) == .allow) // ended
+        #expect(phased(&gate, token, phase: 0, momentum: 1, at: ms(4)) == .allow) // momentum began
+        #expect(phased(&gate, token, phase: 1, momentum: 0, at: ms(5)) == .allow) // new fingers, momentum coasting
+        #expect(phased(&gate, token, phase: 0, momentum: 3, at: ms(6)) == .allow) // the old momentum ends
+        #expect(gate.isHeldInputOverdue(nowUS: ms(5_000)), "the new fingers are still down")
+        #expect(gate.releaseAll() == [.scrollGestureEnd(momentum: false, x: 0, y: 0)])
+        // Both open at once: both end, the fingers first.
+        (gate, _, token) = session()
+        #expect(phased(&gate, token, phase: 0, momentum: 2, at: ms(2)) == .allow) // momentum coasting
+        #expect(phased(&gate, token, phase: 5, momentum: 0, at: ms(3)) == .allow) // fingers may begin
+        #expect(gate.releaseAll() == [.scrollGestureEnd(momentum: false, x: 0, y: 0),
+                                      .scrollGestureEnd(momentum: true, x: 0, y: 0)])
+
         // A gesture that ends (and its momentum too) on its own leaves nothing to end.
         (gate, _, token) = session()
         #expect(phased(&gate, token, phase: 1, momentum: 0, at: ms(2)) == .allow)

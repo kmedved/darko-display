@@ -324,10 +324,12 @@ public struct HostInputLeaseGate: Sendable {
     private var staged: DarkoInputStamp?
     private var buttons: [Int: Held] = [:]
     private var keys: [Int: Held] = [:]
-    /// A trackpad scroll gesture this session left open (kind 8: fingers down, or its momentum coasting), with the
-    /// token of the INPUT that opened it: a paused Viewer drops its end, so the Host ends it with the rest
-    /// (`release`). Nil when none is open.
-    private var scrollGesture: (token: UInt32, momentum: Bool)?
+    /// A trackpad scroll gesture this session left open (kind 8), its two parts apart as the Host app keeps them
+    /// (Glass Act's `ScrollGestureState`): the fingers down, and the momentum coasting — new fingers can touch while
+    /// the last flick's momentum still coasts, and that momentum's end mustn't close them. Each with the token of
+    /// the INPUT that opened it: a paused Viewer drops their ends, so the Host ends them with the rest (`release`).
+    private var scrollFingersToken: UInt32?
+    private var scrollMomentumToken: UInt32?
 
     /// `heartbeatMs` is clamped to the wire's range; a `generation` or `firstToken` of 0 becomes 1.
     public init(heartbeatMs: UInt16 = HostInputLeaseGate.defaultHeartbeatMs, generation: UInt16 = 1,
@@ -558,7 +560,9 @@ public struct HostInputLeaseGate: Sendable {
     /// Host that looks on one queue and acts on another (its engine queue, where echoes are handled in arrival order)
     /// asks this first and acts once what arrived before `nowUS` has been handled.
     public func isHeldInputOverdue(nowUS: UInt64) -> Bool {
-        guard !buttons.isEmpty || !keys.isEmpty || scrollGesture != nil else { return false }
+        guard !buttons.isEmpty || !keys.isEmpty || scrollFingersToken != nil || scrollMomentumToken != nil else {
+            return false
+        }
         let lastEcho = lastViewerEchoUS ?? 0
         return nowUS > lastEcho && nowUS - lastEcho > UInt64(heldInputMaxAgeMs) * 1000
     }
@@ -767,28 +771,32 @@ public struct HostInputLeaseGate: Sendable {
             keys[code] = nil
             out.append(.keyUp(keyCode: code))
         }
-        // An open scroll gesture ends where the pointer was, with no delta: the fingers' gesture cancelled, or its
-        // momentum ended (as the Host app ends one at the session's end).
-        if let gesture = scrollGesture, shouldRelease(gesture.token) {
-            scrollGesture = nil
-            out.append(.scrollGestureEnd(momentum: gesture.momentum, x: px, y: py))
+        // An open scroll gesture ends where the pointer was, with no delta, each part apart: the fingers' gesture
+        // cancelled, then the momentum ended (as the Host app ends one at the session's end).
+        if let token = scrollFingersToken, shouldRelease(token) {
+            scrollFingersToken = nil
+            out.append(.scrollGestureEnd(momentum: false, x: px, y: py))
+        }
+        if let token = scrollMomentumToken, shouldRelease(token) {
+            scrollMomentumToken = nil
+            out.append(.scrollGestureEnd(momentum: true, x: px, y: py))
         }
         return out
     }
 
-    /// A kind-8 INPUT's phases (`b`: phase, then momentum, a byte each): a gesture opens on its fingers (began,
-    /// changed, may begin, stationary) or momentum (began, changed) and closes when its last phase ends or cancels.
+    /// A kind-8 INPUT's phases (`b`: phase, then momentum, a byte each), each part apart: the fingers open on began,
+    /// changed, may begin or stationary and close on ended or cancelled; the momentum opens on began or changed and
+    /// closes on ended or cancelled; "none" leaves a part as it was.
     private mutating func noteScrollGesture(b: Int, token: UInt32) {
-        let phase = UInt8(truncatingIfNeeded: b), momentum = UInt8(truncatingIfNeeded: b >> 8)
-        switch (phase, momentum) {
-        case (1, _), (2, _), (5, _), (6, _):
-            scrollGesture = (scrollGesture?.token ?? token, false)
-        case (_, 1), (_, 2):
-            scrollGesture = (scrollGesture?.token ?? token, true)
-        case (3, 0), (4, 0), (_, 3), (_, 4):
-            scrollGesture = nil
-        default:
-            break
+        switch UInt8(truncatingIfNeeded: b) {
+        case 1, 2, 5, 6: scrollFingersToken = scrollFingersToken ?? token
+        case 3, 4: scrollFingersToken = nil
+        default: break
+        }
+        switch UInt8(truncatingIfNeeded: b >> 8) {
+        case 1, 2: scrollMomentumToken = scrollMomentumToken ?? token
+        case 3, 4: scrollMomentumToken = nil
+        default: break
         }
     }
 
