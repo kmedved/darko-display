@@ -1422,9 +1422,16 @@ final class SessionModel {
     func confirmKeyChange() {
         guard let conflict = pinConflict else { return }
         pinConflict = nil
-        try? knownHosts.forget(host: conflict.address.host, port: conflict.address.port)
-        try? knownHosts.remember(host: conflict.address.host, port: conflict.address.port,
-                                 fingerprint: conflict.record.fp)
+        // One write that replaces the address's key in every spelling (`remember`): never a forget, then a remember
+        // that could fail and leave no pin. Not saved: nothing is dialed.
+        do {
+            try knownHosts.remember(host: conflict.address.host, port: conflict.address.port,
+                                    fingerprint: conflict.record.fp)
+        } catch {
+            notice = .init(kind: .problem, title: "Couldn’t save the new key",
+                           text: "\(conflict.address.host): \(error.localizedDescription)")
+            return
+        }
         // A changed key: the Mac's saved password is never typed for it (saved again once checked).
         forgetMacPassword(fingerprint: conflict.localFingerprint)
         forgetMacPassword(fingerprint: conflict.record.fp)
