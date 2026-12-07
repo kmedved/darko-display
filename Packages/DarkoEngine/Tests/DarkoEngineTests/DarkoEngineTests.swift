@@ -132,6 +132,13 @@ struct DarkoEngineTests {
             var scale = 100
             func setMotionScale(_ percent: Int) { scale = percent }
             var motionScalePercent: Int { scale }
+            var reusable = false, parks = 0, restarts = 0
+            var canReuseSession: Bool { reusable }
+            func parkStream() { parks += 1 }
+            func restartStream(onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool {
+                restarts += 1
+                return reusable
+            }
         }
         let probe = Probe()
         let wrapped = BitrateCeilingEncoder(wrapping: probe, ceilingBitsPerSecond: 3_000_000)
@@ -166,6 +173,18 @@ struct DarkoEngineTests {
         #expect(probe.gapCaps == [70_000, nil], "the stamp-gap cap reaches the encoder")
         wrapped.setMotionScale(50)
         #expect(probe.scale == 50 && wrapped.motionScalePercent == 50, "the motion scale reaches the encoder")
+
+        // Wave 10B's session reuse: asked, parked and restarted through the wrapper (the protocol's defaults would
+        // never reuse); a restarted stream gets Compressed mode's ceiling from its first frame, as a started one does.
+        #expect(!wrapped.canReuseSession)
+        probe.reusable = true
+        #expect(wrapped.canReuseSession, "the encoder's answer")
+        wrapped.parkStream()
+        #expect(probe.parks == 1)
+        let capsBefore = probe.caps.count
+        #expect(wrapped.restartStream(onFrame: { _, _, _ in }))
+        #expect(probe.restarts == 1 && probe.caps.count == capsBefore + 1 && probe.caps.last == 2_000_000,
+                "restarted, the ceiling pushed")
     }
 
     @Test func liveSwitch_hybridToStrictAndCompressed() async {

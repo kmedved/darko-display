@@ -128,6 +128,22 @@ public final class BitrateCeilingEncoder: VideoRegionEncoder {
 
     public var motionScalePercent: Int { inner.motionScalePercent }
 
+    /// Glass Act Wave 10B, session reuse (`HostEngine.videoSessionReuse`): whether the wrapped encoder can keep its
+    /// session for the next region, and its park and restart (the protocol's defaults would never reuse one). A
+    /// restarted stream is a new stream to this wrapper too: the engine sets its cap again, and Compressed mode's
+    /// ceiling holds from its first frame, as after `start`.
+    public var canReuseSession: Bool { inner.canReuseSession }
+
+    public func parkStream() { inner.parkStream() }
+
+    public func restartStream(onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool {
+        let ok = inner.restartStream(onFrame: onFrame)
+        started = ok
+        requestedCap = nil
+        if ok, ceilingBitsPerSecond != nil { push() }
+        return ok
+    }
+
     public func stop() {
         started = false
         inner.stop()
