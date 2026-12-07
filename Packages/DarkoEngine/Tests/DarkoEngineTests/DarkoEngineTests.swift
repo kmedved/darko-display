@@ -125,6 +125,8 @@ struct DarkoEngineTests {
             func startAsync(width: Int, height: Int,
                             onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void,
                             completion: @escaping (_ started: Bool) -> Void) { pendingStart = completion }
+            var concurrent = true
+            var supportsConcurrentReplacement: Bool { concurrent }
         }
         let probe = Probe()
         let wrapped = BitrateCeilingEncoder(wrapping: probe, ceilingBitsPerSecond: 3_000_000)
@@ -146,6 +148,12 @@ struct DarkoEngineTests {
         #expect(probe.caps.isEmpty)
         probe.pendingStart?(true)
         #expect(answered == true && probe.caps == [2_000_000], "started, the ceiling pushed at the answer")
+
+        // Wave 7.4B: an encoder that can't run beside a replacement (Glass Act's AV1) says so through the wrapper,
+        // or the skip would start one and take the region's encoder from it.
+        #expect(wrapped.supportsConcurrentReplacement)
+        probe.concurrent = false
+        #expect(!wrapped.supportsConcurrentReplacement, "Glass Act's AV1 isn't replaced beside itself")
     }
 
     @Test func liveSwitch_hybridToStrictAndCompressed() async {

@@ -112,6 +112,11 @@ public final class BitrateCeilingEncoder: VideoRegionEncoder {
 
     public var maxPendingFrames: Int { inner.maxPendingFrames }
 
+    /// Glass Act Wave 7.4B: whether a generation skip may start a second encoder beside this one. Glass Act's AV1
+    /// can't (its start takes the process's one encoder over), and the protocol's default (yes) would let the skip
+    /// leave a Compressed-mode AV1 region without video.
+    public var supportsConcurrentReplacement: Bool { inner.supportsConcurrentReplacement }
+
     public func stop() {
         started = false
         inner.stop()
