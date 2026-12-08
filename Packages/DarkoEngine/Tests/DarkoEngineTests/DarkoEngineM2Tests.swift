@@ -10,7 +10,7 @@ import DarkoCore
 import DuoDerived
 import DarkoAudioWire
 import DarkoAudioHost
-import DarkoHostEngine
+@testable import DarkoHostEngine
 import DarkoViewerEngine
 
 // M2: feature negotiation, Auto-Unlock, All Screens on the bulk stream, per-window Aa, the input freshness lease, and
@@ -456,8 +456,9 @@ extension DarkoEngineTests {
         #expect(generationThree)
         #expect(rig.host.counters.inputGenerationsInvalidated == 2)
         #expect(rig.inputs.releasesAndInvalidations
-                    == ["invalidate", "release 3", "invalidate", "invalidate", "invalidate", "invalidate"],
-                "each accepted resync and each new generation drops the Host's queued input before its releases")
+                    == ["invalidate", "reply", "release 3", "invalidate", "reply", "invalidate", "invalidate", "reply",
+                        "invalidate"],
+                "each resync drops the Host's queued input before its reply and releases; each new generation too")
         #expect(rig.viewer.inputLeaseCounters.dropped >= 3 && rig.viewer.inputLeaseCounters.stamped >= 6)
         rig.end()
     }
@@ -513,14 +514,14 @@ extension DarkoEngineTests {
         // The way out recovers: the resync reaches the Host 880 ms after its token was issued (admission limit
         // 520 + 250 ms). A new generation and its lease, no ack. One lease of the new generation is no checkpoint;
         // the next finds nothing new to present, so the Viewer resyncs on generation 2 and opens on that resync's ack.
-        let drops = rig.inputs.releasesAndInvalidations.filter { $0 == "invalidate" }.count
+        let ordered = rig.inputs.releasesAndInvalidations.count
         rig.releaseViewerSends()
         let restarted = await waitUntil(rig.pair) {
             rig.host.counters.inputResyncsRestarted == 1 && rig.viewer.inputLeaseCounters.leasesReceived == 12
         }
         #expect(restarted)
-        #expect(rig.inputs.releasesAndInvalidations.filter { $0 == "invalidate" }.count == drops + 1,
-                "Sol: the restarted resync's new generation drops the Host's queued input too")
+        #expect(Array(rig.inputs.releasesAndInvalidations.dropFirst(ordered)) == ["invalidate", "reply"],
+                "Sol: the restarted resync drops the Host's queued input before its reply goes out")
         #expect(!rig.viewer.inputLeaseOpen && resumedOn.count == 1 && rig.viewer.inputLeaseCounters.resyncsSent == 2)
         rig.heartbeat()
         let resumed = await waitUntil(rig.pair) { resumedOn.count == 2 }
@@ -673,7 +674,7 @@ extension DarkoEngineTests {
                                          M2Input(kind: 6, x: 53, y: 0, a: 0, b: 0, synthetic: true)],
                 "exactly one mouse-up at the last accepted pointer and one Escape up")
         #expect(rig.host.counters.heldInputDeadlinesExpired == 1 && rig.host.counters.inputGenerationsInvalidated == 1)
-        #expect(rig.inputs.releasesAndInvalidations == ["invalidate", "invalidate", "release 3", "release 6"],
+        #expect(rig.inputs.releasesAndInvalidations == ["invalidate", "reply", "invalidate", "release 3", "release 6"],
                 "the opening resync's drop; at the expiry the old generation's queued input first, then the releases")
         #expect(rig.host.inputLeaseStatus?.generation == 2)
         #expect(rig.host.inputLeaseStatus?.heldButtons == [] && rig.host.inputLeaseStatus?.heldKeys == [])
@@ -1191,6 +1192,7 @@ private final class M2Rig {
                                                      synthetic: true))
                            },
                            invalidateQueuedInput: { inputs.noteQueuedInputInvalidated() }) { _ in }
+            host.resyncReplySentForTests = { inputs.noteResyncReplySent() }
             return initial
         }
         viewer.attach(engine: pair.viewer, queue: queue)
@@ -1307,9 +1309,14 @@ private final class M2InputLog: Sendable {
         order.withLock { $0.append("invalidate") }
     }
 
+    /// A resync's reply (lease, ack) went to the engine (`resyncReplySentForTests`).
+    func noteResyncReplySent() {
+        order.withLock { $0.append("reply") }
+    }
+
     var real: [M2Input] { log.withLock { $0.filter { !$0.synthetic } } }
     var synthetic: [M2Input] { log.withLock { $0.filter(\.synthetic) } }
-    /// "release <kind>" and "invalidate", in order.
+    /// "release <kind>", "invalidate" and "reply" (a resync's), in order.
     var releasesAndInvalidations: [String] { order.withLock { $0 } }
 }
 

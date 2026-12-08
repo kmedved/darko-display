@@ -498,6 +498,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var leaseTimer: (any DispatchSourceTimer)?
     private var injectRelease: SyntheticReleaseInjector?
     private var invalidateQueued: QueuedInputInvalidator?
+    /// Tests: called on the engine queue right after a resync's reply (its lease, and its ack) was handed to the
+    /// engine, under the lease lock.
+    var resyncReplySentForTests: (@Sendable () -> Void)?
 
     // MARK: Main actor
 
@@ -1313,21 +1316,24 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             l.gate = gate
             l.engineReady = ready
             if outcome.isAccepted { l.logsFirstAdmission = true }
+            // Accepted (the Viewer holds nothing) or restarted (a new generation): the input the Host queued and
+            // hasn't posted yet is dropped before the reply goes out, and before the releases. The transport and the
+            // Host's injector run on separate queues: an old click must not post after the Viewer has been answered
+            // (Wave 10B review, Sol).
+            switch outcome {
+            case .accepted, .restarted: invalidateQueued?()
+            case .ignored: break
+            }
             guard ready, let lease = outcome.lease else { return (outcome, gate, false) }
             Self.send(lease, engine: engine)
             if let ack = outcome.ack {
                 let message = DarkoExtMessage.inputResyncAck(ack)
                 engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload())
             }
+            resyncReplySentForTests?()
             return (outcome, gate, true)
         }
         guard let (outcome, gate, sent) = answered else { return }
-        // Accepted (the Viewer holds nothing: what this session held goes) or restarted (a new generation): the
-        // input the Host queued and hasn't posted yet is dropped first (Wave 10B review, Sol), then the releases.
-        switch outcome {
-        case .accepted, .restarted: invalidateQueued?()
-        case .ignored: break
-        }
         inject(outcome.syntheticReleases, engine: engine)
         let age = gate.diagnostics.lastResyncTokenAgeUS.map { "token \($0 / 1000) ms old" } ?? "token unknown"
         shared.withLockUnchecked { s in
