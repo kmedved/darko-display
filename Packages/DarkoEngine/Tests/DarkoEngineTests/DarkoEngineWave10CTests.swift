@@ -9,7 +9,7 @@ import GlassActWire
 import DarkoCore
 import DarkoAudioHost
 import DarkoHostEngine
-import DarkoViewerEngine
+@testable import DarkoViewerEngine
 
 // Wave 10C: the input lease off the main actor (each lease taken in and echoed on the controller's queue at its
 // arrival, while main is alive), no blackout at the first lease or at a pure capture-scale change, and the
@@ -235,6 +235,43 @@ extension DarkoEngineTests {
     /// Fable: a Viewer from before `.leaseAcrossRescale` (Build 9d, an iOS build from before it) has no grid check and
     /// would send coordinates mapped in the old picture under a kept generation. With it, a pure capture-scale rebuild
     /// starts a new generation, as every rebuild did before Wave 10C.
+    /// Live (R7, Studio ↔ Air, 2026-12-07): the Viewer crashed after ~2 minutes, a stack overflow on the controller's
+    /// queue in `leaseArrivedOnQueue`. The lease clock, a bare closure as a lock's state, was re-abstracted by every
+    /// `withLock`, each read one thunk deeper than the last. Boxed, 25,000 reads (~25 minutes of leases and
+    /// housekeeping) on a thread with a dispatch queue's 512 KB stack stay as cheap as the first.
+    @MainActor @Test func w10c_theLeaseClockReadsAtConstantDepth() {
+        let session = DarkoViewerSession()
+        session.leaseClock = { 7 }
+        final class Result: @unchecked Sendable {
+            var last: UInt64 = 0
+            var firstNS: UInt64 = 0, lastNS: UInt64 = 0
+        }
+        let result = Result()
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            let reads = 25_000, window = 1_000
+            var t = DispatchTime.now().uptimeNanoseconds
+            for i in 0..<reads {
+                result.last = session.leaseNowUS()
+                if i == window - 1 {
+                    result.firstNS = DispatchTime.now().uptimeNanoseconds - t
+                } else if i == reads - window - 1 {
+                    t = DispatchTime.now().uptimeNanoseconds
+                }
+            }
+            result.lastNS = DispatchTime.now().uptimeNanoseconds - t
+            done.signal()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        #expect(done.wait(timeout: .now() + 30) == .success, "25,000 reads finish")
+        #expect(result.last == 7, "the clock set on main is the one read")
+        #expect(result.lastNS < max(20 * result.firstNS, 5_000_000), "the last thousand reads cost what the first did")
+        // Setting it again still reads through, at the same cost.
+        session.leaseClock = { 9 }
+        #expect(session.leaseNowUS() == 9 && session.leaseClock() == 9)
+    }
+
     /// Sol: the lease across a rescale is offered by default on macOS only; an iOS Viewer (mappers that take a new
     /// grid asynchronously, input without a `gridEpoch`) is a Viewer without the feature (below).
     @Test func w10c_onlyAMacViewerOffersTheLeaseAcrossARescale() {

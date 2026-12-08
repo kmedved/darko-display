@@ -137,12 +137,19 @@ public final class DarkoViewerSession {
     /// The clock the input lease reads (monotonic µs), on main and on the controller's queue (a lease's arrival,
     /// main's liveness). Tests drive it.
     public var leaseClock: @Sendable () -> UInt64 {
-        get { clock.withLock { $0 } }
-        set { clock.withLock { $0 = newValue } }
+        get { clock.withLock { $0.read } }
+        set { clock.withLock { $0.read = newValue } }
     }
-    private nonisolated let clock = OSAllocatedUnfairLock<@Sendable () -> UInt64>(initialState: { MonotonicClock.nowUS })
+    /// The clock boxed in a struct. A bare function type as the lock's state was re-abstracted by every `withLock`
+    /// (its `inout` writeback wrapped the stored closure in one more thunk on each read), so each read went one call
+    /// deeper: after ~100 s of leases (8 a second) and housekeeping (10), a read overflowed the controller queue's
+    /// stack (live, Studio ↔ Air R7, 2026-12-07). A struct's stored closure keeps its own representation.
+    private struct LeaseClock: Sendable {
+        var read: @Sendable () -> UInt64
+    }
+    private nonisolated let clock = OSAllocatedUnfairLock(initialState: LeaseClock(read: { MonotonicClock.nowUS }))
     /// `leaseClock`, from any thread.
-    private nonisolated func leaseNowUS() -> UInt64 { clock.withLock { $0 }() }
+    nonisolated func leaseNowUS() -> UInt64 { clock.withLock { $0.read }() }
 
     private var mode: FidelityMode
     private var params: CompressedParams
