@@ -449,13 +449,16 @@ public struct HostInputLeaseGate: Sendable {
         case DarkoInputKind.move:
             lastPointer = (x, y)
         case DarkoInputKind.buttonDown:
-            guard buttons[b] != nil || buttons.count < Self.maxHeldButtons else {
+            let button = Self.button(b)
+            guard buttons[button] != nil || buttons.count < Self.maxHeldButtons else {
                 return .drop(.tooManyHeld, syntheticReleases: [])
             }
             lastPointer = (x, y)
-            buttons[b] = Held(token: buttons[b]?.token ?? stamp.token, clicks: max(1, a))
+            buttons[button] = Held(token: buttons[button]?.token ?? stamp.token, clicks: max(1, a))
         case DarkoInputKind.buttonUp:
-            guard buttons.removeValue(forKey: b) != nil else { return .drop(.orphanRelease, syntheticReleases: []) }
+            guard buttons.removeValue(forKey: Self.button(b)) != nil else {
+                return .drop(.orphanRelease, syntheticReleases: [])
+            }
             lastPointer = (x, y)
         case DarkoInputKind.keyDown:
             if keys[x] == nil {
@@ -565,6 +568,13 @@ public struct HostInputLeaseGate: Sendable {
         }
         let lastEcho = lastViewerEchoUS ?? 0
         return nowUS > lastEcho && nowUS - lastEcho > UInt64(heldInputMaxAgeMs) * 1000
+    }
+
+    /// The button an INPUT's `b` is held as: 1 right, 2 other, anything else left, as the Host posts it (Glass Act's
+    /// `HostInputInjector.button`), so a synthetic release names the button the press pressed and the Host, which
+    /// posts a release only for a button it holds (0–2), lets go of it (Wave 10B review, Sol).
+    public static func button(_ b: Int) -> Int {
+        b == 1 ? 1 : b == 2 ? 2 : 0
     }
 
     /// Lets go of every button and key this session still has down (buttons first, at the last accepted pointer;

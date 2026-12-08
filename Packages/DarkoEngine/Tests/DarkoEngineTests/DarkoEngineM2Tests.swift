@@ -455,8 +455,9 @@ extension DarkoEngineTests {
         let generationThree = await waitUntil(rig.pair) { rig.host.inputLeaseStatus?.generation == 3 }
         #expect(generationThree)
         #expect(rig.host.counters.inputGenerationsInvalidated == 2)
-        #expect(rig.inputs.releasesAndInvalidations == ["release 3", "invalidate", "invalidate"],
-                "each new generation drops the Host's queued input (Wave 10B); a refused input's release doesn't")
+        #expect(rig.inputs.releasesAndInvalidations
+                    == ["invalidate", "release 3", "invalidate", "invalidate", "invalidate", "invalidate"],
+                "each accepted resync and each new generation drops the Host's queued input before its releases")
         #expect(rig.viewer.inputLeaseCounters.dropped >= 3 && rig.viewer.inputLeaseCounters.stamped >= 6)
         rig.end()
     }
@@ -512,11 +513,14 @@ extension DarkoEngineTests {
         // The way out recovers: the resync reaches the Host 880 ms after its token was issued (admission limit
         // 520 + 250 ms). A new generation and its lease, no ack. One lease of the new generation is no checkpoint;
         // the next finds nothing new to present, so the Viewer resyncs on generation 2 and opens on that resync's ack.
+        let drops = rig.inputs.releasesAndInvalidations.filter { $0 == "invalidate" }.count
         rig.releaseViewerSends()
         let restarted = await waitUntil(rig.pair) {
             rig.host.counters.inputResyncsRestarted == 1 && rig.viewer.inputLeaseCounters.leasesReceived == 12
         }
         #expect(restarted)
+        #expect(rig.inputs.releasesAndInvalidations.filter { $0 == "invalidate" }.count == drops + 1,
+                "Sol: the restarted resync's new generation drops the Host's queued input too")
         #expect(!rig.viewer.inputLeaseOpen && resumedOn.count == 1 && rig.viewer.inputLeaseCounters.resyncsSent == 2)
         rig.heartbeat()
         let resumed = await waitUntil(rig.pair) { resumedOn.count == 2 }
@@ -669,8 +673,8 @@ extension DarkoEngineTests {
                                          M2Input(kind: 6, x: 53, y: 0, a: 0, b: 0, synthetic: true)],
                 "exactly one mouse-up at the last accepted pointer and one Escape up")
         #expect(rig.host.counters.heldInputDeadlinesExpired == 1 && rig.host.counters.inputGenerationsInvalidated == 1)
-        #expect(rig.inputs.releasesAndInvalidations == ["invalidate", "release 3", "release 6"],
-                "the Host's queued input of the old generation dropped first, then the releases (Wave 10B)")
+        #expect(rig.inputs.releasesAndInvalidations == ["invalidate", "invalidate", "release 3", "release 6"],
+                "the opening resync's drop; at the expiry the old generation's queued input first, then the releases")
         #expect(rig.host.inputLeaseStatus?.generation == 2)
         #expect(rig.host.inputLeaseStatus?.heldButtons == [] && rig.host.inputLeaseStatus?.heldKeys == [])
 

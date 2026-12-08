@@ -1322,6 +1322,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             return (outcome, gate, true)
         }
         guard let (outcome, gate, sent) = answered else { return }
+        // Accepted (the Viewer holds nothing: what this session held goes) or restarted (a new generation): the
+        // input the Host queued and hasn't posted yet is dropped first (Wave 10B review, Sol), then the releases.
+        switch outcome {
+        case .accepted, .restarted: invalidateQueued?()
+        case .ignored: break
+        }
         inject(outcome.syntheticReleases, engine: engine)
         let age = gate.diagnostics.lastResyncTokenAgeUS.map { "token \($0 / 1000) ms old" } ?? "token unknown"
         shared.withLockUnchecked { s in
@@ -1523,6 +1529,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
         guard let done else { return }
         shared.withLockUnchecked { $0.counters.inputGenerationsKeptAcrossRescale += 1 }
+        // The wire lease stays open, but input the Host queued in the old grid and hasn't posted yet is dropped
+        // before the releases (Wave 10B review, Sol).
+        invalidateQueued?()
         inject(done.releases, engine: engine)
         say("darko: input generation \(done.generation) kept across a capture-scale change (\(reason))")
     }

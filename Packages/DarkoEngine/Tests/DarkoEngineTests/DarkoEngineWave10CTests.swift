@@ -200,12 +200,15 @@ extension DarkoEngineTests {
         try #require(held)
         let generation = try #require(rig.host.inputLeaseStatus?.generation)
         let invalidated = rig.host.counters.inputGenerationsInvalidated
+        let ordered = rig.inputs.releasesAndInvalidations.count
 
         // The Viewer's RESIZE at scale reaches the Host's engine; the Host rebuilds at half the size.
         rig.resizeRequested(mode: GeometryMode.scale, width: 64, height: 64)
         rig.rebuild(width: 128, height: 128)
         let status = try #require(rig.host.inputLeaseStatus)
         #expect(status.generation == generation && !status.awaitingResync, "the generation stands")
+        #expect(Array(rig.inputs.releasesAndInvalidations.dropFirst(ordered)) == ["invalidate", "release 3"],
+                "Sol: the old grid's input the Host queued and hasn't posted is dropped first, then the release")
         #expect(rig.host.counters.inputGenerationsKeptAcrossRescale == 1)
         #expect(rig.host.counters.inputGenerationsInvalidated == invalidated)
         #expect(rig.inputs.synthetic == [W10Input(kind: 3, x: 127, y: 50, a: 1, b: 0)],
@@ -563,7 +566,8 @@ private final class W10Rig {
         host.configure(engine: engine, darkoStream: stream,
                        injectSyntheticRelease: { kind, x, y, a, b in
                            inputs.appendSynthetic(W10Input(kind: Int(kind), x: Int(x), y: Int(y), a: Int(a), b: Int(b)))
-                       }) { _ in }
+                       },
+                       invalidateQueuedInput: { inputs.noteQueuedInputInvalidated() }) { _ in }
     }
 
     /// The engine queue's own `ViewerEngine.gridEpoch`: the grid the Viewer's engine has now.
@@ -672,12 +676,22 @@ private struct W10Input: Equatable, Sendable {
 
 /// What reached the Mac (engine queue): the engine's own input, and the session's synthetic releases.
 private final class W10InputLog: Sendable {
-    private let log = OSAllocatedUnfairLock<(real: [W10Input], synthetic: [W10Input])>(initialState: ([], []))
+    private let log = OSAllocatedUnfairLock<(real: [W10Input], synthetic: [W10Input], order: [String])>(
+        initialState: ([], [], []))
 
     func append(_ input: W10Input) { log.withLock { $0.real.append(input) } }
-    func appendSynthetic(_ input: W10Input) { log.withLock { $0.synthetic.append(input) } }
+    func appendSynthetic(_ input: W10Input) {
+        log.withLock {
+            $0.synthetic.append(input)
+            $0.order.append("release \(input.kind)")
+        }
+    }
+    /// The session told the Host to drop the input it queued (`invalidateQueuedInput`).
+    func noteQueuedInputInvalidated() { log.withLock { $0.order.append("invalidate") } }
     var real: [W10Input] { log.withLock { $0.real } }
     var synthetic: [W10Input] { log.withLock { $0.synthetic } }
+    /// "release <kind>" and "invalidate", in order.
+    var releasesAndInvalidations: [String] { log.withLock { $0.order } }
 }
 
 private final class W10Lines: Sendable {

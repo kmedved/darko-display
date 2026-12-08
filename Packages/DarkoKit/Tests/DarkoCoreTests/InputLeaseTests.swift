@@ -882,6 +882,29 @@ struct InputLeaseTests {
         #expect(!gate.isLeaseFresh(generation: 2, token: next.token, nowUS: t0 + 3000), "awaiting resync")
     }
 
+    /// Sol: a button number outside 0–2 is held as the left button, as the Host posts it, so the release the lease
+    /// makes for it names a button the Host holds and lets go of; its own up, under any number the Host reads as left,
+    /// matches the press.
+    @Test func anOutOfRangeButtonIsHeldAsTheLeftButton() throws {
+        var gate = HostInputLeaseGate(heartbeatMs: 125)
+        let t0 = ms(0)
+        let first = gate.issueLease(nowUS: t0)
+        let accepted = gate.acceptResync(DarkoInputResync(generation: 1, token: first.token, surfacePresentedSeq: 1),
+                                         nowUS: t0)
+        let l = try #require(accepted.lease)
+        gate.stageStamp(DarkoInputStamp(generation: 1, token: l.token))
+        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 5, y: 6, a: 1, b: 7, nowUS: t0 + 10) == .allow)
+        #expect(gate.heldButtons == [0], "held as the left button the Host pressed")
+        #expect(gate.releaseAll() == [SyntheticRelease.buttonUp(button: 0, x: 5, y: 6, clicks: 1)])
+        gate.stageStamp(DarkoInputStamp(generation: 1, token: l.token))
+        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 5, y: 6, a: 1, b: -3, nowUS: t0 + 20) == .allow)
+        gate.stageStamp(DarkoInputStamp(generation: 1, token: l.token, isRelease: true))
+        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonUp, x: 5, y: 6, a: 1, b: 9, nowUS: t0 + 30) == .allow,
+                "its up under another out-of-range number is the left button's")
+        #expect(gate.heldButtons.isEmpty)
+        #expect([0, 1, 2, 3, -1, 255].map(HostInputLeaseGate.button) == [0, 1, 2, 0, 0, 0])
+    }
+
     /// A Host whose engine queue handles what arrived later than it arrived (a slow encode tick): the watchdog's look
     /// is read-only, an echo judged at an earlier arrival never moves the last echo back, a resync is judged at its
     /// arrival and answered with a lease issued when it is sent, and a press admitted at receipt may still be made
