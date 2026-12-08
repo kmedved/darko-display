@@ -28,6 +28,14 @@
 // (`recordGlassToGlass`: the sound's lip-sync and the delay readout keep working in Picture in Picture); the software
 // keyboard's typing goes through the band's keyboard when the window hands it one (`onSoftwareKey`: a latched ⌘ then
 // "c" typed is ⌘C), instead of straight to the Mac.
+// Wave 11.5: the Mac's GPU-composite present path (Glass Act Waves 10C-2 and 11), through Glass Act's `PresentLoop` as its
+// iPad canvas does: the presenter is made with `gpuComposite: engine.gpuCompositeRequested` (the three-surface ring, all
+// made ahead with the handshake's prepared surfaces; `RuntimeToggle.viewerZeroCopyGPUComposite` stays opt-in on iOS), and
+// with it the engine's queue doesn't wait for the Metal pass: the frame lands on main when it completes, one present at
+// a time, a replaced presenter's pass landing nowhere, `first_picture` taken as the frame lands and the pass's GPU time
+// recorded. Picture in Picture's tee moved to the engine's queue with the frame's landing (`PiPQueueBox.landed`): before
+// the layer hears of it and before any later present, for the current presenter only, while the tee is on there; the
+// pump waits out a display-link present still landing; stopping drops a present in flight from the layer and the tee.
 import AVFoundation
 import DarkoCore
 import DuoDerived
@@ -38,16 +46,18 @@ import IOSurface
 import UIKit
 
 /// §5 present path, and the picture's touch, pointer and keyboard input. Each display-link tick starts at most one
-/// blit on the engine's queue (`SurfacePresenter`); the main thread only flips the content layer when it lands.
+/// present on the engine's queue (`SurfacePresenter`, through `PresentLoop`); the main thread only flips the content
+/// layer when it lands.
 final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private let controller: ViewerController
     /// Where input goes: the session's gate (closed while locked, away or rejoining).
     private let sink: any InputSink
     let touch: DirectTouchEngine
     private var grid: TileGrid
+    /// Blit state, engine-queue confined; replaced (never mutated) on main.
     private var presenter: SurfacePresenter
-    private var presenterGeneration = 0
-    private var blitInFlight = false
+    /// One present at a time; a present for a replaced presenter, or after `stopPresenting`, lands nowhere.
+    private var presents = PresentLoop()
     private var link: CADisplayLink?
 
     private let contentLayer = CALayer()
@@ -58,7 +68,6 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// The engine queue's side of Picture in Picture: the presenter shared with the pump, the feeder, the last surface.
     private let pipBox: PiPQueueBox
     private var feeder: PiPFrameFeeder?
-    private var pipTee = false
     private var pump: DispatchSourceTimer?
     private var pumpFPS = 0
     private var pipSprites = PiPCursorSprites()
@@ -144,9 +153,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         self.sink = sink
         self.touch = touch
         self.grid = grid
-        // The flip pair made during the handshake (Glass Act Wave 8.3, `fastColdConnect`) when it's for this grid;
-        // asking also lets go of one made for another size.
-        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid))
+        // The surfaces made during the handshake (Glass Act Wave 8.3, `fastColdConnect`) when they're for this grid:
+        // the GPU composite's whole ring when the session asked for it (Wave 11). Asking also lets go of a set made for
+        // another size.
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid),
+                                     gpuComposite: controller.engine.gpuCompositeRequested)
         pipBox = PiPQueueBox(presenter: presenter, generation: 0)
         super.init(frame: .zero)
         backgroundColor = .black
@@ -202,11 +213,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Presenting
 
+    /// In-session resize (§4.10): a new presenter for the new grid. A present still running for the old one (a GPU
+    /// pass: it holds its presenter until it completes) lands, freeing the next, but reaches neither the layer nor
+    /// Picture in Picture.
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
-        presenterGeneration += 1
-        let box = pipBox, newPresenter = presenter, generation = presenterGeneration
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid),
+                                     gpuComposite: controller.engine.gpuCompositeRequested)
+        presents.supersede()
+        let box = pipBox, newPresenter = presenter, generation = presents.generation
         controller.queue.async {
             box.presenter = newPresenter
             box.generation = generation
@@ -226,10 +241,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         self.link = link
     }
 
+    /// The canvas is going (`dismantleUIView`, after Picture in Picture let go of it): no more presents, and one still
+    /// running (a GPU pass) lands nowhere — not on the layer, not in Picture in Picture's feeder.
     func stopPresenting() {
         link?.invalidate()
         link = nil
         setPiPPump(false, fps: 0)
+        presents.supersede()
+        let box = pipBox, generation = presents.generation
+        controller.queue.async { box.generation = generation }
     }
 
     /// The app lock is up: no new frames reach the screen (and no blits run) until it opens. The link also rests while
@@ -244,37 +264,39 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     @objc private func present() {
         let engine = controller.engine
         // Nothing new and nothing owed: no queue hop at all while the picture is idle (Carbon B.6). Never while the
-        // pump blits: one presenter, one drain of its dirty tiles at a time.
-        guard pump == nil, !blitInFlight, !paused, presenter.wantsBlit(from: engine) else { return }
-        blitInFlight = true
+        // pump blits: one presenter, one drain of its dirty tiles at a time. One present at a time: with the GPU
+        // composite the next waits for the last one's pass to land.
+        guard pump == nil, !presents.inFlight, !paused, presenter.wantsBlit(from: engine),
+              let generation = presents.begin() else { return }
         let presenter = self.presenter
-        let generation = presenterGeneration
         let controller = self.controller
-        let box = pipBox, tee = pipTee
+        let box = pipBox
         controller.queue.async { [weak self] in
-            let frame = presenter.blit(from: engine)
-            if let frame { box.landed(frame.surface, tee: tee) }
-            let first = frame == nil ? nil : controller.takeFirstPicture()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.blitLanded(frame, generation: generation)
-                    if let first { controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
-                }
-            }
+            // The frame reaches Picture in Picture's tee on this queue as it lands — in this turn without the GPU
+            // composite, when its pass completes with it — before main hears of it, so in the layer's order.
+            box.linkPresentStarted()
+            PresentLoop.run(presenter, engine: engine, controller: controller, queued: { frame in
+                box.landed(frame?.surface, generation: generation)
+            }, landed: { frame, first in
+                self?.blitLanded(frame, generation: generation, first: first)
+            })
         }
     }
 
-    private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int) {
-        blitInFlight = false
-        guard generation == presenterGeneration, let frame else { return }
+    /// Main thread: flip to a finished surface. `first`: the session's first-picture milestones, if this frame may be
+    /// it (logged once, as the first such frame reaches the layer).
+    private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int, first: SessionMilestones?) {
+        guard presents.land(generation: generation), let frame else { return }
         if let slide = pendingSlide {
             pendingSlide = nil
             if CACurrentMediaTime() - slide.at < Self.slideWindow { addSlide(dx: slide.dx, dy: slide.dy) }
         }
         contentLayer.contents = frame.surface
+        if let first { controller.landFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
-                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0)
+                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0,
+                                 gpuUS: frame.gpuUS)
         if !frame.captureTimestampsUS.isEmpty {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
         }
@@ -282,9 +304,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Picture in Picture (M3 blueprint §2.1)
 
-    /// Tee each blit's surface into the feeder (offered, the display link running).
+    /// Tee each landed frame's surface into the feeder (offered, the display link running). Set on the engine's queue,
+    /// where the frames land: a present sent after this is teed (or not) as it says, and one landing after it too.
     func setPiPTee(_ on: Bool) {
-        pipTee = on
+        let box = pipBox
+        controller.queue.async { box.tee = on }
     }
 
     /// Blit on a timer of the feeder's own, on the engine's queue, with the display link's presenter (its
@@ -320,7 +344,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func pumpLanded(_ surface: IOSurface, generation: Int) {
-        guard generation == presenterGeneration, !blitInFlight else { return }
+        guard generation == presents.generation, !presents.inFlight else { return }
         contentLayer.contents = surface
     }
 
@@ -1064,13 +1088,22 @@ extension CanvasView: PiPCanvas {
 }
 
 /// Picture in Picture's state on the engine's queue (`controller.queue`), and only there: the presenter the display
-/// link and the pump share, its generation, the feeder, whether feeding is allowed, and the last surface blitted.
+/// link and the pump share, its generation, the feeder, whether feeding is allowed, whether the display link's frames are
+/// teed, and the last surface presented.
 final class PiPQueueBox: @unchecked Sendable {
     var presenter: SurfacePresenter
+    /// The canvas's `PresentLoop.generation` (a new presenter, or the canvas stopped): a display-link present started
+    /// for an older one lands nowhere here.
     var generation: Int
     var feeder: PiPFrameFeeder?
     var feedAllowed = true
+    /// Tee the display link's frames into the feeder (`CanvasView.setPiPTee`).
+    var tee = false
     var lastSurface: IOSurface?
+    /// Display-link presents started on this queue and not landed here yet: with the GPU composite a present's frame
+    /// lands in a later queue turn, when its pass completes. The pump presents nothing meanwhile, so it never writes a
+    /// surface before the landing's tee has read it, nor tees a newer frame ahead of it.
+    private(set) var linkPresents = 0
     /// The pump blitted since it started (its last frame goes back to the picture).
     private var pumped = false
     /// The pump's first tick pushes the current picture even when nothing changed.
@@ -1081,8 +1114,17 @@ final class PiPQueueBox: @unchecked Sendable {
         self.generation = generation
     }
 
-    /// A display-link blit landed (teed while offered).
-    func landed(_ surface: IOSurface, tee: Bool) {
+    /// A display-link present starts (`PresentLoop.run` follows in the same queue turn).
+    func linkPresentStarted() {
+        linkPresents += 1
+    }
+
+    /// A display-link present landed: its frame's surface, or nil (nothing to show, or a GPU pass that failed). In
+    /// landing order, before the layer hears of it. The current presenter's frame is the last surface, teed while
+    /// offered; an older presenter's (a pass that outlived a reconfigure or `stopPresenting`) goes nowhere.
+    func landed(_ surface: IOSurface?, generation: Int) {
+        linkPresents = max(0, linkPresents - 1)
+        guard let surface, generation == self.generation else { return }
         lastSurface = surface
         if tee, feedAllowed { feeder?.push(surface) }
     }
@@ -1124,6 +1166,8 @@ final class PiPQueueBox: @unchecked Sendable {
     }
 
     func pumpTick(engine: ViewerEngine, presented: ([UInt64], UInt64) -> Void = { _, _ in }) {
+        // A display-link present still landing (a GPU pass begun as the pump started): this tick waits for it.
+        guard linkPresents == 0 else { return }
         if presenter.wantsBlit(from: engine), let frame = presenter.blit(from: engine) {
             lastSurface = frame.surface
             pumped = true

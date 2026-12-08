@@ -1,9 +1,12 @@
 // darko-display (MIT). Picture in Picture's frame path (M3 blueprint §2.1). The canvas's composited IOSurface (BGRA,
-// sRGB) is copied into a pool buffer of the feeder's own — the presenter's two surfaces are reused by its next blit —
-// the Mac's cursor is blended in, and the copy goes to the PiP layer's video renderer as a sample buffer shown at once.
+// sRGB) is copied into a pool buffer of the feeder's own — the presenter's surfaces (two, or the GPU composite's ring of
+// three) are reused by its later presents — the Mac's cursor is blended in, and the copy goes to the PiP layer's video
+// renderer as a sample buffer shown at once.
 //
 // Threads: `push`, `reset` and the conversion state belong to the canvas's engine queue (`controller.queue`), the
-// queue that blits, so a surface is read in the same queue turn that produced it. The gate (App Lock, the lease
+// queue that presents, so a surface is read before any later present writes it: in the queue turn that produced it, or
+// with the GPU composite (Wave 11.5) in the turn its pass's landing takes, ahead of the next present
+// (`PiPQueueBox.landed`). The gate (App Lock, the lease
 // deadline), the cursor and the cadence are behind `lock` and written on main. A push checks the gate before it
 // reads the surface and again, under the lock, as it enqueues; `flushAndRemoveImage()` flushes under the same lock,
 // so a frame copied while App Lock locked can never land after the flush that erased the PiP window. Its `async` form
@@ -248,7 +251,7 @@ final class PiPFrameFeeder: @unchecked Sendable {
         lastPushAt = nil
     }
 
-    /// One composited frame (`SurfacePresenter.Frame.surface`), in the queue turn that blitted it.
+    /// One composited frame (`SurfacePresenter.Frame.surface`), on the engine queue as it lands, before any later present.
     @discardableResult
     func push(_ surface: IOSurface) -> PiPPushOutcome {
         lock.lock()
