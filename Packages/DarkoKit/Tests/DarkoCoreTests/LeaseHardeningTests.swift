@@ -126,8 +126,10 @@ struct LeaseHardeningTests {
 
     // MARK: Held sets
 
-    /// The gate tracks a held button under whatever number the INPUT carries (`b` is an i32 on the wire) and a held
-    /// key under any i32 key code: bounded, and the presses past the bound are refused, never injected.
+    /// A held key under any i32 key code is tracked, bounded, and the presses past the bound are refused, never
+    /// injected. A held button is one of three whatever number the INPUT carries (`b` is an i32 on the wire): 1 right,
+    /// 2 other, anything else left, as the Host posts it (`HostInputLeaseGate.button`, Wave 10B review), so the
+    /// button map can't grow past three (`maxHeldButtons` stays as a guard).
     @Test func heldMapsAreBounded() {
         var gate = HostInputLeaseGate()
         let first = gate.issueLease(nowUS: ms(0))
@@ -145,24 +147,25 @@ struct LeaseHardeningTests {
             if down.dropReason == .tooManyHeld { refusedButtons += 1 }
             if key.dropReason == .tooManyHeld { refusedKeys += 1 }
         }
-        #expect(gate.heldButtons.count == HostInputLeaseGate.maxHeldButtons)
+        #expect(gate.heldButtons == [0], "every out-of-range number is the left button")
+        #expect(refusedButtons == 0)
         #expect(gate.heldKeys.count == HostInputLeaseGate.maxHeldKeys)
-        #expect(refusedButtons == n - HostInputLeaseGate.maxHeldButtons)
         #expect(refusedKeys == n - HostInputLeaseGate.maxHeldKeys)
-        // A refused press is never tracked, so its up is an orphan; a held one's up still goes through, and a repeat
-        // of a key already down is no new key.
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token, isRelease: true))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonUp, x: 1, y: 1, a: 1, b: 1000 + n - 1,
-                                   nowUS: ms(3)).dropReason == .orphanRelease)
+        // A refused key press is never tracked, so a repeat of a key already down is no new key; the left button's up,
+        // under any out-of-range number, lets it go.
         gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
         #expect(gate.evaluateInput(kind: DarkoInputKind.keyDown, x: 100_000, y: 0, a: 0, b: 0, nowUS: ms(3)).isAllowed)
         gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token, isRelease: true))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonUp, x: 1, y: 1, a: 1, b: 1000, nowUS: ms(3)).isAllowed)
-        #expect(gate.heldButtons.count == HostInputLeaseGate.maxHeldButtons - 1)
-        // Room again: a new button is tracked.
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: 0, nowUS: ms(3)).isAllowed)
-        #expect(gate.releaseAll().count == HostInputLeaseGate.maxHeldButtons + HostInputLeaseGate.maxHeldKeys)
+        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonUp, x: 1, y: 1, a: 1, b: 1000 + n - 1,
+                                   nowUS: ms(3)).isAllowed)
+        #expect(gate.heldButtons.isEmpty)
+        // The three buttons, each held once.
+        for b in [0, 1, 2, 7, -1] {
+            gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
+            #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: b, nowUS: ms(3)).isAllowed)
+        }
+        #expect(gate.heldButtons.count == 3)
+        #expect(gate.releaseAll().count == 3 + HostInputLeaseGate.maxHeldKeys)
     }
 
     // MARK: View Only
