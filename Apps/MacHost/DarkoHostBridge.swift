@@ -120,6 +120,7 @@ final class DarkoHostBridge: HostSessionExtension {
                          injectSyntheticRelease: { [weak controls] kind, x, y, a, b in
                              controls?.injectSyntheticRelease(kind: kind, x: x, y: y, a: a, b: b)
                          },
+                         invalidateQueuedInput: { [weak controls] in controls?.invalidateQueuedInput() },
                          requestScaleChange: { [weak controls] pct in controls?.setCaptureScale(pct) })
     }
 

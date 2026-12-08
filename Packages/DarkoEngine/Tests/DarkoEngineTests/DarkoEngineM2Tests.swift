@@ -455,6 +455,8 @@ extension DarkoEngineTests {
         let generationThree = await waitUntil(rig.pair) { rig.host.inputLeaseStatus?.generation == 3 }
         #expect(generationThree)
         #expect(rig.host.counters.inputGenerationsInvalidated == 2)
+        #expect(rig.inputs.releasesAndInvalidations == ["release 3", "invalidate", "invalidate"],
+                "each new generation drops the Host's queued input (Wave 10B); a refused input's release doesn't")
         #expect(rig.viewer.inputLeaseCounters.dropped >= 3 && rig.viewer.inputLeaseCounters.stamped >= 6)
         rig.end()
     }
@@ -667,6 +669,8 @@ extension DarkoEngineTests {
                                          M2Input(kind: 6, x: 53, y: 0, a: 0, b: 0, synthetic: true)],
                 "exactly one mouse-up at the last accepted pointer and one Escape up")
         #expect(rig.host.counters.heldInputDeadlinesExpired == 1 && rig.host.counters.inputGenerationsInvalidated == 1)
+        #expect(rig.inputs.releasesAndInvalidations == ["invalidate", "release 3", "release 6"],
+                "the Host's queued input of the old generation dropped first, then the releases (Wave 10B)")
         #expect(rig.host.inputLeaseStatus?.generation == 2)
         #expect(rig.host.inputLeaseStatus?.heldButtons == [] && rig.host.inputLeaseStatus?.heldKeys == [])
 
@@ -1181,7 +1185,8 @@ private final class M2Rig {
                            injectSyntheticRelease: { kind, x, y, a, b in
                                inputs.append(M2Input(kind: Int(kind), x: Int(x), y: Int(y), a: Int(a), b: Int(b),
                                                      synthetic: true))
-                           }) { _ in }
+                           },
+                           invalidateQueuedInput: { inputs.noteQueuedInputInvalidated() }) { _ in }
             return initial
         }
         viewer.attach(engine: pair.viewer, queue: queue)
@@ -1283,16 +1288,25 @@ private struct M2Input: Equatable, Sendable {
     var synthetic: Bool
 }
 
-/// What reached the Mac: the engine's `onInput` and the session's synthetic releases (engine queue).
+/// What reached the Mac: the engine's `onInput` and the session's synthetic releases (engine queue); and, in order
+/// with those releases, each time the session told the Host to drop the input it queued (`invalidateQueuedInput`).
 private final class M2InputLog: Sendable {
     private let log = OSAllocatedUnfairLock<[M2Input]>(initialState: [])
+    private let order = OSAllocatedUnfairLock<[String]>(initialState: [])
 
     func append(_ input: M2Input) {
         log.withLock { $0.append(input) }
+        if input.synthetic { order.withLock { $0.append("release \(input.kind)") } }
+    }
+
+    func noteQueuedInputInvalidated() {
+        order.withLock { $0.append("invalidate") }
     }
 
     var real: [M2Input] { log.withLock { $0.filter { !$0.synthetic } } }
     var synthetic: [M2Input] { log.withLock { $0.filter(\.synthetic) } }
+    /// "release <kind>" and "invalidate", in order.
+    var releasesAndInvalidations: [String] { order.withLock { $0 } }
 }
 
 private final class M2Lines: Sendable {

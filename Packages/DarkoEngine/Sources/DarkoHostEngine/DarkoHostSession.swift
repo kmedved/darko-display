@@ -41,7 +41,9 @@ import os
 /// passes `HostInputLeaseGate` in `HostEngine.onFilterInputAt` before the Host injects it. A stale one is dropped;
 /// what this session pressed and the drop leaves held is let go of through `injectSyntheticRelease`, synchronously,
 /// on the engine queue. Agent input (kind flag `0x80`) passes untouched. `invalidateInputGeneration(reason:)` starts a
-/// new generation (display or window switch, engine rebuild, wake, blackout). An accepted `INPUT_RESYNC` is answered
+/// new generation (display or window switch, engine rebuild, wake, blackout); each new generation first has the Host
+/// drop the input it queued to post and hasn't posted yet (`invalidateQueuedInput`, Glass Act Wave 10B's injector
+/// queue), then lets go of what this session holds. An accepted `INPUT_RESYNC` is answered
 /// with a fresh lease and then `INPUT_RESYNC_ACK` (the Viewer reopens on it); one whose token aged out gets a new
 /// generation's lease and no ack. Inputs, resyncs and the Viewer's echoes are judged at their arrival (the engine's
 /// `arrivedUS`, stamped on the transport's queue), never at the moment the engine queue gets to them: a 300–650 ms
@@ -165,6 +167,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// button (kind 3) this session pressed, past `onFilterInputAt`.
     public typealias SyntheticReleaseInjector = @Sendable (_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32,
                                                            _ b: Int32) -> Void
+    /// `HostControls.invalidateQueuedInput` (Glass Act Wave 10B's input injector): on the engine queue, the input
+    /// generation changed: input the Host queued to post and hasn't posted yet posts nothing, except a release of
+    /// what this session holds; the releases injected after it go in order.
+    public typealias QueuedInputInvalidator = @Sendable () -> Void
     /// The link's round trip and jitter, µs (for the lease's adaptive age limit).
     public typealias LinkRTTLookup = @Sendable () -> (rttUS: UInt64, jitterUS: UInt64)?
     /// A display's current mode (default: CoreGraphics, `cgDisplayMode`). Any thread.
@@ -491,6 +497,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// The heartbeat's timer (made and cancelled here; it fires on `leaseQueue`).
     private var leaseTimer: (any DispatchSourceTimer)?
     private var injectRelease: SyntheticReleaseInjector?
+    private var invalidateQueued: QueuedInputInvalidator?
 
     // MARK: Main actor
 
@@ -689,11 +696,13 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
 
     /// For each engine the Host builds, on the engine queue before its `start()`. `baseRateLimit`: the Host's own
     /// bandwidth setting (nil: the engine's `rateLimit` as the Host set it). `injectSyntheticRelease`: the Host's
-    /// `HostControls.injectSyntheticRelease` (nil: through the engine's `onInput`). `requestScaleChange`: the Host's
-    /// `HostControls.setCaptureScale` (main actor; nil = native). The lease's heartbeat goes straight to `transport`'s
-    /// control stream from its own queue.
+    /// `HostControls.injectSyntheticRelease` (nil: through the engine's `onInput`). `invalidateQueuedInput`: the
+    /// Host's `HostControls.invalidateQueuedInput`, called as the lease starts a new generation, before its releases
+    /// (nil: nothing). `requestScaleChange`: the Host's `HostControls.setCaptureScale` (main actor; nil = native).
+    /// The lease's heartbeat goes straight to `transport`'s control stream from its own queue.
     public func configure(engine: HostEngine, transport: QUICTransport, baseRateLimit: RateLimit? = nil,
                           injectSyntheticRelease: SyntheticReleaseInjector? = nil,
+                          invalidateQueuedInput: QueuedInputInvalidator? = nil,
                           requestScaleChange: @escaping @MainActor @Sendable (Int?) -> Void) {
         let rtt: LinkRTTLookup = { [weak transport] in
             guard let r = transport?.transportRTT else { return nil }
@@ -702,7 +711,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         configure(engine: engine, darkoStream: transport, peer: DarkoPeer(transport: transport),
                   baseRateLimit: baseRateLimit, linkRTT: rtt,
                   sendControl: { [weak transport] data in transport?.sendControl(data) },
-                  injectSyntheticRelease: injectSyntheticRelease, requestScaleChange: requestScaleChange)
+                  injectSyntheticRelease: injectSyntheticRelease, invalidateQueuedInput: invalidateQueuedInput,
+                  requestScaleChange: requestScaleChange)
     }
 
     /// `configure` with any darko stream (tests use a stand-in). `peer` is used only when no `sessionBegan` came
@@ -712,6 +722,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                           baseRateLimit: RateLimit? = nil, linkRTT: LinkRTTLookup? = nil,
                           sendControl: (@Sendable (Data) -> Void)? = nil,
                           injectSyntheticRelease: SyntheticReleaseInjector? = nil,
+                          invalidateQueuedInput: QueuedInputInvalidator? = nil,
                           requestScaleChange: @escaping @MainActor @Sendable (Int?) -> Void) {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
         let width = engine.grid.width, height = engine.grid.height
@@ -768,6 +779,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             }
         }
         injectRelease = injectSyntheticRelease
+        invalidateQueued = invalidateQueuedInput
         if engineConnection != connection {
             pendingState = nil
             ceilingEncoders.removeAll()
@@ -1440,6 +1452,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             }
         }
         guard let releases = tick.expired else { return }
+        invalidateQueued?()  // (the generation's input the Host hasn't posted yet: dropped)
         inject(releases, engine: engine)
         say("darko: input generation \(tick.gate.generation) (held input, Viewer silent past \(tick.gate.heldInputMaxAgeMs) ms)")
     }
@@ -1540,6 +1553,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             s.counters.inputGenerationsInvalidated += 1
             if done.sent { s.counters.inputLeasesSent += 1 }
         }
+        invalidateQueued?()  // (the old generation's input the Host hasn't posted yet: dropped)
         inject(done.releases, engine: engine)
         say("darko: input generation \(done.generation) (\(reason))")
     }
