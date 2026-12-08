@@ -1117,7 +1117,10 @@ public final class DarkoViewerSession {
                !ViewerController.queuedInputStillMaps(kind: kind, mappedInGridEpoch: gridEpoch,
                                                       engineGridEpoch: engine.gridEpoch) {
                 self?.shared.withLock { $0.leftGridDropsOnQueue += 1 }
-                self?.onMain { $0.logInputDrop(kind: kind, b: b, reason: "left_grid", detail: "") }
+                // Only a button's drop is logged: a move's never hops to main (as `ViewerController`).
+                if InputDropLine.isButton(kind) {
+                    self?.onMain { $0.logInputDrop(kind: kind, b: b, reason: "left_grid", detail: "") }
+                }
                 return
             }
             let sent = if let prefix {
@@ -1126,7 +1129,9 @@ public final class DarkoViewerSession {
             } else {
                 engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
             }
-            if !sent { self?.onMain { $0.logInputDrop(kind: kind, b: b, reason: "not_running", detail: "") } }
+            if !sent, InputDropLine.isButton(kind) {
+                self?.onMain { $0.logInputDrop(kind: kind, b: b, reason: "not_running", detail: "") }
+            }
         }
         return true
     }
