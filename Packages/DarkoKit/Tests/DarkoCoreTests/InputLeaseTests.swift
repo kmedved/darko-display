@@ -565,6 +565,32 @@ struct InputLeaseTests {
         #expect(sim.watchdogFirings.count == 1)
     }
 
+    /// Wave 11: every refusal and every closed gate has its own log name (the `in_drop_<name>` fields); the gate tells,
+    /// read-only, the stamp staged for the next INPUT and a token's age from issue, for the Host's immediate drop line,
+    /// and reading them changes nothing.
+    @Test func dropReasonsAndTheirStampsForTheLogs() {
+        let names = HostInputDropReason.allCases.map(\.logName)
+        #expect(Set(names).count == HostInputDropReason.allCases.count && names.allSatisfy { !$0.isEmpty })
+        #expect(HostInputDropReason.expired.logName == "expired" && HostInputDropReason.staleGeneration.logName == "stale_gen")
+        let pauses: [ViewerInputPauseReason] = [.awaitingFirstLease, .leaseExpired, .generationChanged]
+        #expect(pauses.map(\.dropLogName) == ["lease_first", "lease_expired", "lease_generation"])
+
+        var gate = HostInputLeaseGate()
+        let l1 = gate.issueLease(nowUS: ms(0))
+        _ = gate.acceptResync(DarkoInputResync(generation: 1, token: l1.token, surfacePresentedSeq: 1), nowUS: ms(0))
+        #expect(gate.stagedStamp == nil)
+        let stamp = DarkoInputStamp(generation: 1, token: l1.token, isRelease: false)
+        gate.stageStamp(stamp)
+        #expect(gate.stagedStamp == stamp)
+        #expect(gate.tokenAgeUS(generation: 1, token: l1.token, nowUS: ms(812)) == 812_000)
+        #expect(gate.tokenAgeUS(generation: 2, token: l1.token, nowUS: ms(812)) == nil, "another generation's")
+        #expect(gate.tokenAgeUS(generation: 1, token: 999, nowUS: ms(812)) == nil, "never issued")
+        // Still staged: the INPUT behind it is judged as before (and expired at 812 ms, past 350 + 250).
+        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: 0, nowUS: ms(812))
+                == .drop(.expired, syntheticReleases: []))
+        #expect(gate.stagedStamp == nil, "used up by the INPUT")
+    }
+
     @Test func expiredInputReleasesWhatItsLeaseHeldOnce() {
         var gate = HostInputLeaseGate()
         let t0 = ms(0)

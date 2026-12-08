@@ -1576,8 +1576,11 @@ final class SessionModel {
     }
 
     /// The darko session's callbacks, once: the stock Host's redial, Auto-Unlock's LOCK_STATE / UNLOCK_RESULT, the
-    /// overview's state and snapshots, Per-Window Aa's caps.
+    /// overview's state and snapshots, Per-Window Aa's caps; its log lines into the session log (as the Mac
+    /// Viewer's), and the input the shut gate drops (Wave 11: counted there, a click logged as it happens).
     private func wireDarko() {
+        darko.onLog = { line in SessionLog.shared.text("darko", line) }
+        inputGate.onDropped = { [weak self] kind, b in self?.darko.noteAppInputDropped(kind: kind, b: b) }
         darko.onStockHostNeedsTileOnlyReconnect = { [weak self] in self?.stockHostNeedsTileOnlyReconnect() }
         darko.onLockState = { [weak self] state in
             self?.autoUnlock?.lockStateArrived(state)

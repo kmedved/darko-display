@@ -53,7 +53,10 @@ import os
 /// the held-input watchdog: while this session holds a button or key and the Viewer's `INPUT_LEASE_ACK` echoes (or
 /// valid stamps) have stopped for the age limit, the engine queue looks again at the same moment, once what arrived
 /// before it has been handled there; still overdue, the generation expires and what it held is let go of, through
-/// `injectSyntheticRelease`, on the engine queue (where every injection runs, in order).
+/// `injectSyntheticRelease`, on the engine queue (where every injection runs, in order). Each refusal counts by its
+/// reason (`inputDropReasons`), the Host's 2 s status line carries this interval's (`inputDropFields`, through the
+/// app's `HostSessionExtension.inputDropFields`), and a refused click logs `darko: input_drop side=host …` with its
+/// stamp's generation, token and age as it happens, at most a few a second (Wave 11).
 ///
 /// **Main actor**: session start and end, the auto-scale veto, capture-target changes, the screen lock, the audio
 /// pipeline (`AudioPipeline.follow`, status as `AUDIO_STATE`), `LOCK_STATE` and `UNLOCK_REQUEST`
@@ -415,6 +418,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         /// in an older epoch never goes, and one already on its way is dropped right before its write.
         var menuEpoch: UInt64 = 0
         var inputDrops: [HostInputDropReason: Int] = [:]
+        /// `inputDrops` and `counters.menuBarInvokesStale` at the last `inputDropFields`, and the immediate drop
+        /// line's rate limit (Wave 11).
+        var inputDropsReported: [HostInputDropReason: Int] = [:]
+        var menuLateReported = 0
+        var dropLineLimiter = InputDropLineLimiter()
         var requestScaleChange: (@MainActor @Sendable (Int?) -> Void)?
         var onLog: (@Sendable (String) -> Void)?
         var counters = Counters()
@@ -634,6 +642,26 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     public var counters: Counters { shared.withLockUnchecked { $0.counters } }
     /// INPUT the lease gate dropped, by reason (all sessions).
     public var inputDropReasons: [HostInputDropReason: Int] { shared.withLockUnchecked { $0.inputDrops } }
+
+    /// The Host's status line's input drops from this session since the last call (Wave 11,
+    /// `HostSessionExtension.inputDropFields`; the Host's engine queue, once a line): INPUT the lease gate refused,
+    /// by reason (`in_drop_<HostInputDropReason.logName>=N`), and menu presses refused `late`
+    /// (`in_drop_menu_late`); only the non-zero ones, "" when none.
+    public func inputDropFields() -> String {
+        let (now, before, late, lateBefore) = shared.withLockUnchecked { s in
+            defer {
+                s.inputDropsReported = s.inputDrops
+                s.menuLateReported = s.counters.menuBarInvokesStale
+            }
+            return (s.inputDrops, s.inputDropsReported, s.counters.menuBarInvokesStale, s.menuLateReported)
+        }
+        var fields = TelemetryFields()
+        for reason in HostInputDropReason.allCases {
+            fields.drop(reason.logName, now[reason] ?? 0, before[reason] ?? 0)
+        }
+        fields.drop("menu_late", late, lateBefore)
+        return fields.text
+    }
     /// The lease gate now (nil without the feature in force, and between sessions).
     public var inputLeaseStatus: InputLeaseStatus? {
         let connection = shared.withLockUnchecked { $0.connection }
@@ -1260,25 +1288,29 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         }
         let nowUS = arrival(arrivedUS), clockUS = clock()
         var recheckViewOnly = false
-        let verdict = leaseLock.withLockUnchecked { l -> (decision: HostInputDecision, note: String?)? in
+        let isButton = InputDropLine.isButton(kind)
+        let verdict = leaseLock.withLockUnchecked { l -> (decision: HostInputDecision, note: String?,
+                                                          click: ClickStamp?)? in
             guard var gate = l.gate else { return nil }
             if !l.viewOnlyRefreshQueued,
                l.viewOnlyCheckedUS.map({ clockUS < $0 || clockUS - $0 >= Self.viewOnlyRecheckUS }) ?? true {
                 l.viewOnlyRefreshQueued = true
                 recheckViewOnly = true
             }
+            // A click's stamp as it came, before the gate uses it up (for its immediate line, should it drop).
+            let click = isButton ? ClickStamp(gate, nowUS: nowUS) : nil
             // A View Only peer's INPUT never reaches the gate's tracking (no held button or key, however many).
             if l.inputViewOnly {
                 let decision = gate.refuseViewOnly()
                 l.gate = gate
-                return (decision, nil)
+                return (decision, nil, click)
             }
             let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: nowUS)
             l.gate = gate
-            guard decision == .allow, l.logsFirstAdmission else { return (decision, nil) }
+            guard decision == .allow, l.logsFirstAdmission else { return (decision, nil, click) }
             l.logsFirstAdmission = false
             return (decision, "darko: first input after resync admitted (token "
-                + "\(gate.diagnostics.lastAdmittedTokenAgeUS / 1000) ms old, limit \(gate.admissionLimitMs) ms)")
+                + "\(gate.diagnostics.lastAdmittedTokenAgeUS / 1000) ms old, limit \(gate.admissionLimitMs) ms)", click)
         }
         if recheckViewOnly {
             DispatchQueue.main.async { [weak self] in
@@ -1292,12 +1324,52 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             if let note = verdict.note { say(note) }
             return true
         case let .drop(reason, releases):
-            shared.withLockUnchecked { s in
+            let suppressed = shared.withLockUnchecked { s -> Int? in
                 s.counters.inputsRefused += 1
                 s.inputDrops[reason, default: 0] += 1
+                return verdict.click == nil ? nil : s.dropLineLimiter.admit(nowUS: clockUS)
             }
             inject(releases, engine: engine)
+            // A click's down or up: its line now (Wave 11), at most a few a second.
+            if let suppressed, let click = verdict.click {
+                say("darko: input_drop side=host " + InputDropLine.fields(
+                    kind: kind, button: HostInputLeaseGate.button(Int(b)), reason: reason.logName,
+                    detail: click.detail, suppressed: suppressed))
+            }
             return false
+        }
+    }
+
+    /// A click's stamp as it reached the gate, and the gate then (Wave 11: the immediate drop line's detail): plain
+    /// values, read under the lease lock only for a button's down or up.
+    private struct ClickStamp {
+        var generation: UInt16
+        var stamp: DarkoInputStamp?
+        var tokenAgeUS: UInt64?
+        var admissionLimitMs: UInt16
+        var awaitingResync: Bool
+
+        init(_ gate: HostInputLeaseGate, nowUS: UInt64) {
+            generation = gate.generation
+            stamp = gate.stagedStamp
+            tokenAgeUS = stamp.flatMap { gate.tokenAgeUS(generation: $0.generation, token: $0.token, nowUS: nowUS) }
+            admissionLimitMs = gate.admissionLimitMs
+            awaitingResync = gate.awaitingResync
+        }
+
+        /// `gen=5 stamp_gen=5 token=1234 token_age_ms=812 limit_ms=600` (`stamp=none` without one; no age for a token
+        /// this generation doesn't remember), and `awaiting_resync=1` while the generation waits for its resync.
+        var detail: String {
+            var d = "gen=\(generation)"
+            if let stamp {
+                d += " stamp_gen=\(stamp.generation) token=\(stamp.token)"
+                if let tokenAgeUS { d += " token_age_ms=\(tokenAgeUS / 1000)" }
+            } else {
+                d += " stamp=none"
+            }
+            d += " limit_ms=\(admissionLimitMs)"
+            if awaitingResync { d += " awaiting_resync=1" }
+            return d
         }
     }
 

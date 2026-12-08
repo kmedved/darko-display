@@ -463,6 +463,68 @@ extension DarkoEngineTests {
         rig.end()
     }
 
+    /// Wave 11, end to end: every input either side drops counts by its reason, each side's stats fields are this
+    /// interval's non-zero counts (nothing: ""), and each dropped click logs one line on the side that dropped it —
+    /// what the gate knew (generation, the lease's or token's age) — at most a few a second, the rest counted into
+    /// the next line's `suppressed`. Moves are counted, never logged.
+    @Test func m2_inputLease_dropsCountByReasonAndClicksLogAsTheyDrop() async throws {
+        let rig = M2Rig("drops")
+        rig.start()
+        let firstLease = await waitUntil(rig.pair) { rig.viewer.inputLeaseCounters.leasesReceived == 1 }
+        #expect(firstLease)
+        #expect(rig.viewer.inputDropFields() == "" && rig.host.inputDropFields() == "", "nothing dropped yet")
+
+        // Before the gate first opens: a click and a move, dropped at recognition (`lease_first`); the click logs.
+        #expect(!rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: 1))
+        #expect(!rig.viewer.sendInput(kind: DarkoInputKind.move, x: 2, y: 2, a: 0, b: 0))
+        #expect(rig.viewer.inputLeaseCounters.droppedAwaitingFirstLease == 2)
+        #expect(rig.viewer.inputDropFields() == "in_drop_lease_first=2")
+        #expect(rig.viewer.inputDropFields() == "", "a delta: the next interval's is empty")
+        let firstClick = rig.viewerLog.lines.filter { $0.contains("input_drop") }
+        #expect(firstClick.count == 1)
+        #expect(firstClick.first?.hasPrefix("darko: input_drop side=viewer kind=down button=1 reason=lease_first gen=1 "
+                                            + "lease_age_ms=0 max_age_ms=350") == true)
+
+        // Open, a click stamped, then a 3 s blackout: the Host refuses it `expired` and logs it with its stamp.
+        rig.heartbeat()
+        let open = await waitUntil(rig.pair) { rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false }
+        #expect(open)
+        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 10, y: 20, a: 1, b: 0))
+        rig.clock.advance(ms: 3_000)
+        let expired = await waitUntil(rig.pair) { rig.host.inputDropReasons[.expired] == 1 }
+        #expect(expired)
+        #expect(rig.host.inputDropFields() == "in_drop_expired=1" && rig.host.inputDropFields() == "")
+        let hostLine = rig.hostLog.lines.filter { $0.contains("input_drop") }
+        #expect(hostLine.count == 1)
+        let line = hostLine.first ?? ""
+        #expect(line.hasPrefix("darko: input_drop side=host kind=down button=0 reason=expired gen=1 stamp_gen=1 token="))
+        #expect(line.contains(" token_age_ms=3000 limit_ms=600"), "\(line)")
+
+        // Paused: a flood of clicks writes `linesPerWindow` lines this second; the next second's first line says how
+        // many were held back. Every one counts.
+        let paused = await waitUntil(rig.pair) { rig.viewer.inputLeasePaused }
+        #expect(paused)
+        for i in 0..<10 { #expect(!rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: i, y: i, a: 1, b: 0)) }
+        let flood = rig.viewerLog.lines.filter { $0.contains("reason=lease_expired") }
+        #expect(flood.count == InputDropLineLimiter.linesPerWindow)
+        #expect(flood.allSatisfy { $0.contains("gen=1 lease_age_ms=") && !$0.contains("suppressed") })
+        rig.clock.advance(ms: 1_000)
+        #expect(!rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 0, y: 0, a: 1, b: 0))
+        let afterFlood = rig.viewerLog.lines.filter { $0.contains("reason=lease_expired") }
+        #expect(afterFlood.count == InputDropLineLimiter.linesPerWindow + 1)
+        #expect(afterFlood.last?.hasSuffix(" suppressed=\(10 - InputDropLineLimiter.linesPerWindow)") == true)
+        #expect(rig.viewer.inputLeaseCounters.droppedLeaseExpired == 11)
+        #expect(rig.viewer.inputDropFields() == "in_drop_lease_expired=11")
+
+        // With no connection attached, the app's own drops: the session's `detached`, the app's gate.
+        rig.end()
+        #expect(!rig.viewer.sendInput(kind: DarkoInputKind.buttonUp, x: 0, y: 0, a: 1, b: 2))
+        rig.viewer.noteAppInputDropped(kind: DarkoInputKind.move, b: 0)
+        #expect(rig.viewer.inputDropFields() == "in_drop_detached=1 in_drop_gate_closed=1")
+        #expect(rig.viewerLog.lines.last?.hasPrefix("darko: input_drop side=viewer kind=up button=2 reason=detached")
+                == true, "the move the gate dropped logs nothing")
+    }
+
     /// Astra's live recovery race, end to end: after a blackout the Viewer's first `INPUT_RESYNC` is held up on its
     /// way out (the Viewer → Host direction stalls while leases still arrive) until its token has aged out at the Host.
     /// The Viewer stays closed, with no `onInputLeaseResumed`, the whole time; the Host answers with a new generation's
@@ -760,7 +822,7 @@ extension DarkoEngineTests {
         #expect(rig.viewer.inputLeaseCounters.stamped == 0)
 
         // A person's input without a stamp (straight onto the engine): refused, nothing injected.
-        rig.queue.sync { rig.pair.viewer.sendInput(kind: DarkoInputKind.move, x: 1, y: 2, a: 0, b: 0) }
+        _ = rig.queue.sync { rig.pair.viewer.sendInput(kind: DarkoInputKind.move, x: 1, y: 2, a: 0, b: 0) }
         let refused = await waitUntil(rig.pair) { rig.host.inputDropReasons[.missingStamp] == 1 }
         #expect(refused)
         #expect(rig.inputs.real.count == 1)

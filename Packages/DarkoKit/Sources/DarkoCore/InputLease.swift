@@ -109,6 +109,21 @@ public enum HostInputDropReason: Equatable, Sendable, CaseIterable {
     case tooManyHeld
     /// The peer may only watch (a View Only key): refused before the gate tracks anything (`refuseViewOnly()`).
     case viewOnly
+
+    /// The session logs' name for it (Wave 11: the Host's `in_drop_<name>` and its immediate drop line).
+    public var logName: String {
+        switch self {
+        case .missingStamp: "missing_stamp"
+        case .mismatchedStamp: "mismatched_stamp"
+        case .staleGeneration: "stale_gen"
+        case .unknownToken: "unknown_token"
+        case .expired: "expired"
+        case .awaitingResync: "awaiting_resync"
+        case .orphanRelease: "orphan_release"
+        case .tooManyHeld: "too_many_held"
+        case .viewOnly: "view_only"
+        }
+    }
 }
 
 /// What the Host does with one INPUT.
@@ -607,6 +622,16 @@ public struct HostInputLeaseGate: Sendable {
         return nowUS <= lastEcho || nowUS - lastEcho <= UInt64(maxAgeMs) * 1000
     }
 
+    /// Read-only, for the logs: the `INPUT_STAMP` staged for the next INPUT (nil: none came ahead of it).
+    public var stagedStamp: DarkoInputStamp? { staged }
+
+    /// Read-only, for the logs: how long ago (µs, at `nowUS`) the token `(generation, token)` was issued, while this
+    /// generation still remembers it; nil for another generation's, or one never issued or past the history.
+    public func tokenAgeUS(generation: UInt16, token: UInt32, nowUS: UInt64) -> UInt64? {
+        guard generation == self.generation else { return nil }
+        return issuedAge(of: token, nowUS: nowUS)
+    }
+
     /// Buttons this session has down, ascending.
     public var heldButtons: [Int] { buttons.keys.sorted() }
     /// Key codes this session has down, ascending.
@@ -827,6 +852,15 @@ public enum ViewerInputPauseReason: Equatable, Sendable {
     case leaseExpired
     /// The Host invalidated its tokens (display or window switch, wake…): waiting to resync on the new generation.
     case generationChanged
+
+    /// The session logs' name for input the closed gate drops (Wave 11: the Viewer's `in_drop_<name>`).
+    public var dropLogName: String {
+        switch self {
+        case .awaitingFirstLease: "lease_first"
+        case .leaseExpired: "lease_expired"
+        case .generationChanged: "lease_generation"
+        }
+    }
 }
 
 /// What the Viewer does with one input it just recognised.

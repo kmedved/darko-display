@@ -128,6 +128,12 @@ final class DarkoHostBridge: HostSessionExtension {
         darko?.wrapEncoder(encoder) ?? encoder
     }
 
+    /// The Host's status line (engine queue, once a line): the input lease's refusals since the last line, by reason
+    /// (`DarkoHostSession.inputDropFields`).
+    func inputDropFields() -> String {
+        darko?.inputDropFields() ?? ""
+    }
+
     @MainActor
     func sessionBegan(transport: QUICTransport) {
         // At the transport's `.ready`: `DarkoPeer(transport:)` reads its peer certificate (agents, and a peer with

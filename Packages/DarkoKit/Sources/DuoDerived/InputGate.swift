@@ -66,6 +66,10 @@ public final class InputGate: InputSink {
     public var isOpen: Bool { target != nil }
     /// Every input that reaches the Mac, by kind (the session's keyboard rules watch clicks, moves and keys).
     public var onSent: ((UInt8) -> Void)?
+    /// Inputs that went nowhere because the gate was shut (darko-display Wave 11: the session log's
+    /// `in_drop_gate_closed`), and each as it happens (`kind`, `b`), for the log's immediate line.
+    public private(set) var droppedWhileClosed = 0
+    public var onDropped: ((_ kind: UInt8, _ b: Int) -> Void)?
 
     public init() {}
 
@@ -73,7 +77,11 @@ public final class InputGate: InputSink {
     public func close() { target = nil }
 
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
-        guard let target else { return }
+        guard let target else {
+            droppedWhileClosed += 1
+            onDropped?(kind, b)
+            return
+        }
         target.sendInput(kind: kind, x: x, y: y, a: a, b: b)
         onSent?(kind)
     }

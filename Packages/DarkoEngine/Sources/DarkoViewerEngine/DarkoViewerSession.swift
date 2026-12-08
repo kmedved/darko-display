@@ -53,7 +53,10 @@ import os
 /// lease is echoed at once (`INPUT_LEASE_ACK`), so the Host can let go of a held button or key itself when the echoes
 /// stop. A menu press (`sendMenuBarInvoke`) passes the same gate and carries the same stamp. The lease's timing is the
 /// Host's age limit alone: the path's away (`isAwayPath`, peer-to-peer Wi‑Fi included) is the sound's and never
-/// loosens it.
+/// loosens it. Every input dropped here counts by why (`InputLeaseCounters`: the gate closed before it first opened,
+/// paused, or resyncing on a new generation; a stale grid; no connection; the app's shut gate), the controller's 5 s
+/// stats line carries this interval's (`inputDropFields`, through `ViewerController.telemetryExtraFields`), and a
+/// dropped click logs `input_drop side=viewer …` with the lease's generation and age as it happens (Wave 11).
 ///
 /// A lease is taken in on the controller's queue, not main (Wave 10C): stamped with its arrival there (`leaseClock`)
 /// and echoed there at once, so a busy main thread (a session window being made, a menu open) neither ages it nor
@@ -393,6 +396,9 @@ public final class DarkoViewerSession {
     /// The Host's HELLOs this connection (the first starts the grid the connection opened with).
     @ObservationIgnored private var hellosThisConnection = 0
     @ObservationIgnored private var leaseCountersStorage = InputLeaseCounters()
+    /// The counters at the last `inputDropFields`, and a headless session's immediate drop line's rate limit.
+    @ObservationIgnored private var inputDropsReported = InputLeaseCounters()
+    @ObservationIgnored private var dropLineLimiter = InputDropLineLimiter()
     /// `drainLeases` is handing leases over now.
     @ObservationIgnored private var drainingLeases = false
     /// The away the app set (`setAway`), and the controller's packet path's.
@@ -570,6 +576,10 @@ public final class DarkoViewerSession {
         // `.leaseAcrossRescale`'s Viewer half: a move or a press mapped in a grid the engine has left by its send is
         // dropped there too (a HELLO_OK may have gone ahead of it).
         controller.dropsInputMappedInLeftGrid = true
+        // The stats line's input drops of ours (Wave 11), beside the controller's own.
+        controller.telemetryExtraFields = { [weak self] in
+            MainActor.assumeIsolated { self?.inputDropFields() ?? "" }
+        }
         let session = controller.session
         controller.queue.async { [weak self] in
             guard let self else { return }
@@ -675,6 +685,7 @@ public final class DarkoViewerSession {
             controller.onPathChange = chainedPathChange
             controller.onPrepareInput = nil
             controller.dropsInputMappedInLeftGrid = false
+            controller.telemetryExtraFields = nil
             let session = controller.session
             controller.queue.async {
                 session.onDarkoStream = nil
@@ -989,6 +1000,7 @@ public final class DarkoViewerSession {
                              b: Int32 = 0) -> ViewerController.PreparedInputAction {
         guard activeFeatures.contains(.inputLease), kind & DarkoInputKind.agentFlag == 0 else { return .allow }
         drainLeases()
+        let nowUS = leaseClock()
         // An in-session reconfigure not yet handed to the app: a move or a press was mapped in the old grid's pixels,
         // and the Host, which keeps the generation across a pure capture-scale change (`.leaseAcrossRescale`), would
         // admit it at the new grid's. Releases still go (the Host let go of what it held at that change), and so do
@@ -996,17 +1008,83 @@ public final class DarkoViewerSession {
         // again right before the send (`dropsInputMappedInLeftGrid`).
         if let controller, !controller.inputGridIsCurrent, ViewerController.inputNeedsItsGrid(kind: kind) {
             leaseCountersStorage.droppedForStaleGrid += 1
+            logInputDrop(kind: kind, b: Int(b), reason: "stale_grid", detail: "")
             return .drop
         }
-        switch lease.prepareInput(kind: kind, nowUS: leaseClock()) {
+        switch lease.prepareInput(kind: kind, nowUS: nowUS) {
         case .stamp(let stamp):
             leaseCountersStorage.stamped += 1
             let message = DarkoExtMessage.inputStamp(stamp)
             return .allowWithPrefixExtension(sub: message.sub, body: message.encodePayload())
         case .drop:
+            // Closed (only a closed gate drops): why, for the stats line and a click's line.
+            let reason: ViewerInputPauseReason = if case let .closed(why) = lease.status { why } else { .awaitingFirstLease }
             leaseCountersStorage.dropped += 1
+            switch reason {
+            case .awaitingFirstLease: leaseCountersStorage.droppedAwaitingFirstLease += 1
+            case .leaseExpired: leaseCountersStorage.droppedLeaseExpired += 1
+            case .generationChanged: leaseCountersStorage.droppedGenerationChanged += 1
+            }
+            logInputDrop(kind: kind, b: Int(b), reason: reason.dropLogName, detail: leaseDropDetail(nowUS: nowUS))
             return .drop
         }
+    }
+
+    /// What the gate knew as it dropped a click (Wave 11): `gen=4 lease_age_ms=812 max_age_ms=600`, the newest lease's
+    /// generation and its age by this Viewer's clock (`lease=none` before any), and `awaiting_ack=1` while a resync
+    /// waits for the Host's answer.
+    private func leaseDropDetail(nowUS: UInt64) -> String {
+        guard let current = lease.lease else { return "lease=none" }
+        let ageUS = nowUS > lease.leaseReceivedAtUS ? nowUS - lease.leaseReceivedAtUS : 0
+        var detail = "gen=\(current.generation) lease_age_ms=\(ageUS / 1000) max_age_ms=\(current.maxAgeMs)"
+        if lease.awaitingHostConfirmation != nil { detail += " awaiting_ack=1" }
+        return detail
+    }
+
+    /// A click's down or up this session dropped (Wave 11; counted by the caller): its immediate line, through the
+    /// controller's session log and rate limit (`ViewerController.logInputDrop`); headless, through `onLog`, at most
+    /// `InputDropLineLimiter.linesPerWindow` a second as well. Other kinds log nothing.
+    private func logInputDrop(kind: UInt8, b: Int, reason: String, detail: @autoclosure () -> String) {
+        guard InputDropLine.isButton(kind) else { return }
+        if let controller {
+            controller.logInputDrop(kind: kind, b: b, reason: reason, detail: detail())
+            return
+        }
+        guard let suppressed = dropLineLimiter.admit(nowUS: leaseClock()) else { return }
+        say("darko: input_drop side=viewer " + InputDropLine.fields(kind: kind, button: b, reason: reason,
+                                                                    detail: detail(), suppressed: suppressed))
+    }
+
+    /// The app dropped an input the person made because its own door to the Mac was shut (Wave 11: iOS's
+    /// `InputGate`, closed while not in session, locked, in the background or with the picture hidden): counted
+    /// (`in_drop_gate_closed`), and a click logged as it happens. Main.
+    public func noteAppInputDropped(kind: UInt8, b: Int) {
+        leaseCountersStorage.droppedByAppGate += 1
+        logInputDrop(kind: kind, b: b, reason: "gate_closed", detail: "")
+    }
+
+    /// The Viewer's stats line's input drops from this session since the last call (Wave 11; main, through
+    /// `ViewerController.telemetryExtraFields` once a line): the lease gate's by why it was closed
+    /// (`in_drop_lease_first`, `in_drop_lease_expired`, `in_drop_lease_generation`), a move or press mapped in a grid
+    /// the engine had left (`stale_grid` at recognition; `left_grid`, a headless session's on the engine queue), input
+    /// with no connection attached (`detached`), the app's shut gate (`gate_closed`) and menu presses refused while the
+    /// gate was closed (`menu_closed`). Only the non-zero ones; "" when none.
+    public func inputDropFields() -> String {
+        let now = inputLeaseCounters
+        let before = inputDropsReported
+        inputDropsReported = now
+        var fields = TelemetryFields()
+        fields.drop(ViewerInputPauseReason.awaitingFirstLease.dropLogName, now.droppedAwaitingFirstLease,
+                    before.droppedAwaitingFirstLease)
+        fields.drop(ViewerInputPauseReason.leaseExpired.dropLogName, now.droppedLeaseExpired, before.droppedLeaseExpired)
+        fields.drop(ViewerInputPauseReason.generationChanged.dropLogName, now.droppedGenerationChanged,
+                    before.droppedGenerationChanged)
+        fields.drop("stale_grid", now.droppedForStaleGrid, before.droppedForStaleGrid)
+        fields.drop("left_grid", now.droppedForLeftGridOnQueue, before.droppedForLeftGridOnQueue)
+        fields.drop("detached", now.droppedDetached, before.droppedDetached)
+        fields.drop("gate_closed", now.droppedByAppGate, before.droppedByAppGate)
+        fields.drop("menu_closed", now.menuInvokesRefused, before.menuInvokesRefused)
+        return fields.text
     }
 
     /// One input through `prepareInput` onto the engine (a session attached with `attach(engine:queue:)`; a
@@ -1016,7 +1094,11 @@ public final class DarkoViewerSession {
     /// (`dropsInputMappedInLeftGrid`), and counted in `droppedForLeftGridOnQueue`.
     @discardableResult
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int, gridEpoch: UInt64? = nil) -> Bool {
-        guard let engine, let engineQueue else { return false }
+        guard let engine, let engineQueue else {
+            leaseCountersStorage.droppedDetached += 1
+            logInputDrop(kind: kind, b: b, reason: "detached", detail: "")
+            return false
+        }
         let action = prepareInput(kind: kind, x: Int32(clamping: x), y: Int32(clamping: y), a: Int32(clamping: a),
                                   b: Int32(clamping: b))
         let prefix: (sub: UInt8, body: [UInt8])?
@@ -1029,18 +1111,22 @@ public final class DarkoViewerSession {
             prefix = (sub, body)
         }
         engineQueue.async { [weak self, weak engine] in
-            guard let engine, engine.state == .running else { return }
-            guard ViewerController.queuedInputStillMaps(kind: kind, mappedInGridEpoch: gridEpoch,
-                                                        engineGridEpoch: engine.gridEpoch) else {
+            guard let engine else { return }
+            // Not running first (the engine counts it, `ViewerStats.inputsDroppedNotRunning`), then the grid.
+            if engine.state == .running,
+               !ViewerController.queuedInputStillMaps(kind: kind, mappedInGridEpoch: gridEpoch,
+                                                      engineGridEpoch: engine.gridEpoch) {
                 self?.shared.withLock { $0.leftGridDropsOnQueue += 1 }
+                self?.onMain { $0.logInputDrop(kind: kind, b: b, reason: "left_grid", detail: "") }
                 return
             }
-            if let prefix {
+            let sent = if let prefix {
                 // One control write: the prefix and its input leave in one packet (glassact cdfa877).
                 engine.sendInput(kind: kind, x: x, y: y, a: a, b: b, afterDarkoExtension: prefix.sub, body: prefix.body)
             } else {
                 engine.sendInput(kind: kind, x: x, y: y, a: a, b: b)
             }
+            if !sent { self?.onMain { $0.logInputDrop(kind: kind, b: b, reason: "not_running", detail: "") } }
         }
         return true
     }
@@ -1071,6 +1157,15 @@ public final class DarkoViewerSession {
         /// Of `sendInput`'s (`attach(engine:queue:)`), those dropped on the engine queue: mapped in a grid the engine
         /// left between recognition and the send. A controller counts its own (`inputsDroppedForLeftGrid`).
         public var droppedForLeftGridOnQueue = 0
+        /// `dropped` by why the gate was closed (Wave 11): before it first opened (no lease yet, or no resync
+        /// acknowledged), the lease aged out ("Connection paused"), a new generation awaiting its resync.
+        public var droppedAwaitingFirstLease = 0
+        public var droppedLeaseExpired = 0
+        public var droppedGenerationChanged = 0
+        /// `sendInput` with no connection attached.
+        public var droppedDetached = 0
+        /// The app's own door to the Mac was shut (`noteAppInputDropped`).
+        public var droppedByAppGate = 0
     }
 
     public var inputLeaseCounters: InputLeaseCounters {

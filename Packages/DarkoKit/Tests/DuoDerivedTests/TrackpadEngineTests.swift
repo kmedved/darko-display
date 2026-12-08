@@ -459,6 +459,20 @@ struct InputGateTests {
         #expect(sink.kinds == [2] && sent == [2])
     }
 
+    /// darko-display Wave 11: each input the shut gate drops is counted and told (kind, button), none it lets
+    /// through.
+    @Test func gateCountsAndTellsWhatItDrops() {
+        let sink = RecordingSink()
+        let gate = InputGate()
+        var dropped: [String] = []
+        gate.onDropped = { kind, b in dropped.append("k\(kind) b\(b)") }
+        gate.sendInput(kind: 2, x: 1, y: 2, a: 1, b: 1)
+        gate.sendInput(kind: 1, x: 1, y: 2, a: 0, b: 0)
+        gate.open(to: sink)
+        gate.sendInput(kind: 3, x: 1, y: 2, a: 1, b: 1)
+        #expect(gate.droppedWhileClosed == 2 && dropped == ["k2 b1", "k1 b0"] && sink.kinds == [3])
+    }
+
     @Test func relayHoldsWeakly() {
         let relay = InputRelay()
         do {
