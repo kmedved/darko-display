@@ -2,7 +2,8 @@
 // Duo's touch mapping is itself adapted from Glass Act Apps/iPad/CanvasView.swift at 486f115 (MIT, Copyright (c)
 // 2026 Brian Lopez).
 // darko-display changes: `@MainActor` for Swift 6; public API; the three-finger shortcuts go to a `TouchShortcutSink`
-// (the app's keyboard engine) instead of Duo's `MacKeyboardEngine`, with the shortcuts defined here.
+// (the app's keyboard engine) instead of Duo's `MacKeyboardEngine`, with the shortcuts defined here. Wave 13B: scrolls
+// carry their gesture's phases (INPUT kind 8, `sendsScrollPhases`), the fingers' and the glide's each closed.
 import CoreGraphics
 import DarkoCore
 import Foundation
@@ -62,7 +63,10 @@ public final class DirectTouchEngine {
     public private(set) var dragging = false
     private var last: (Int, Int)?
     private var clicks = ClickCounter()
-    private var scrollRemainder = CGPoint.zero
+    /// Scrolls go out with their gesture's phases (INPUT kind 8, `PhasedScroll`): the session's Host takes them
+    /// (Glass Act's `ViewerController.sendsScrollPhases`). Otherwise kind 7, and a gesture's ends send nothing.
+    public var sendsScrollPhases = false
+    private var scrollOut = ScrollOutput()
     /// Where the current scroll started (the pointer is put there, so the Mac scrolls what is under the finger).
     private var scrollAt: (Int, Int)?
     /// A touch held still long enough: where it touched. Moving then drags; lifting then is a right click.
@@ -182,28 +186,58 @@ public final class DirectTouchEngine {
 
     // MARK: Scrolling
 
-    /// A scroll starts at `p`: the pointer goes there first, because a Mac scrolls whatever is under its pointer.
+    /// A scroll starts at `p`: the pointer goes there first, because a Mac scrolls whatever is under its pointer. A
+    /// gesture still open (a glide nobody stopped) closes before it. With phases, the gesture opens with its first
+    /// whole delta (`scroll`), so a start that never scrolls sends no gesture at all.
     public func beginScroll(at p: (Int, Int)) {
-        scrollRemainder = .zero
+        closeScroll()
         scrollAt = p
         send(InputKind.move, p)
     }
 
     /// The content moves by (dx, dy) picture pixels, following the finger. The Host posts scroll amounts as Mac
-    /// points, unscaled (kind 7), so they are first put in full-size pixels: at half size each pixel is two.
-    public func scroll(dx: CGFloat, dy: CGFloat) {
+    /// points, unscaled (kinds 7 and 8), so they are first put in full-size pixels: at half size each pixel is two.
+    public func scroll(dx: CGFloat, dy: CGFloat) { scrollBy(dx: dx, dy: dy, momentum: false) }
+
+    /// The finger lifted: with phases, the gesture's end (`ended`, no delta). Fractions left go.
+    public func endScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: false)) }
+
+    /// The system took the touch: with phases, the gesture's `cancelled`.
+    public func cancelScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: true)) }
+
+    /// One frame of the glide after a flick, (dx, dy) picture pixels: with phases, the momentum's (`began` on the
+    /// first, `changed` after); without, a scroll like the finger's.
+    public func glide(dx: CGFloat, dy: CGFloat) { scrollBy(dx: dx, dy: dy, momentum: true) }
+
+    /// The glide slowed to a stop: with phases, the momentum's `ended`.
+    public func endGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: false)) }
+
+    /// The glide was cut short (a new touch, a release): with phases, the momentum's `cancelled`.
+    public func cancelGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: true)) }
+
+    public func resetScroll() { scrollOut.resetRemainder() }
+
+    private func scrollBy(dx: CGFloat, dy: CGFloat, momentum: Bool) {
         let k = CGFloat(fullWidth) / CGFloat(max(1, canvasWidth))
-        scrollRemainder.x += dx * k
-        scrollRemainder.y += dy * k
-        let sx = scrollRemainder.x.rounded(.towardZero), sy = scrollRemainder.y.rounded(.towardZero)
-        scrollRemainder.x -= sx
-        scrollRemainder.y -= sy
-        guard sx != 0 || sy != 0 else { return }
-        let p = scrollAt ?? last ?? (0, 0)
-        sink.sendInput(kind: InputKind.scrollPoints, x: p.0, y: p.1, a: Int(sx), b: Int(sy))
+        for out in scrollOut.move(dx: dx * k, dy: dy * k, momentum: momentum, phased: sendsScrollPhases) {
+            switch out {
+            case let .points(sx, sy):
+                let p = scrollAt ?? last ?? (0, 0)
+                sink.sendInput(kind: InputKind.scrollPoints, x: p.0, y: p.1, a: sx, b: sy)
+            case let .phased(scroll):
+                sendScroll(scroll)
+            }
+        }
     }
 
-    public func resetScroll() { scrollRemainder = .zero }
+    private func sendScroll(_ scroll: PhasedScroll?) {
+        guard let scroll else { return }
+        let p = scrollAt ?? last ?? (0, 0)
+        sink.sendInput(kind: PhasedScroll.kind, x: p.0, y: p.1, a: scroll.a, b: scroll.b)
+    }
+
+    /// Whatever scroll gesture is open ends (the fingers' cancelled, the glide ended), as the Host ends one.
+    private func closeScroll() { for scroll in scrollOut.close() { sendScroll(scroll) } }
 
     // MARK: Edge swipes
 
@@ -230,10 +264,12 @@ public final class DirectTouchEngine {
 
     public func threeFingerSwipe(_ swipe: Swipe) { keys?.sendShortcut(Self.shortcut(for: swipe)) }
 
-    /// Lets go of a held button (the phone turned, the app is leaving, or the session is ending).
+    /// Lets go of a held button and ends an open scroll gesture (the phone turned, the app is leaving, or the session
+    /// is ending): the Mac is never left in a gesture.
     public func releaseAll() {
         holdAt = nil
         endDrag(at: nil)
+        closeScroll()
         resetScroll()
     }
 }

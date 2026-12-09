@@ -94,6 +94,47 @@ struct Milestone2Tests {
         #expect(CanvasView.scrollDelta(10, pixelsPerPoint: 3, canvasPxPerMacPt: 0) == 30)
     }
 
+    @Test("Wave 13B: the touch's and the deck's kind 8 is Glass Act's PhasedScroll, bit for bit")
+    func phasedScrollMatchesGlassActWire() {
+        #expect(InputKind.phasedScroll == GlassActWire.PhasedScroll.kind)
+        #expect(DuoDerived.ScrollPhase.allCases.map(\.rawValue) == WireScrollPhase.allCases.map(\.rawValue))
+        #expect(DuoDerived.MomentumPhase.allCases.map(\.rawValue) == WireMomentumPhase.allCases.map(\.rawValue))
+        let deltas: [(Int16, Int16)] = [(0, 0), (1, 2), (-1, -2), (.max, .min), (.min, .max), (-300, 4567)]
+        for (phase, wirePhase) in zip(DuoDerived.ScrollPhase.allCases, WireScrollPhase.allCases) {
+            for (momentum, wireMomentum) in zip(DuoDerived.MomentumPhase.allCases, WireMomentumPhase.allCases) {
+                for (dx, dy) in deltas {
+                    let ours = DuoDerived.PhasedScroll(dx: dx, dy: dy, phase: phase, momentum: momentum)
+                    let wire = GlassActWire.PhasedScroll(dx: dx, dy: dy, phase: wirePhase, momentum: wireMomentum)
+                    #expect(ours.a == Int(wire.a) && ours.b == Int(wire.b), "\(ours) \(wire)")
+                    // As the Host reads what the session sends (`ViewerController` clamps to Int32, a no-op here).
+                    #expect(GlassActWire.PhasedScroll(a: Int32(ours.a), b: Int32(ours.b)) == wire)
+                }
+            }
+        }
+        // The touch engine's gesture, end to end, decodes on the Host as began → changed → ended → the glide's.
+        let sink = RecordingSink()
+        let touch = DirectTouchEngine(sink: sink)
+        touch.sendsScrollPhases = true
+        touch.beginScroll(at: (10, 20))
+        touch.scroll(dx: 3, dy: -4)
+        touch.scroll(dx: 1, dy: 0)
+        touch.endScroll()
+        touch.glide(dx: 0, dy: 6)
+        touch.endGlide()
+        let decoded = sink.events.filter { $0.kind == GlassActWire.PhasedScroll.kind }
+            .map { GlassActWire.PhasedScroll(a: Int32($0.a), b: Int32($0.b)) }
+        #expect(decoded == [
+            GlassActWire.PhasedScroll(dx: 3, dy: -4, phase: .began, momentum: .none),
+            GlassActWire.PhasedScroll(dx: 1, dy: 0, phase: .changed, momentum: .none),
+            GlassActWire.PhasedScroll(dx: 0, dy: 0, phase: .ended, momentum: .none),
+            GlassActWire.PhasedScroll(dx: 0, dy: 6, phase: .none, momentum: .began),
+            GlassActWire.PhasedScroll(dx: 0, dy: 0, phase: .none, momentum: .ended),
+        ])
+        var host = ScrollGestureState()
+        decoded.forEach { host.note($0) }
+        #expect(!host.isOpen, "nothing left open on the Mac")
+    }
+
     // MARK: Keeping awake (Carbon B.7)
 
     @Test("Behind the lock the screen may sleep: a return past the relock, in the app's order (the lock first)")

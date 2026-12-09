@@ -36,6 +36,11 @@
 // recorded. Picture in Picture's tee moved to the engine's queue with the frame's landing (`PiPQueueBox.landed`): before
 // the layer hears of it and before any later present, for the current presenter only, while the tee is on there; the
 // pump waits out a display-link present still landing; stopping drops a present in flight from the layer and the tee.
+// Wave 13B: a touch scroll is a trackpad gesture on the Mac (INPUT kind 8 through `DirectTouchEngine` when the Host
+// takes phases) and glides on after a flick (`ScrollGlide`: the same at 60 and 120 Hz; any touch, gesture or release
+// stops it); each pan keeps its own translation; an edge swipe scrolls nothing; a pinch needs 15 % of scale before
+// the pan travels 16 pt, and two fingers move the pointer and open a scroll only once they commit to scrolling; the
+// cover's Vertical scrolls with two fingers.
 import AVFoundation
 import DarkoCore
 import DuoDerived
@@ -217,6 +222,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// pass: it holds its presenter until it completes) lands, freeing the next, but reaches neither the layer nor
     /// Picture in Picture.
     func reconfigure(grid newGrid: TileGrid) {
+        stopGlide()
         grid = newGrid
         presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid),
                                      gpuComposite: controller.engine.gpuCompositeRequested)
@@ -244,6 +250,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// The canvas is going (`dismantleUIView`, after Picture in Picture let go of it): no more presents, and one still
     /// running (a GPU pass) lands nowhere — not on the layer, not in Picture in Picture's feeder.
     func stopPresenting() {
+        stopGlide()
         link?.invalidate()
         link = nil
         setPiPPump(false, fps: 0)
@@ -626,7 +633,20 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private let hold = UILongPressGestureRecognizer()
     private var twoFingerMode: TwoFingerMode = .undecided
     private enum TwoFingerMode { case undecided, scroll, zoom, moveCover }
-    private var lastTranslation = CGPoint.zero
+    /// Each pan's translation as last consumed (they can't share one: the pinch's pan and a pointer's scroll overlap).
+    private var onePanLastTranslation = CGPoint.zero
+    private var twoFingerLastTranslation = CGPoint.zero
+    private var scrollPanLastTranslation = CGPoint.zero
+    /// Where two fingers came down: their scroll starts there once they commit to scrolling (a pinch moves nothing).
+    private var twoFingerStart: CGPoint?
+    /// One finger's pan is an edge swipe: it put the pointer at the edge, and scrolls nothing until it ends.
+    private var edgeSwiping = false
+    /// A touch scroll's smoothed velocity (view pt/s) and its last move, for the glide after a flick.
+    private var scrollVelocity = CGPoint.zero
+    private var lastScrollMove: CFTimeInterval = 0
+    /// The glide after a flicked touch scroll (`ScrollGlide`), and its velocity (view pt/s).
+    private var glide: CADisplayLink?
+    private var glideVelocity = CGPoint.zero
     private var pinchStartZoom: CGFloat = 1
     private var pinchAnchor = CGPoint.zero
     /// One finger, on the cover in Free: drags on the Mac.
@@ -712,6 +732,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
+        stopGlide()
         guard g.state == .ended, let p = canvasPoint(g.location(in: self)) else { return }
         claimKeyboardFocus()
         onTouchedPicture?()
@@ -719,6 +740,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func twoFingerTapped(_ g: UITapGestureRecognizer) {
+        stopGlide()
         guard g.state == .ended, let p = canvasPoint(g.location(in: self)) else { return }
         touch.click(at: p, button: 1, time: CACurrentMediaTime(), slop: 24 * pixelsPerPoint)
     }
@@ -728,8 +750,12 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let here = g.location(in: self)
         switch g.state {
         case .began:
+            stopGlide()
             guard let p = canvasPoint(here) else { return }
             claimKeyboardFocus()
+            // A slow pan's scroll the hold overtook ends here, and doesn't glide: the hold's pan says nothing more.
+            touch.endScroll()
+            scrollVelocity = .zero
             holding = true
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             touch.holdBegan(at: p)
@@ -749,15 +775,18 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// One finger: scrolls the Mac (content following the finger); on the cover, Vertical moves the picture and Free
-    /// drags on the Mac. A swipe in from the picture's top or bottom edge puts the pointer at that edge.
+    /// One finger: scrolls the Mac (content following the finger, gliding on after a flick); on the cover, Vertical
+    /// moves the picture and Free drags on the Mac. A swipe in from the picture's top or bottom edge puts the pointer
+    /// at that edge, and scrolls nothing.
     @objc private func onePanned(_ g: UIPanGestureRecognizer) {
         guard !holding else { return }
         let here = g.location(in: self)
         let t = g.translation(in: self)
         switch g.state {
         case .began:
-            lastTranslation = t
+            stopGlide()
+            onePanLastTranslation = t
+            edgeSwiping = false
             let start = CGPoint(x: here.x - t.x, y: here.y - t.y)
             if isCover {
                 if !coverVertical, let s = canvasPoint(start, clamp: true), let p = canvasPoint(here, clamp: true) {
@@ -766,13 +795,16 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
                 }
                 return
             }
-            if edgeSwipe(from: start, translation: t) { return }
+            if edgeSwipe(from: start, translation: t) {
+                edgeSwiping = true
+                return
+            }
             guard let p = canvasPoint(start, clamp: true) else { return }
-            touch.beginScroll(at: p)
+            beginTouchScroll(at: p)
             scrollBy(dx: t.x, dy: t.y)
         case .changed:
-            let d = CGPoint(x: t.x - lastTranslation.x, y: t.y - lastTranslation.y)
-            lastTranslation = t
+            let d = CGPoint(x: t.x - onePanLastTranslation.x, y: t.y - onePanLastTranslation.y)
+            onePanLastTranslation = t
             if isCover {
                 if coverDragging, let p = canvasPoint(here, clamp: true) {
                     touch.dragMoved(to: p)
@@ -781,23 +813,82 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
                 }
                 return
             }
-            scrollBy(dx: d.x, dy: d.y)
+            guard !edgeSwiping else { return }
+            touchScrolled(d)
         case .ended, .cancelled, .failed:
             if coverDragging {
                 coverDragging = false
                 touch.endDrag(at: canvasPoint(here, clamp: true))
             }
-            touch.resetScroll()
+            if edgeSwiping {
+                edgeSwiping = false
+                touch.resetScroll()
+            } else if !isCover {
+                endTouchScroll(lifted: g.state == .ended)
+            } else {
+                touch.resetScroll()
+            }
         default:
             break
         }
     }
 
     /// Scroll by a view-point delta: the engine takes picture pixels and sends Mac points, so the canvas's pixels
-    /// per Mac point come off first (1:1 on a 2× display, Carbon B.4).
-    private func scrollBy(dx: CGFloat, dy: CGFloat) {
-        touch.scroll(dx: Self.scrollDelta(dx, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt),
-                     dy: Self.scrollDelta(dy, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt))
+    /// per Mac point come off first (1:1 on a 2× display, Carbon B.4). `momentum`: a frame of the glide.
+    private func scrollBy(dx: CGFloat, dy: CGFloat, momentum: Bool = false) {
+        let x = Self.scrollDelta(dx, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt)
+        let y = Self.scrollDelta(dy, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt)
+        if momentum { touch.glide(dx: x, dy: y) } else { touch.scroll(dx: x, dy: y) }
+    }
+
+    // MARK: - Touch scrolling's glide
+
+    /// A finger scroll starts at `p` (the engine puts the pointer there); its velocity starts again.
+    private func beginTouchScroll(at p: (Int, Int)) {
+        touch.beginScroll(at: p)
+        scrollVelocity = .zero
+        lastScrollMove = CACurrentMediaTime()
+    }
+
+    /// A finger scroll moved by `d` view points: sent, and its velocity smoothed (`ScrollGlide.smoothed`).
+    private func touchScrolled(_ d: CGPoint) {
+        scrollBy(dx: d.x, dy: d.y)
+        let now = CACurrentMediaTime()
+        scrollVelocity = ScrollGlide.smoothed(scrollVelocity, move: d, dt: now - lastScrollMove)
+        lastScrollMove = now
+    }
+
+    /// The finger scroll is over: lifted (its gesture ends, and a flick glides on) or taken by the system
+    /// (cancelled, no glide).
+    private func endTouchScroll(lifted: Bool) {
+        if lifted { touch.endScroll() } else { touch.cancelScroll() }
+        guard lifted, ScrollGlide.flicks(velocity: scrollVelocity,
+                                         sinceLastScroll: CACurrentMediaTime() - lastScrollMove) else { return }
+        stopGlide()
+        glideVelocity = scrollVelocity
+        let link = CADisplayLink(target: self, selector: #selector(glideTick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        glide = link
+    }
+
+    /// One frame of the glide, the same at 60 and 120 Hz; it ends by itself under `ScrollGlide.stopSpeed`.
+    @objc private func glideTick(_ link: CADisplayLink) {
+        guard let d = ScrollGlide.step(&glideVelocity, dt: link.targetTimestamp - link.timestamp) else {
+            link.invalidate()
+            glide = nil
+            touch.endGlide()
+            return
+        }
+        scrollBy(dx: d.x, dy: d.y, momentum: true)
+    }
+
+    /// A new touch or gesture, a release or the canvas going: the glide stops at once (its momentum cancelled).
+    private func stopGlide() {
+        guard let glide else { return }
+        glide.invalidate()
+        self.glide = nil
+        touch.cancelGlide()
     }
 
     /// A view-point scroll delta in the picture pixels `DirectTouchEngine.scroll` takes, divided by the canvas's
@@ -819,26 +910,29 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         return true
     }
 
-    /// Two fingers: in `.fit`, a pinch zooms this view and a zoomed picture pans; otherwise they scroll the Mac. On the
-    /// cover in Free, two fingers move the picture.
+    /// Two fingers: in `.fit`, a pinch zooms this view and a zoomed picture pans; otherwise they scroll the Mac (on the
+    /// cover in Vertical too), gliding on after a flick. On the cover in Free, two fingers move the picture. The
+    /// scroll starts (the pointer moves, the gesture opens) only once the fingers commit to scrolling: a pinch sends
+    /// nothing.
     @objc private func twoFingerPanned(_ g: UIPanGestureRecognizer) {
         let t = g.translation(in: self)
         switch g.state {
         case .began:
-            lastTranslation = t
-            if isCover {
-                twoFingerMode = coverVertical ? .undecided : .moveCover
-            } else if let p = canvasPoint(g.location(in: self), clamp: true) {
-                touch.beginScroll(at: p)
-            }
+            stopGlide()
+            twoFingerLastTranslation = t
+            twoFingerStart = g.location(in: self)
+            if isCover { twoFingerMode = coverVertical ? .undecided : .moveCover }
         case .changed:
-            let d = CGPoint(x: t.x - lastTranslation.x, y: t.y - lastTranslation.y)
-            if twoFingerMode == .undecided, !isCover, hypot(t.x, t.y) > 12 {
-                twoFingerMode = zoom > 1 ? .zoom : .scroll
+            let d = CGPoint(x: t.x - twoFingerLastTranslation.x, y: t.y - twoFingerLastTranslation.y)
+            if twoFingerMode == .undecided, hypot(t.x, t.y) > 12 {
+                twoFingerMode = !isCover && zoom > 1 ? .zoom : .scroll
+                if twoFingerMode == .scroll, let start = twoFingerStart, let p = canvasPoint(start, clamp: true) {
+                    beginTouchScroll(at: p)
+                }
             }
             switch twoFingerMode {
             case .scroll:
-                scrollBy(dx: d.x, dy: d.y)
+                touchScrolled(d)
             case .zoom:
                 pan.x += d.x
                 pan.y += d.y
@@ -848,9 +942,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             case .undecided:
                 return // don't consume the translation until decided
             }
-            lastTranslation = t
+            twoFingerLastTranslation = t
         default:
-            touch.resetScroll()
+            if twoFingerMode == .scroll { endTouchScroll(lifted: g.state == .ended) } else { touch.resetScroll() }
+            twoFingerStart = nil
             if pinch.state != .changed && pinch.state != .began { twoFingerMode = .undecided }
         }
     }
@@ -858,10 +953,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     @objc private func pinched(_ g: UIPinchGestureRecognizer) {
         switch g.state {
         case .began:
+            stopGlide()
             pinchStartZoom = zoom
             pinchAnchor = g.location(in: self)
         case .changed:
-            if twoFingerMode == .undecided, abs(g.scale - 1) > 0.08 { twoFingerMode = .zoom }
+            // A zoom only while the fingers' pan hasn't gone anywhere much: two fingers scrolling spread a little too.
+            let travel = twoFingerPan.translation(in: self)
+            if twoFingerMode == .undecided, abs(g.scale - 1) > 0.15, hypot(travel.x, travel.y) < 16 {
+                twoFingerMode = .zoom
+            }
             guard twoFingerMode == .zoom else { return }
             // Zoom about the pinch's centre: the picture point under it stays put.
             let newZoom = min(Self.maxZoom, max(1, pinchStartZoom * g.scale))
@@ -906,17 +1006,21 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Pointer (trackpad, mouse)
 
+    /// A trackpad's or mouse's scroll: a gesture of its own (with phases, began → changed → ended), no glide.
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {
         let t = g.translation(in: self)
         switch g.state {
         case .began:
-            lastTranslation = t
+            stopGlide()
+            scrollPanLastTranslation = t
             if let p = canvasPoint(g.location(in: self), clamp: true) { touch.beginScroll(at: p) }
         case .changed:
-            scrollBy(dx: t.x - lastTranslation.x, dy: t.y - lastTranslation.y)
-            lastTranslation = t
+            scrollBy(dx: t.x - scrollPanLastTranslation.x, dy: t.y - scrollPanLastTranslation.y)
+            scrollPanLastTranslation = t
+        case .ended:
+            touch.endScroll()
         default:
-            touch.resetScroll()
+            touch.cancelScroll()
         }
     }
 
@@ -937,6 +1041,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // A finger (or a click) on the picture stops a glide, as a finger on a Mac's trackpad stops its momentum.
+        if touches.contains(where: { !inDeadBand($0.location(in: self)) }) { stopGlide() }
         for touch in touches where touch.type == .indirectPointer {
             guard let p = canvasPoint(touch.location(in: self)) else { continue }
             claimKeyboardFocus()
@@ -998,6 +1104,12 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     var softwareKeyboardShown: Bool { keyboard.isFirstResponder }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        // The glide's display link holds this view: it stops as the view leaves its window.
+        if newWindow == nil { stopGlide() }
+        super.willMove(toWindow: newWindow)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         onWindowSceneChanged?(window?.windowScene)
@@ -1053,6 +1165,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         for (_, code) in heldKeys { sendKey(code, down: false, flags: 0) }
         heldKeys.removeAll()
         keyboard.releaseHeldKeys()
+        stopGlide()
         touch.releaseAll()
         holding = false
         coverDragging = false

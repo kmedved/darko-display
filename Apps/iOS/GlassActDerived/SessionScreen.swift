@@ -19,6 +19,8 @@
 // settings from it) never shows over the app lock.
 // Fable review: the Connection popover is one container for VoiceOver and the UI tests (`darko.connectionInfo` with its
 // lines inside), and its Source line names the Source the Mac shows (Strict Lossless: Native, never Scale).
+// Wave 13B: while Aa's ruler is open in the controls that scroll, the bar doesn't scroll under its drag and the ruler
+// isn't cut to the capsule (`ScrollingBarClip`).
 import DarkoCore
 import DarkoSync
 import DuoDerived
@@ -54,7 +56,11 @@ struct SessionControls: View {
                     .scrollIndicators(.visible)
                     .scrollIndicatorsFlash(onAppear: true)
                     .scrollBounceBehavior(.basedOnSize)
-                    .clipShape(.capsule)
+                    // Aa's ruler open under the finger: its drag is the ruler's, not the bar's, and the ruler (wider
+                    // than its button) shows whole across the bar; what has scrolled off stays hidden.
+                    .scrollDisabled(aaOpen)
+                    .scrollClipDisabled(aaOpen)
+                    .clipShape(ScrollingBarClip(axis: axis, rulerOpen: aaOpen))
             }
             // Always in reach, whatever the width: the keyboard and the way out.
             if part != .picture { pinned }
@@ -145,6 +151,20 @@ struct SessionControls: View {
         }
         .target("info")
         // Keyboard and Disconnect are `pinned`, outside the part that scrolls.
+    }
+}
+
+/// The scrolling controls' clip: the capsule, or, while Aa's ruler is open, the bar's own edges along the scroll alone,
+/// so the ruler reaches across the bar (out of a column's sides) while the controls scrolled off stay hidden. A shape,
+/// not a modifier added and removed, so the scroll view and Aa's drag in it stay the same views.
+private struct ScrollingBarClip: Shape {
+    var axis: Axis
+    var rulerOpen: Bool
+
+    func path(in rect: CGRect) -> Path {
+        guard rulerOpen else { return Capsule().path(in: rect) }
+        let reach: CGFloat = 400
+        return Path(axis == .horizontal ? rect.insetBy(dx: 0, dy: -reach) : rect.insetBy(dx: -reach, dy: 0))
     }
 }
 

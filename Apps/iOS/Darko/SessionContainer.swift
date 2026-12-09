@@ -500,6 +500,9 @@ struct CanvasRepresentable: UIViewRepresentable {
         view.deadBand = deadBand
         view.hidesPicture = model.darko.shouldHidePictureUntilExactKeyframe
         view.paused = presentation.pictureLocked
+        // A Host that takes scroll phases (Glass Act's `WireCaps.scrollPhases`): touch and the deck scroll as gestures.
+        presentation.touch.sendsScrollPhases = model.sendsScrollPhases
+        presentation.trackpad.sendsScrollPhases = model.sendsScrollPhases
         if view.fullWidth != model.hostDisplayWidth {
             view.fullWidth = model.hostDisplayWidth
             presentation.trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)

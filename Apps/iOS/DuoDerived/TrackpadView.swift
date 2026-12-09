@@ -7,6 +7,9 @@
 // column lays out Right click, Scroll and a two-unit Left click in any height, each at least 44 × 44 pt, with
 // identifiers `darko.click.left` / `.right` / `.scroll`; the glass and clear horizontal-view looks are not ported.
 // Carbon Tier 3: a click button's touch is `@GestureState`, so a touch the system cancels lets the button go.
+// Wave 13B: the glide decays per 60th of a second (`ScrollGlide`), not per frame (twice the friction at 120 Hz); the
+// scroll's velocity is smoothed, and a lift glides when the fingers last scrolled within 0.12 s (a finger lifting
+// after the other keeps the flick); the fingers' scroll and the glide end on the engine (kind 8's phases).
 import DuoDerived
 import QuartzCore
 import SwiftUI
@@ -28,7 +31,10 @@ final class TrackpadUIView: UIView {
     private var pendingDrag = false
     private var lastCentroid = CGPoint.zero
     private var lastTime: TimeInterval = 0
-    /// pt per second.
+    /// When the fingers last scrolled (two moving, or one with the Scroll button held), apart from `lastTime`: the
+    /// last finger's own moves after the first lifts scroll nothing, and don't count.
+    private var lastScrollTime: TimeInterval = 0
+    /// pt per second, smoothed (`ScrollGlide.smoothed`); the glide's as it coasts.
     private var scrollVelocity = CGPoint.zero
     private var glide: CADisplayLink?
     /// This touch scrolled with one finger while the Scroll button was held (it glides on a quick lift, as two do).
@@ -91,20 +97,21 @@ final class TrackpadUIView: UIView {
         let now = event?.timestamp ?? CACurrentMediaTime()
         let c = centroid(touches)
         let dx = c.x - lastCentroid.x, dy = c.y - lastCentroid.y
-        let dt = max(0.001, now - lastTime)
+        let elapsed = now - lastTime
+        let dt = max(0.001, elapsed)
         lastCentroid = c
         lastTime = now
         travel += hypot(dx, dy)
         if maxTouches >= 2 {
             guard touches.count >= 2 else { return }
             engine.scroll(dx: dx, dy: dy)
-            scrollVelocity = CGPoint(x: dx / dt, y: dy / dt)
+            scrolled(dx, dy, elapsed: elapsed, at: now)
         } else if engine.scrollHeld {
             // The Scroll button is held: the one finger scrolls, through the same path as two fingers.
             pendingDrag = false
             buttonScrolled = true
             engine.move(dx: dx, dy: dy, dt: dt)
-            scrollVelocity = CGPoint(x: dx / dt, y: dy / dt)
+            scrolled(dx, dy, elapsed: elapsed, at: now)
         } else {
             if pendingDrag, !engine.dragging, travel > 2 {
                 pendingDrag = false
@@ -112,6 +119,13 @@ final class TrackpadUIView: UIView {
             }
             engine.move(dx: dx, dy: dy, dt: dt)
         }
+    }
+
+    /// The fingers scrolled (dx, dy) over `elapsed` seconds: the velocity smoothed rather than the last sample's (an
+    /// 8 ms move at 120 Hz), and the time kept for the lift.
+    private func scrolled(_ dx: CGFloat, _ dy: CGFloat, elapsed: TimeInterval, at now: TimeInterval) {
+        scrollVelocity = ScrollGlide.smoothed(scrollVelocity, move: CGPoint(x: dx, y: dy), dt: elapsed)
+        lastScrollTime = now
     }
 
     override func touchesEnded(_ ended: Set<UITouch>, with event: UIEvent?) {
@@ -130,12 +144,15 @@ final class TrackpadUIView: UIView {
         let now = event?.timestamp ?? CACurrentMediaTime()
         let isTap = !cancelled && now - startTime <= Self.tapMaxDuration && travel <= Self.tapMaxTravel
         let gliding = maxTouches >= 2 || (buttonScrolled && engine.scrollHeld)
+        // The fingers' scroll gesture ends with the last lift (cancelled with the touches), before a click or a glide.
+        if cancelled { engine.cancelScroll() } else { engine.endScroll() }
         if engine.dragging {
             engine.endDrag()
         } else if isTap {
             feedback.impactOccurred(at: startPoint)
             engine.tap(button: maxTouches >= 2 ? 1 : 0, at: startPoint, time: now)
-        } else if gliding, !cancelled, hypot(scrollVelocity.x, scrollVelocity.y) > 60, now - lastTime < 0.08 {
+        } else if gliding, !cancelled,
+                  ScrollGlide.flicks(velocity: scrollVelocity, sinceLastScroll: now - lastScrollTime) {
             startGlide()
         }
         pendingDrag = false
@@ -149,22 +166,31 @@ final class TrackpadUIView: UIView {
         glide = link
     }
 
+    /// One frame: the velocity keeps 0.93 per 60th of a second whatever the display's rate (`ScrollGlide.step`: at
+    /// 120 Hz a flat 0.93 a frame was twice the friction), and the glide ends by itself under 20 pt/s.
     @objc private func glideTick(_ link: CADisplayLink) {
-        let dt = max(0.001, link.targetTimestamp - link.timestamp)
-        scrollVelocity.x *= 0.93
-        scrollVelocity.y *= 0.93
-        guard hypot(scrollVelocity.x, scrollVelocity.y) > 20 else { return stopGlide() }
-        engine?.scroll(dx: scrollVelocity.x * dt, dy: scrollVelocity.y * dt)
+        guard let d = ScrollGlide.step(&scrollVelocity, dt: link.targetTimestamp - link.timestamp) else {
+            link.invalidate()
+            glide = nil
+            engine?.endGlide()
+            return
+        }
+        engine?.glide(dx: d.x, dy: d.y)
     }
 
+    /// A touch, a release or the view going: the glide stops at once (its momentum cancelled).
     fileprivate func stopGlide() {
-        glide?.invalidate()
-        glide = nil
+        guard let glide else { return }
+        glide.invalidate()
+        self.glide = nil
+        engine?.cancelGlide()
     }
 
-    /// Stops the glide, and makes a finger still down count as neither a tap nor a drag when it lifts.
+    /// Stops the glide and cancels the fingers' scroll, and makes a finger still down count as neither a tap nor a
+    /// drag when it lifts.
     func cancelGlideAndTouches() {
         stopGlide()
+        engine?.cancelScroll()
         pendingDrag = false
         scrollVelocity = .zero
         // A finger still down then lifting is not a tap.

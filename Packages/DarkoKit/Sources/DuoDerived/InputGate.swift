@@ -5,7 +5,8 @@ import DarkoCore
 
 /// Where input goes: Glass Act's `ViewerController.sendInput` (§3.5 INPUT, 0x0E), or a recorder in tests.
 /// Kinds: 1 move, 2 button down, 3 button up (a = click count, b = button: 0 left, 1 right), 7 scroll in points
-/// (a = horizontal, b = vertical), 5 key down, 6 key up (x = key code, a = CGEventFlags).
+/// (a = horizontal, b = vertical), 8 scroll in points with its gesture's phases (`PhasedScroll`), 5 key down, 6 key up
+/// (x = key code, a = CGEventFlags).
 @MainActor
 public protocol InputSink: AnyObject {
     func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int)
@@ -18,6 +19,9 @@ public enum InputKind {
     public static let keyDown: UInt8 = 5
     public static let keyUp: UInt8 = 6
     public static let scrollPoints: UInt8 = 7
+    /// A scroll with its gesture's phases (`PhasedScroll`), to a Host whose HELLO carries Glass Act's
+    /// `WireCaps.scrollPhases` (`DarkoCore.DarkoInputKind.phasedScroll`).
+    public static let phasedScroll: UInt8 = 8
 }
 
 /// One INPUT message, for tests and the log.

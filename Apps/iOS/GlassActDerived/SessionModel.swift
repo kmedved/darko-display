@@ -262,6 +262,9 @@ final class SessionModel {
     private(set) var rttText: String?
     /// The Mac's full display width (HOST_DISPLAY), canvas pixels: the deck's speed and the cover's Mac size.
     private(set) var hostDisplayWidth: Int?
+    /// The picture's touch and the deck send their scrolls with phases (INPUT kind 8): the Host's HELLO offered them
+    /// (`ViewerController.sendsScrollPhases`). Read as the picture arrives and with the throughput, as the width is.
+    private(set) var sendsScrollPhases = false
     /// The device's network as `PathMonitor` last saw it.
     private(set) var network: NetworkSnapshot?
     /// The saved Mac this dial is for (its relay settings and every address), while `directoryDial` is its.
@@ -1779,6 +1782,7 @@ final class SessionModel {
         // The screen stays awake for a live session, never behind the app lock (Carbon B.7).
         holdsAwake = !locked
         hostDisplayWidth = currentHostDisplayWidth
+        sendsScrollPhases = controller?.sendsScrollPhases ?? false
         SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height)")
         openInputIfAllowed()
         startThroughput()
@@ -1815,6 +1819,9 @@ final class SessionModel {
                 self.rttText = controller.transportRTTMedianUS.map { Self.milliseconds(Double($0) / 1000) }
                 let width = self.currentHostDisplayWidth
                 if self.hostDisplayWidth != width { self.hostDisplayWidth = width }
+                if self.sendsScrollPhases != controller.sendsScrollPhases {
+                    self.sendsScrollPhases = controller.sendsScrollPhases
+                }
             }
         }
     }
@@ -1917,6 +1924,7 @@ final class SessionModel {
         pathLabel = nil
         rttText = nil
         hostDisplayWidth = nil
+        sendsScrollPhases = false
         contentPausedForPicker = false
         geometryGuard.beginSession()
         grid = nil
@@ -2070,6 +2078,7 @@ final class SessionModel {
         route = nil
         pathLabel = nil
         rttText = nil
+        sendsScrollPhases = false
         contentPausedForPicker = false
         windowAaFitSent = false
         geometryGuard.beginSession()
