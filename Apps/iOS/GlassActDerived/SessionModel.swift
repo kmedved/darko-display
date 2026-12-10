@@ -407,6 +407,9 @@ final class SessionModel {
     /// Bumped at every dial and every end: a watch on an older dial's darko session does nothing.
     @ObservationIgnored private var dialGeneration = 0
     private var trustingOnFirstUse = false
+    /// `dialPin` is the Host key entered on the connect screen (not a saved Mac's, nor a remembered one): remembered
+    /// once a session proves it.
+    private var dialPinIsEnteredKey = false
     private var askedHowToJoin = false
     private var signInGeneration = 0
     private var reconnect = ReconnectPolicy()
@@ -1073,6 +1076,8 @@ final class SessionModel {
         dialHost = host
         dialPort = port
         dialPin = fingerprint
+        // A saved Mac's key (its own dial, or a Direct Wireless row's) is pinned with the saved Mac, never here.
+        dialPinIsEnteredKey = !typed.isEmpty && directoryDial == nil && !linkOnlyDial
         sessionName = directoryDial.flatMap { $0.name.isEmpty ? nil : $0.name } ?? displayName
         // A typed, nearby or Recent address goes into Recent as it is dialed. A saved Mac's goes in only once a
         // direct path to it works (`configured`): never an address the relay or a link stood in for. A Direct
@@ -1839,6 +1844,9 @@ final class SessionModel {
     var processingDelayText: String? { controller?.glassToGlassMedianMS().map { Self.milliseconds($0) } }
 
     private func rememberHostKeyIfNew() {
+        if dialPinIsEnteredKey, let presented = controller?.observedHostFingerprint {
+            return rememberEnteredHostKey(presented)
+        }
         guard trustingOnFirstUse, let presented = controller?.observedHostFingerprint else { return }
         trustingOnFirstUse = false
         // A Direct Wireless pairing's "host" is the Mac's Bonjour name: the key is kept with the saved Mac
@@ -1850,6 +1858,21 @@ final class SessionModel {
         } catch {
             note("couldn't remember the host key: \(error.localizedDescription)")
         }
+    }
+
+    /// The session proved the Host key the person entered: it's pinned for this address unless another key is saved
+    /// there (replacing that is the person's call: Forget Saved Key), and once it is, the field is cleared, so the
+    /// next address typed isn't dialed with this Mac's key.
+    private func rememberEnteredHostKey(_ presented: String) {
+        do {
+            guard try knownHosts.rememberEntered(host: dialHost, port: dialPort, fingerprint: presented) else {
+                return note("another key is saved for \(dialHost):\(dialPort): kept, and the host key entered stays")
+            }
+        } catch {
+            return note("couldn't remember the host key: \(error.localizedDescription)")
+        }
+        note("remembered the host key entered for \(dialHost):\(dialPort)")
+        if QUICIdentity.normalize(hostKey) == QUICIdentity.normalize(presented) { hostKey = "" }
     }
 
     /// A verified key (pinned, or just trusted on first use) goes into the host directory with this address; another
@@ -2360,13 +2383,18 @@ final class SessionModel {
 
     private func handleHostKeyChanged(expected: String, presented: String) {
         let remembered = knownHosts.fingerprint(host: dialHost, port: dialPort) == expected
+        // A Host key entered for this dial has no way past it (no Forget button): say what to do instead.
+        let advice = !remembered && dialPinIsEnteredKey
+            ? "If you copied this key from the host, don’t connect. If it belongs to another Mac, clear Host key "
+                + "under “Port and host key”, then try again."
+            : "Only continue if you know why it changed."
         let name = sessionName
         endSession()
         notice = .init(kind: .problem,
                        title: remembered ? "“\(name)” has a new identity" : "The host key doesn’t match",
                        text: "It presented a different key than \(remembered ? "the one saved from earlier connections" : "the one you entered"). "
                            + "That happens when a Mac’s identity is reset, and it’s also exactly what someone listening in "
-                           + "between would look like. Only continue if you know why it changed.",
+                           + "between would look like. \(advice)",
                        offersForgetKey: remembered)
     }
 
