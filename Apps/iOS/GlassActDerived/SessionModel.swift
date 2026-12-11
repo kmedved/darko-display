@@ -241,6 +241,11 @@ final class SessionModel {
     private(set) var fakeWindowAaState: DarkoWindowAaState?
     /// The DEBUG launch fake's Privacy Curtain (`--darko-fake-curtain`) stands in for the Host's answers.
     private(set) var fakeCurtain: DarkoCurtainState?
+    /// Tests: the Host key a test dial's unstarted controller stands for (`applyFake(configuredWithHostKey:)`), until
+    /// the session ends.
+    @ObservationIgnored private var fakeObservedHostKey: String?
+    /// The Host key this dial's TLS handshake saw (nil: none yet).
+    private var observedHostKey: String? { fakeObservedHostKey ?? controller?.observedHostFingerprint }
     @ObservationIgnored private var windowAaWork: Task<Void, Never>?
     @ObservationIgnored private var windowAaSeq: UInt16 = 0
     /// A WINDOW_AA_SET with `enabled` went out for the window now shared (Off then sends `enabled = 0`).
@@ -1516,6 +1521,14 @@ final class SessionModel {
         services.defaults.set(known, forKey: Self.workingAddressKey)
     }
 
+    private func forgetWorkingAddress(fingerprint: String) {
+        let fp = HostRecordV1.canonicalFingerprint(fingerprint)
+        var known = services.defaults.dictionary(forKey: Self.workingAddressKey) ?? [:]
+        guard known[fp] != nil else { return }
+        known[fp] = nil
+        services.defaults.set(known, forKey: Self.workingAddressKey)
+    }
+
     /// What the Host at this address, or with this key, said at its last HELLO: true for darko-display's extension,
     /// false for a stock Glass Act Host, nil when never seen.
     func hostSpeaksDarko(host: String, port: UInt16, fingerprint: String) -> Bool? {
@@ -1528,7 +1541,7 @@ final class SessionModel {
         var known = services.defaults.dictionary(forKey: Self.hostKindKey) ?? [:]
         // A Direct Wireless row's "host" is a Bonjour name: only its key is remembered.
         var keys: [String] = linkOnlyDial ? [] : [KnownHosts.key(host: dialHost, port: dialPort)]
-        let fp = HostRecordV1.canonicalFingerprint(controller?.observedHostFingerprint ?? dialPin)
+        let fp = HostRecordV1.canonicalFingerprint(observedHostKey ?? dialPin)
         if !fp.isEmpty { keys.append("fp:" + fp) }
         guard keys.contains(where: { known[$0] as? Bool != speaksDarko }) else { return }
         for key in keys { known[key] = speaksDarko }
@@ -1844,10 +1857,10 @@ final class SessionModel {
     var processingDelayText: String? { controller?.glassToGlassMedianMS().map { Self.milliseconds($0) } }
 
     private func rememberHostKeyIfNew() {
-        if dialPinIsEnteredKey, let presented = controller?.observedHostFingerprint {
+        if dialPinIsEnteredKey, let presented = observedHostKey {
             return rememberEnteredHostKey(presented)
         }
-        guard trustingOnFirstUse, let presented = controller?.observedHostFingerprint else { return }
+        guard trustingOnFirstUse, let presented = observedHostKey else { return }
         trustingOnFirstUse = false
         // A Direct Wireless pairing's "host" is the Mac's Bonjour name: the key is kept with the saved Mac
         // (`recordVerifiedHost`), never pinned to a name that isn't an address.
@@ -1878,7 +1891,7 @@ final class SessionModel {
     /// A verified key (pinned, or just trusted on first use) goes into the host directory with this address; another
     /// entry listing the address under a different key is surfaced ("Key changed"), never replaced.
     private func recordVerifiedHost(restoringRemoved: Bool = true) {
-        let presented = controller?.observedHostFingerprint ?? ""
+        let presented = observedHostKey ?? ""
         let fp = presented.isEmpty ? dialPin : presented
         guard !fp.isEmpty else { return }
         // A saved Mac's address as it was saved (its kind kept); a typed one by its look; none for a Direct Wireless
@@ -1940,6 +1953,7 @@ final class SessionModel {
         darko.detach()
         controller?.stop()
         controller = nil
+        fakeObservedHostKey = nil
         closeICE()
         autoUnlock?.sessionEnded()
         multiScreen.sessionEnded()
@@ -2381,8 +2395,24 @@ final class SessionModel {
         connect()
     }
 
+    /// The dial a "new identity" notice is about (`handleHostKeyChanged`), for its Forget Saved Key.
+    private struct KeyMismatch {
+        var host: String
+        var port: UInt16
+        /// The key that dial pinned.
+        var fingerprint: String
+    }
+
+    @ObservationIgnored private var keyMismatch: KeyMismatch?
+
     private func handleHostKeyChanged(expected: String, presented: String) {
-        let remembered = knownHosts.fingerprint(host: dialHost, port: dialPort) == expected
+        // The key this dial pinned was remembered (a pin on this device, or a saved Mac's key, pinned whether or not
+        // it could be written as a pin: spellings that disagree, a Direct Wireless row), unless it is the Host key
+        // entered for this dial: that gets no Forget. Nor does a sign-in's key on a dial that pinned none (trust on
+        // first use): nothing is saved for it.
+        let remembered = !dialPinIsEnteredKey && !dialPin.isEmpty
+            && QUICIdentity.normalize(expected) == QUICIdentity.normalize(dialPin)
+        keyMismatch = remembered ? KeyMismatch(host: dialHost, port: dialPort, fingerprint: expected) : nil
         // A Host key entered for this dial has no way past it (no Forget button): say what to do instead.
         let advice = !remembered && dialPinIsEnteredKey
             ? "If you copied this key from the host, don’t connect. If it belongs to another Mac, clear Host key "
@@ -2398,10 +2428,42 @@ final class SessionModel {
                        offersForgetKey: remembered)
     }
 
+    /// Forget Saved Key, from the "new identity" notice: the address that presented another key forgets its pin, and
+    /// the saved Mac under the key that dial pinned leaves My Hosts with each of its addresses' pins that still hold
+    /// it, its saved Mac password and the address that last worked (`HostDirectoryModel.forgetKey`; its name, addresses
+    /// and settings wait for the session that proves its new key). Nothing pins the old key next: the next Connect
+    /// trusts the Mac's key on first use. Before, the saved Mac's next Connect seeded the old key back, and met the
+    /// same notice again.
     func forgetSavedKey() {
-        guard let port = UInt16(port.trimmingCharacters(in: .whitespaces)) else { return }
-        if let old = knownHosts.fingerprint(host: trimmedHost, port: port) { forgetMacPassword(fingerprint: old) }
-        try? knownHosts.forget(host: trimmedHost, port: port)
+        let mismatch: KeyMismatch
+        if let keyMismatch {
+            mismatch = keyMismatch
+        } else {
+            // No dial on record (a notice from before a relaunch): the connect screen's address and its pin.
+            guard let port = UInt16(port.trimmingCharacters(in: .whitespaces)) else { return }
+            mismatch = KeyMismatch(host: trimmedHost, port: port,
+                                   fingerprint: knownHosts.fingerprint(host: trimmedHost, port: port) ?? "")
+        }
+        keyMismatch = nil
+        let fp = HostRecordV1.canonicalFingerprint(mismatch.fingerprint)
+        if let old = knownHosts.fingerprint(host: mismatch.host, port: mismatch.port) { forgetMacPassword(fingerprint: old) }
+        try? knownHosts.forget(host: mismatch.host, port: mismatch.port)
+        if let result = directory.forgetKey(fp, host: mismatch.host, port: mismatch.port) {
+            for address in result.pinsToForget(localPin: { knownHosts.fingerprint(host: $0.host, port: $0.port) }) {
+                try? knownHosts.forget(host: address.host, port: address.port)
+            }
+        }
+        forgetMacPassword(fingerprint: fp)
+        forgetWorkingAddress(fingerprint: fp)
+        if pinConflict.map({ HostRecordV1.canonicalFingerprint($0.record.fp) == fp }) == true { pinConflict = nil }
+        // The saved Mac's dial pinned the old key: it is no dial any more, and its key leaves the connect screen.
+        if directoryDial.map({ HostRecordV1.canonicalFingerprint($0.fingerprint) == fp }) == true
+            || dialRecord?.fp == fp {
+            directoryDial = nil
+            dialRecord = nil
+            nearbyRequested = false
+        }
+        if !fp.isEmpty, QUICIdentity.normalize(hostKey) == fp { hostKey = "" }
         notice = .init(kind: .info, title: "Saved key forgotten",
                        text: "Connect again to trust the Mac’s new key, then check the code it shows matches.")
     }
@@ -2825,7 +2887,7 @@ final class SessionModel {
         guard case let .link(kind)? = route else { return }
         if kind == .usb { upgrade.moveSucceeded() }
         if kind == .peerToPeer {
-            let fp = dialPin.isEmpty ? (controller?.observedHostFingerprint ?? "") : dialPin
+            let fp = dialPin.isEmpty ? (observedHostKey ?? "") : dialPin
             if !fp.isEmpty { directLinks?.rememberP2P(fp: fp) }
         }
     }
@@ -2841,14 +2903,14 @@ final class SessionModel {
     /// The saved Mac this session is with (by its key), if any.
     var savedRecord: HostRecordV1? {
         if let dialRecord { return dialRecord }
-        let fp = HostRecordV1.canonicalFingerprint(controller?.observedHostFingerprint ?? dialPin)
+        let fp = HostRecordV1.canonicalFingerprint(observedHostKey ?? dialPin)
         guard !fp.isEmpty else { return nil }
         return directory.hosts.first { HostRecordV1.canonicalFingerprint($0.fp) == fp }
     }
 
     /// Canonical key identifying the Mac for Privacy Curtain redial continuity.
     private func currentCurtainHostKey() -> String? {
-        let fp = HostRecordV1.canonicalFingerprint(controller?.observedHostFingerprint ?? dialPin)
+        let fp = HostRecordV1.canonicalFingerprint(observedHostKey ?? dialPin)
         if !fp.isEmpty { return fp }
         return dialHost.isEmpty ? nil : "\(dialHost):\(dialPort)"
     }
@@ -2919,8 +2981,8 @@ final class SessionModel {
 
     /// The session's Host key is known: Auto-Unlock for it (a new controller when the key differs).
     private func startAutoUnlock(trustOnFirstUse: Bool) {
-        guard let controller else { return }
-        let fp = controller.observedHostFingerprint ?? dialPin
+        guard controller != nil else { return }
+        let fp = observedHostKey ?? dialPin
         guard !fp.isEmpty else { return }
         if autoUnlock?.fingerprint != HostFingerprint.canonical(fp) {
             autoUnlock?.sessionEnded()
@@ -2944,7 +3006,7 @@ final class SessionModel {
         guard let autoUnlock, let controller else { return }
         autoUnlock.sessionReady(features: darko.activeFeatures,
                                 path: controller.pathInfo.route == .relayed ? .relayed : .direct,
-                                observedFingerprint: controller.observedHostFingerprint,
+                                observedFingerprint: observedHostKey,
                                 trustOnFirstUse: autoUnlock.trustOnFirstUse)
     }
 
@@ -2992,6 +3054,14 @@ final class SessionModel {
 
     /// Tests: the route a dial would have taken (the path's label and away follow `applyPath`).
     func applyFake(route fake: Route?) { route = fake }
+
+    /// Tests: this dial's handshake finished with the Host presenting `key` (`configured`, as a real session's
+    /// would): its key remembered as trusted on first use, the saved Mac recorded.
+    func applyFake(configuredWithHostKey key: String) {
+        guard controller != nil else { return }
+        fakeObservedHostKey = key
+        configured()
+    }
 
     /// A Host that offers the Privacy Curtain (`--darko-fake-curtain`), lowered; raising it answers at once.
     func applyFake(curtain fake: DarkoCurtainState) {

@@ -171,7 +171,55 @@ final class HostDirectoryModel {
         }
         keyConflicts.removeAll { $0.id == address.pinKey }
         rememberWorkingAddress(address, fingerprint: fp)
+        // A Mac whose old key Forget Saved Key removed comes back under the key just proved, named and set up as it
+        // was, with its other addresses (`ForgottenHosts`); `save` then finds the address already there.
+        do {
+            if let restored = try forgotten.restore(at: address, fingerprint: fp, in: backend) {
+                SessionLog.shared.write("forget_key", "restored host_fp=\(fp.prefix(16)) addrs=\(restored.addrs.count)")
+            }
+        } catch {
+            problem = "Couldn’t save the Mac’s new key: \(error.localizedDescription)"
+        }
         save(address: address, fingerprint: fp, name: nil)
+    }
+
+    // MARK: Forget Saved Key
+
+    /// Saved Macs a Forget Saved Key removed, waiting for a session that proves their new key (`sessionVerified`).
+    @ObservationIgnored private var forgotten = ForgottenHosts()
+
+    /// Forget Saved Key, in the Viewer's key-changed alert for `host:port` and the key its dial pinned
+    /// (`ViewerExtension.hostKeyForgotten`; the Viewer has forgotten that address's pin). Every saved Mac under that
+    /// key leaves Your Macs (a tombstone, on every device), and so do each of its addresses' pins that still hold the
+    /// key, its saved Mac password, the address that last worked and any "Key Changed" waiting on it. Its name,
+    /// addresses and settings wait, in memory, for a session that proves a key at one of those addresses. Before, the
+    /// row (or a typed Connect that matched it) seeded the old key back and met the same alert again.
+    func hostKeyForgotten(host: String, port: UInt16, fingerprint: String) {
+        cancelProbe()
+        guard let backend else { return }
+        let result: ForgottenHostKey
+        do {
+            result = try forgotten.forgetKey(fingerprint, host: host, port: port, in: backend)
+        } catch {
+            problem = "Couldn’t remove the Mac’s old key from Your Macs: \(error.localizedDescription)"
+            return
+        }
+        var pins = 0
+        if let knownHosts = app?.knownHosts {
+            for address in result.pinsToForget(localPin: { knownHosts.fingerprint(host: $0.host, port: $0.port) }) {
+                if (try? knownHosts.forget(host: address.host, port: address.port)) != nil { pins += 1 }
+            }
+        }
+        let fp = result.fingerprint
+        keyConflicts.removeAll { $0.savedFingerprint == fp }
+        if shownKeyConflict?.savedFingerprint == fp { shownKeyConflict = nil }
+        if pendingPinConflict?.record.fp == fp { pendingPinConflict = nil }
+        if autoUnlockRecord?.fp == fp { autoUnlockRecord = nil }
+        // Its saved Mac password belongs to a key nothing is dialed with any more.
+        AutoUnlockSetting.turnOff(fingerprint: fp, vault: MacPasswordVault.shared)
+        autoUnlockRevision += 1
+        forgetWorkingAddress(fingerprint: fp)
+        SessionLog.shared.write("forget_key", "host_fp=\(fp.prefix(16)) removed=\(result.removed.count) pins=\(pins)")
     }
 
     // MARK: The address that worked
@@ -188,6 +236,13 @@ final class HostDirectoryModel {
         var known = UserDefaults.standard.dictionary(forKey: Self.workingAddressKey) ?? [:]
         guard known[fp] as? String != address.pinKey else { return }
         known[fp] = address.pinKey
+        UserDefaults.standard.set(known, forKey: Self.workingAddressKey)
+    }
+
+    private func forgetWorkingAddress(fingerprint fp: String) {
+        var known = UserDefaults.standard.dictionary(forKey: Self.workingAddressKey) ?? [:]
+        guard known[fp] != nil else { return }
+        known[fp] = nil
         UserDefaults.standard.set(known, forKey: Self.workingAddressKey)
     }
 

@@ -161,6 +161,11 @@ final class HostDirectoryModel {
             backend.hosts.filter { $0.fp != fp && $0.addrs.contains { $0.pinKey == address.pinKey } }
         } ?? []
         guard conflicts.isEmpty else { return conflicts }
+        // A Mac whose old key Forget Saved Key removed comes back under the key just proved, named and set up as it
+        // was, with its other addresses (`ForgottenHosts`); this connection's own bookkeeping follows.
+        if let address {
+            _ = try? forgotten.restore(at: address, fingerprint: fp, in: backend, restoringRemoved: restoringRemoved)
+        }
         let existing = backend.record(fingerprint: fp)
         if existing?.removed == true, !restoringRemoved { return [] }
         var record = existing
@@ -195,6 +200,27 @@ final class HostDirectoryModel {
         r.editedAt = HostRecordV1.quantized(Date())
         try? backend.save(r)
         reload()
+    }
+
+    // MARK: Forget Saved Key
+
+    /// Saved Macs a Forget Saved Key removed, waiting for a session that proves their new key (`recordConnection`).
+    @ObservationIgnored private var forgotten = ForgottenHosts()
+
+    /// Forget Saved Key for `host:port`, which presented another key than `fingerprint`, the key its dial pinned
+    /// (`SessionModel.forgetSavedKey`): every saved Mac under that key leaves My Hosts (a tombstone, on every device),
+    /// with its saved Mac password and Auto-Unlock switch on this device. Its name, addresses and settings wait, in
+    /// memory, for a session that proves a key at one of its addresses (`recordConnection`). Returns what was removed
+    /// and the addresses whose pins the caller forgets (`ForgottenHostKey.pinsToForget`); nil without a directory.
+    @discardableResult
+    func forgetKey(_ fingerprint: String, host: String, port: UInt16) -> ForgottenHostKey? {
+        guard let backend else { return nil }
+        let result = try? forgotten.forgetKey(fingerprint, host: host, port: port, in: backend)
+        for record in result?.removed ?? [] {
+            AutoUnlockSetting.turnOff(fingerprint: record.fp, vault: passwordVault, defaults: passwordDefaults)
+        }
+        reload()
+        return result
     }
 
     /// Removes the Mac, and its saved Mac password and Auto-Unlock switch on this device.

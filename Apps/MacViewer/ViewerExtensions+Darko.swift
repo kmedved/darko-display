@@ -95,6 +95,12 @@ final class DarkoViewerExtension: ViewerExtension {
         directory.cancelProbe()
     }
 
+    /// Forget Saved Key: the saved Mac under that key leaves Your Macs with its addresses' pins, its settings kept for
+    /// the session that proves its new key (`HostDirectoryModel.hostKeyForgotten`).
+    func hostKeyForgotten(host: String, port: UInt16, fingerprint: String) {
+        directory.hostKeyForgotten(host: host, port: port, fingerprint: fingerprint)
+    }
+
     /// Strict Lossless against a stock Glass Act Host offers no video, so that Host sends lossless tiles only. Which
     /// Hosts are stock is remembered per address from their HELLOs; an address not seen yet is dialed as a darko
     /// Host, and if it turns out stock in Strict Lossless the session asks for one redial without video
