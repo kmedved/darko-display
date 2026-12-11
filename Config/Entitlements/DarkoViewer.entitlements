@@ -21,6 +21,14 @@
 	<array>
 		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	</array>
+	<!-- The app and team, which Xcode's base entitlements also add. Spelled out so a build signed with
+	     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO (no get-task-allow) keeps them: without them the data protection
+	     keychain refuses the app (errSecMissingEntitlement), and its key falls back to a .p12 file instead of the
+	     Secure Enclave. -->
+	<key>com.apple.application-identifier</key>
+	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
 	<!-- CloudKit host directory: iCloud.$(DARKO_BUNDLE_PREFIX), private database. -->
 	<key>com.apple.developer.icloud-container-identifiers</key>
 	<array>
