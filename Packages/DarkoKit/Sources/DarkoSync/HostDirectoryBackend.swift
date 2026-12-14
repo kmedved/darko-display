@@ -62,7 +62,38 @@ public struct HostDirectoryFile: Codable, Equatable, Sendable {
     }
 }
 
-/// Reads and writes `HostDirectoryFile` atomically.
+/// What the directory file says about its sync, read without starting `CKSyncEngine` (the fleet command line's
+/// status). Pure.
+public struct DirectorySyncMetadata: Equatable, Sendable {
+    /// Hosts shown (not removed).
+    public var hostCount: Int
+    /// Removed Hosts still kept as tombstones.
+    public var tombstoneCount: Int
+    /// The custom zone was created in iCloud.
+    public var zoneMade: Bool
+    /// The sync engine's state was saved (this device has synced before).
+    public var hasSyncState: Bool
+    /// Records changed here that iCloud hasn't confirmed yet.
+    public var unsentCount: Int
+
+    public init(file: HostDirectoryFile) {
+        let snapshot = HostDirectorySnapshot(records: file.records)
+        hostCount = snapshot.visible.count
+        tombstoneCount = snapshot.all.count - hostCount
+        zoneMade = file.zoneMade
+        hasSyncState = file.syncState != nil
+        unsentCount = file.unsent.count
+    }
+
+    /// The store's file as it is now (an empty directory when there is none; a damaged file throws).
+    public init(store: HostDirectoryStore) throws {
+        self.init(file: try store.load())
+    }
+}
+
+/// Reads and writes `HostDirectoryFile` atomically. Every write holds `<file>.lock` (`FleetDirectoryLock.swift`), and
+/// `mutate` is a whole read-modify-write under it, so two writers (the Viewer, the fleet command line) never
+/// interleave. A read needs no lock: a save renames a whole new file into place.
 public struct HostDirectoryStore: Sendable {
     public static let fileName = "darko-host-directory.json"
     public static let folderName = "Darko Display"
@@ -85,7 +116,31 @@ public struct HostDirectoryStore: Sendable {
         return try HostRecordV1.makeDecoder().decode(HostDirectoryFile.self, from: Data(contentsOf: url))
     }
 
+    /// `<file>.lock`, beside the file.
+    public var lockURL: URL {
+        url.deletingLastPathComponent()
+            .appending(path: url.lastPathComponent + ".lock", directoryHint: .notDirectory)
+    }
+
+    /// Replaces the file with `file` (under its lock).
     public func save(_ file: HostDirectoryFile) throws {
+        try FileLock(url: lockURL).withLock { try write(file) }
+    }
+
+    /// One read-modify-write under the file's lock: `change` edits the file as it is on disk now (not a copy read
+    /// earlier), which is written back only when it changed. A damaged file throws before `change` runs.
+    @discardableResult
+    public func mutate<R>(_ change: (inout HostDirectoryFile) throws -> R) throws -> R {
+        try FileLock(url: lockURL).withLock {
+            let before = try load()
+            var file = before
+            let result = try change(&file)
+            if file != before { try write(file) }
+            return result
+        }
+    }
+
+    private func write(_ file: HostDirectoryFile) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = HostRecordV1.makeEncoder()
         encoder.outputFormatting.insert(.prettyPrinted)
@@ -137,10 +192,19 @@ public final class LocalHostDirectory: HostDirectoryBackend {
         if !snapshot.garbageCollect(now: now()).isEmpty { try? persist() }
     }
 
+    /// The directory as the file has it now (another process edited it: the fleet command line), replacing this
+    /// instance's copy, so its next save never writes the older records back. Throws, changing nothing, when the
+    /// file can't be read.
+    public func reloadFromDisk() throws {
+        snapshot = HostDirectorySnapshot(records: try store.load().records)
+        onChange?()
+    }
+
+    /// The records go into the file as it is on disk now (keeping the CloudKit fields this backend doesn't own),
+    /// in one locked read-modify-write.
     private func persist() throws {
-        var file = (try? store.load()) ?? HostDirectoryFile()
-        file.records = snapshot.all
-        try store.save(file)
+        let records = snapshot.all
+        try store.mutate { $0.records = records }
         onChange?()
     }
 }

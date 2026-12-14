@@ -9,11 +9,18 @@ import DarkoHostEngine
 @MainActor
 func makeHostExtensions() -> [any HostExtension] { [DarkoHostExtension()] }
 
+/// Darko Host's command line, run before the app starts (`HostAppDelegate.main`): `--fleet <verb>` (`HostFleetCLI`)
+/// exits with its code; anything else launches the Host.
+@MainActor
+func handleHostCLI(_ args: [String]) -> Int32? {
+    FleetCLIRunner.fleetArguments(args).map(HostFleetCLI.run)
+}
+
 /// darko-display on the Host: the session bridge (`DarkoHostBridge`), per-window Aa's resizer and its crash safety
 /// (`HostWindowAa`), AAC-ELD warmed at launch, the screen lock and wake for the sound, the input lease and per-window
 /// Aa, Auto-Unlock (`HostUnlockService`), the Zero-VPN relay (`HostRelay`), Direct Wireless (`HostDirect`), the Mac's
-/// menu bar on the device (`HostMenuBar`), the Privacy Curtain (`HostCurtain`), and what the status menu says about all
-/// of it.
+/// menu bar on the device (`HostMenuBar`), the Privacy Curtain (`HostCurtain`), what the status menu says about all
+/// of it, and the fleet command line's live half (`HostApprovalsWatcher`, `HostStatusWriter`).
 @MainActor
 final class DarkoHostExtension: HostExtension {
     /// "Allow Darko Devices to Unlock This Mac" (default on).
@@ -26,6 +33,8 @@ final class DarkoHostExtension: HostExtension {
     private let direct = HostDirect()
     private let menuBar = HostMenuBar()
     private let curtain = HostCurtain()
+    private var approvalsWatcher: HostApprovalsWatcher?
+    private var statusWriter: HostStatusWriter?
     private var observers: [any NSObjectProtocol] = []
     private var workspaceObservers: [any NSObjectProtocol] = []
 
@@ -133,6 +142,10 @@ final class DarkoHostExtension: HostExtension {
         // The Zero-VPN relay, when on and a signaling Worker is configured.
         relay.start(controller: controller)
 
+        // The fleet command line (HostFleetCLI.swift): approvals changed outside the Host are taken in and confirmed
+        // (after the relay started, so a revocation waits for its ack), and `host-status.json` follows the Host.
+        startFleet(controller)
+
         // Options › Bandwidth is a default (`HostController.bandwidthLimitMbit`): its setter stores it, which posts
         // this synchronously, then queues its own engine update. Ours goes from the next main-queue turn, behind it.
         // Any defaults write re-applies the same limit, which costs one engine-queue hop.
@@ -149,8 +162,41 @@ final class DarkoHostExtension: HostExtension {
             MainActor.assumeIsolated {
                 self?.curtain.liftNow()
                 self?.relay.stop()
+                self?.approvalsWatcher?.stop()
+                self?.statusWriter?.stop()
             }
         })
+    }
+
+    // MARK: Fleet
+
+    private func startFleet(_ controller: HostController) {
+        let watcher = HostApprovalsWatcher(controller: controller, relay: relay)
+        let writer = HostStatusWriter(controller: controller, relay: relay,
+                                      session: { [weak self] in self?.fleetSession() ?? .idle },
+                                      appliedRevision: { [weak watcher] in watcher?.appliedRevision })
+        watcher.onApplied = { [weak writer] in writer?.poke() }
+        controller.addApprovalsObserver { [weak writer] in writer?.poke() }
+        let phaseChanged = controller.onPhase
+        controller.onPhase = { [weak writer] phase in
+            phaseChanged(phase)
+            writer?.poke()
+        }
+        approvalsWatcher = watcher
+        statusWriter = writer
+        writer.start()
+        watcher.start()
+    }
+
+    /// The session's picture and path, for `host-status.json` (`RedactedDiagnostics`: no address or key).
+    private func fleetSession() -> RedactedDiagnostics.Session {
+        guard bridge.inSession, let darko = bridge.darko else { return .idle }
+        var session = RedactedDiagnostics.Session(connected: true, routeClass: darko.isRelayedPath ? .relay : .direct)
+        if darko.viewerSpeaksDarko {
+            session.fidelityMode = .init(darko.fidelity.mode)
+            session.apply(darko.lastSentFidelityState)
+        }
+        return session
     }
 
     // MARK: Status menu

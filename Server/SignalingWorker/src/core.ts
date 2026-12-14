@@ -144,6 +144,11 @@ export class RoomCore {
   /** Viewers between auth and `welcome` (TURN mint in flight): they hold a session slot. */
   private readonly joining = new Set<string>();
   private allow: Allow | undefined;
+  /**
+   * `allow` messages run one at a time, in arrival order: a newer version's `allow-ok` never overtakes an
+   * older one's teardown (the host takes an ack of v as "every removal up to v is in effect").
+   */
+  private allowChain: Promise<void> = Promise.resolve();
 
   constructor(
     readonly room: string,
@@ -489,7 +494,13 @@ export class RoomCore {
 
   // ---- authenticated messages ---------------------------------------------------------
 
-  private async allowMsg(att: Attachment, m: Msg): Promise<void> {
+  private allowMsg(att: Attachment, m: Msg): Promise<void> {
+    const run = this.allowChain.then(() => this.applyAllow(att, m));
+    this.allowChain = run.catch(() => {});
+    return run;
+  }
+
+  private async applyAllow(att: Attachment, m: Msg): Promise<void> {
     const { v, fps } = m;
     if (
       typeof v !== "number" ||
@@ -510,10 +521,11 @@ export class RoomCore {
     const next: Allow = { v, fps: [...new Set(fps as string[])] };
     this.allow = next;
     await this.ports.storage.put(ALLOW_KEY, next);
-    this.ports.send(att.id, { t: "allow-ok", v });
 
     // A viewer taken off the list loses its live session and every unexpired TURN
     // credential minted for it now, including those of sessions that already detached.
+    // The ack waits for that teardown, so a host that hears allow-ok knows the removal
+    // has taken effect here, not merely been stored.
     const ended: Ended[] = [];
     for (const c of [...this.conns.values()]) {
       if (c.role === "viewer" && c.sid && !next.fps.includes(c.fp!)) {
@@ -528,6 +540,7 @@ export class RoomCore {
       ended.push(...detached.filter((d) => !next.fps.includes(d.fp)));
     }
     await this.end(ended);
+    if (this.conns.has(att.id)) this.ports.send(att.id, { t: "allow-ok", v });
   }
 
   private sig(att: Attachment, m: Msg): Promise<void> | void {

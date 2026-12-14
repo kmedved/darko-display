@@ -190,6 +190,7 @@ private extension View {
 struct ConnectionInfo: View {
     let model: SessionModel
     @State private var settingsFor: HostRecordV1?
+    @State private var showingDiagnostics = false
     @Environment(\.appLocked) private var appLocked
 
     var body: some View {
@@ -237,6 +238,9 @@ struct ConnectionInfo: View {
                     .disabled(appLocked)
                     .accessibilityIdentifier("darko.macSettings")
             }
+            Button("Copy Diagnostics (for AI)…", systemImage: "stethoscope") { showingDiagnostics = true }
+                .disabled(appLocked)
+                .accessibilityIdentifier("darko.diagnostics")
         }
         .font(.callout)
         .padding(18)
@@ -249,7 +253,16 @@ struct ConnectionInfo: View {
                                     set: { if !$0 { settingsFor = nil } })) {
             if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
         }
-        .onChange(of: appLocked) { _, locked in if locked { settingsFor = nil } }
+        .sheet(isPresented: Binding(get: { showingDiagnostics && !appLocked && !model.locked },
+                                    set: { if !$0 { showingDiagnostics = false } })) {
+            DiagnosticsSheet(model: model)
+        }
+        .onChange(of: appLocked) { _, locked in
+            if locked {
+                settingsFor = nil
+                showingDiagnostics = false
+            }
+        }
     }
 
     /// The Source the Mac shows: under Strict Lossless a Scale Source is Native (`SourceMenu.effective`).

@@ -10,8 +10,8 @@
 #
 # Three apps, each compiled from upstream's app sources in vendor/glassact plus our own (each bundles every license and
 # notice through scripts/xcode/bundle-notices.sh; Licenses/ is only a file group):
-#   DarkoHost     (macOS 14.4)  vendor/glassact/Apps/{Host,Shared} + Apps/MacHost
-#   DarkoViewer   (macOS 15.5)  vendor/glassact/Apps/{Viewer,Shared} + Apps/MacViewer
+#   DarkoHost     (macOS 14.4)  vendor/glassact/Apps/{Host,Shared} + Apps/MacHost + Apps/MacShared
+#   DarkoViewer   (macOS 15.5)  vendor/glassact/Apps/{Viewer,Shared} + Apps/MacViewer + Apps/MacShared
 #   DarkoDisplay  (iOS 27.0)    Apps/iOS + two leaf files of vendor/glassact/Apps/iPad
 # Upstream's default extension factories (Host/ViewerExtensions+Default.swift) are excluded: Apps/MacHost and
 # Apps/MacViewer define `makeHostExtensions` / `makeViewerExtensions` (DESIGN §15 in vendor/glassact).
@@ -92,6 +92,8 @@ targets:
           - "*.entitlements"                # Config/Entitlements has ours
           - Acknowledgements.txt            # merged with ours by scripts/xcode/bundle-notices.sh (G15)
       - path: Apps/MacHost
+      # The fleet command line's Mac parts, in both Mac apps (DEC-05 / DEC-06).
+      - path: Apps/MacShared
     dependencies:
       - package: glassact
         product: GlassAct
@@ -151,6 +153,7 @@ targets:
           - "*.entitlements"
           - Acknowledgements.txt
       - path: Apps/MacViewer
+      - path: Apps/MacShared
     dependencies:
       - package: glassact
         product: GlassAct

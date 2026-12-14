@@ -286,6 +286,34 @@ export class DeferredTurn implements Turn {
   }
 }
 
+/** A `Turn` that mints through `inner` but whose revokes finish only when the test says so. */
+export class GatedRevokeTurn implements Turn {
+  /** Usernames whose revoke has been asked for, and those whose revoke has finished. */
+  readonly asked: string[] = [];
+  readonly done: string[] = [];
+  private release!: () => void;
+  private readonly gate = new Promise<void>((resolve) => {
+    this.release = resolve;
+  });
+
+  constructor(private readonly inner: Turn) {}
+
+  mint(ttl: number, customIdentifier: string) {
+    return this.inner.mint(ttl, customIdentifier);
+  }
+
+  async revoke(username: string): Promise<void> {
+    this.asked.push(username);
+    await this.gate;
+    this.done.push(username);
+  }
+
+  /** Lets every revoke asked for so far (and any later one) finish. */
+  open(): void {
+    this.release();
+  }
+}
+
 /** Polls until `cond` holds (WebCrypto completes on later macrotasks). */
 export async function until(cond: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;

@@ -20,6 +20,7 @@ struct FidelityMenu: View {
             }
             .pickerStyle(.inline)
             Section {
+                if darko.fidelityMode == .compressed { Text(Self.dataSaverNote) }
                 Text(statusLine)
                 if darko.needsReconnectForStockFallback {
                     Button("Reconnect to Apply", systemImage: "arrow.clockwise") { model.reconnectNow() }
@@ -39,6 +40,9 @@ struct FidelityMenu: View {
     }
 
     static let bestEffortTitle = "Lossless (best effort)"
+
+    /// What Compressed is for: the Data Saver preset.
+    static let dataSaverNote = "Data Saver: fewer bytes for metered or slow networks, motion smoother than sharp"
 
     /// Exact or not, as the Host last reported it.
     private var statusLine: String {

@@ -8,6 +8,55 @@
 import CloudKit
 import Foundation
 
+/// Resumes a continuation once: the first of an answer and a deadline wins, the other is dropped.
+private final class FirstResume<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, any Error>?
+
+    init(_ continuation: CheckedContinuation<T, any Error>) { self.continuation = continuation }
+
+    func resume(_ result: Result<T, any Error>) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(with: result)
+    }
+}
+
+/// Why the fleet command line's sync (`CloudHostDirectory.flushForCLI`) didn't run or didn't finish.
+public enum CLISyncError: Error, Equatable, Sendable {
+    case noAccount
+    case restricted
+    case temporarilyUnavailable
+    case couldNotDetermine
+    /// The fetch and sends took longer than the timeout; the engine was stopped.
+    case timedOut
+    /// CloudKit refused (in plain words, `CloudHostDirectory.plain`).
+    case failed(String)
+}
+
+/// What the fleet command line's sync left (`CloudHostDirectory.flushForCLI`).
+public struct CLIFlushResult: Equatable, Sendable {
+    /// Hosts shown after the fetch.
+    public var hostCount: Int
+    /// Record names iCloud still hasn't confirmed (empty: everything went up).
+    public var unsent: [String]
+    public var zoneMade: Bool
+    /// A refusal the engine won't retry by itself (`Status.notNow`), if one came.
+    public var failure: String?
+
+    /// Everything here reached iCloud, with nothing refused.
+    public var isComplete: Bool { unsent.isEmpty && failure == nil }
+
+    public init(hostCount: Int, unsent: [String], zoneMade: Bool, failure: String? = nil) {
+        self.hostCount = hostCount
+        self.unsent = unsent
+        self.zoneMade = zoneMade
+        self.failure = failure
+    }
+}
+
 /// The host directory synced through the user's private CloudKit database with `CKSyncEngine`. Used only in builds
 /// that carry the iCloud entitlements (`DARKO_CLOUDKIT`); a missing entitlement would stop the app.
 @MainActor
@@ -42,6 +91,9 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
     private var sending: [String: HostRecordV1] = [:]
     private let zoneID = CKRecordZone.ID(zoneName: CloudHostDirectory.zoneName)
     private let now: () -> Date
+    /// Moves on every `stop`, `pauseForHandoff` and `reloadFromDisk`: a `start` that was waiting on iCloud's account
+    /// answer meanwhile makes no engine (it would sync after the directory was handed to the command line).
+    private var lifecycleGeneration = 0
 
     /// `containerIdentifier`: `iCloud.<bundle prefix>` (`DARKO_CLOUDKIT_CONTAINER`).
     public init(containerIdentifier: String, store: HostDirectoryStore, now: @escaping () -> Date = { Date() }) throws {
@@ -55,6 +107,9 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
     // MARK: HostDirectoryBackend
 
     public var hosts: [HostRecordV1] { snapshot.visible }
+
+    /// What this instance holds about its sync (hosts, unsent records, the zone), without reading the file.
+    public var syncMetadata: DirectorySyncMetadata { DirectorySyncMetadata(file: file) }
 
     public func record(fingerprint: String) -> HostRecordV1? {
         snapshot.record(fingerprint: fingerprint).flatMap { $0.removed ? nil : $0 }
@@ -76,12 +131,15 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
         try persist()
     }
 
-    /// Checks the iCloud account and starts the engine.
+    /// Checks the iCloud account and starts the engine (unless stopped, paused or reloaded while it asked).
     public func start() async {
+        let generation = lifecycleGeneration
         let container = CKContainer(identifier: containerIdentifier)
         if engine == nil { status = .checking }
         do {
-            switch try await container.accountStatus() {
+            let account = try await container.accountStatus()
+            guard generation == lifecycleGeneration else { return }
+            switch account {
             case .available:
                 makeEngine(container)
             case .noAccount:
@@ -98,6 +156,7 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
                 status = .notNow("iCloud did not answer.")
             }
         } catch {
+            guard generation == lifecycleGeneration else { return }
             status = .notNow(Self.plain(error))
         }
     }
@@ -112,10 +171,138 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
 
     /// Stops sending and receiving; nothing is deleted anywhere.
     public func stop() {
+        lifecycleGeneration += 1
         if let engine { Task { await engine.cancelOperations() } }
         engine = nil
         sending = [:]
         status = .off
+    }
+
+    // MARK: Fleet handoff (DEC-05 / DEC-06, FleetDirectoryLock.swift)
+
+    /// The Viewer hands the directory to the fleet command line: saves what it holds, then stops its engine and
+    /// waits for the engine's operations to end, so no late event can write this instance's copy over the command
+    /// line's edits (a late one is dropped anyway: `handleEvent` answers only the current engine). Release the
+    /// `DirectoryOwnerLock` after this returns.
+    public func pauseForHandoff() async {
+        lifecycleGeneration += 1 // a `start` still asking for the account makes no engine now
+        try? persist(notify: false) // best effort: what is unsaved now would be lost either way
+        let current = engine
+        engine = nil
+        sending = [:]
+        status = .off
+        await current?.cancelOperations()
+    }
+
+    /// Back from a handoff (the `DirectoryOwnerLock` taken back): takes the file as the command line left it,
+    /// never writing this instance's pre-pause copy back, then syncs again. Throws (without starting) when the
+    /// file can't be read.
+    public func resumeFromHandoff() async throws {
+        try reloadFromDisk()
+        await start()
+    }
+
+    /// The directory as the file has it now, replacing this instance's copy (records and sync state). Stops a
+    /// running engine first; doesn't start one. Throws, changing nothing, when the file can't be read.
+    public func reloadFromDisk() throws {
+        let loaded = try store.load()
+        lifecycleGeneration += 1
+        if let current = engine {
+            engine = nil
+            Task { await current.cancelOperations() }
+        }
+        sending = [:]
+        file = loaded
+        snapshot = HostDirectorySnapshot(records: loaded.records)
+        onChange?()
+    }
+
+    /// The fleet command line's sync, holding the `DirectoryOwnerLock`: checks the iCloud account, fetches, sends
+    /// what is unsent (two passes, for the retries a missing zone or a newer server copy queue), saves the engine's
+    /// state with the directory, and tears the engine down. Throws `CLISyncError` for an account that can't sync or
+    /// a `timeout` passed; what iCloud still hasn't confirmed is in the result's `unsent`, never dropped.
+    public func flushForCLI(timeout: Duration = .seconds(15)) async throws -> CLIFlushResult {
+        try await runForCLI(timeout: timeout) { engine in try await self.flushPasses(engine) }
+    }
+
+    /// The fleet command line's fetch before it plans a change (holding the `DirectoryOwnerLock`): what other devices
+    /// sent is merged into the file first, so a change is checked against iCloud's copy, not a stale mirror. Nothing
+    /// is sent on purpose; the engine is torn down after. Throws as `flushForCLI` does.
+    public func fetchForCLI(timeout: Duration = .seconds(10)) async throws -> CLIFlushResult {
+        try await runForCLI(timeout: timeout) { engine in try await engine.fetchChanges() }
+    }
+
+    /// The account check (bounded by `timeout` too: CloudKit may never answer), an engine for `passes`, the timeout
+    /// over both, the state saved and the engine torn down.
+    private func runForCLI(timeout: Duration, _ passes: (CKSyncEngine) async throws -> Void) async throws
+        -> CLIFlushResult {
+        let deadlineAt = ContinuousClock.now + timeout
+        let container = CKContainer(identifier: containerIdentifier)
+        switch try await Self.accountStatus(of: container, timeout: timeout) {
+        case .available: break
+        case .noAccount: throw CLISyncError.noAccount
+        case .restricted: throw CLISyncError.restricted
+        case .temporarilyUnavailable: throw CLISyncError.temporarilyUnavailable
+        case .couldNotDetermine: throw CLISyncError.couldNotDetermine
+        @unknown default: throw CLISyncError.couldNotDetermine
+        }
+        makeEngine(container)
+        guard let engine else { throw CLISyncError.couldNotDetermine }
+        defer {
+            if self.engine === engine {
+                self.engine = nil
+                sending = [:]
+                status = .off
+            }
+        }
+        // Past the timeout the engine's operations are cancelled, which ends the fetch or send in progress.
+        let deadline = Task { () -> Bool in
+            do { try await Task.sleep(until: deadlineAt, clock: .continuous) } catch { return false }
+            await engine.cancelOperations()
+            return true
+        }
+        var failed: (any Error)?
+        do { try await passes(engine) } catch { failed = error }
+        deadline.cancel()
+        let timedOut = await deadline.value
+        if timedOut || failed != nil {
+            await engine.cancelOperations()
+            try persist(notify: false)
+            if timedOut { throw CLISyncError.timedOut }
+            if let failed { throw CLISyncError.failed(Self.plain(failed)) }
+        }
+        try persist(notify: false)
+        let failure: String? = if case let .notNow(reason) = status { reason } else { nil }
+        await engine.cancelOperations()
+        return CLIFlushResult(hostCount: snapshot.visible.count, unsent: file.unsent, zoneMade: file.zoneMade,
+                              failure: failure)
+    }
+
+    /// The account's status, or `CLISyncError.timedOut` once `timeout` passes without an answer (the call is left to
+    /// finish on its own).
+    public nonisolated static func accountStatus(of container: CKContainer, timeout: Duration) async throws
+        -> CKAccountStatus {
+        try await withCheckedThrowingContinuation { continuation in
+            let first = FirstResume(continuation)
+            container.accountStatus { status, error in
+                first.resume(error.map { .failure($0) } ?? .success(status))
+            }
+            let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+                first.resume(.failure(CLISyncError.timedOut))
+            }
+        }
+    }
+
+    private func flushPasses(_ engine: CKSyncEngine) async throws {
+        try await engine.fetchChanges()
+        for _ in 0..<2 {
+            enqueue(Set(file.unsent))
+            guard !engine.state.pendingRecordZoneChanges.isEmpty || !engine.state.pendingDatabaseChanges.isEmpty
+            else { return }
+            try await engine.sendChanges()
+            guard self.engine === engine else { return }
+        }
     }
 
     private func makeEngine(_ container: CKContainer) {
@@ -290,6 +477,7 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
 
     public func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext,
                                           syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        guard syncEngine === engine else { return nil } // paused or stopped: a stale engine sends nothing
         let pending = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
         guard !pending.isEmpty else { return nil }
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { id in

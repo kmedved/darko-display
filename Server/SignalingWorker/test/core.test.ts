@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { toBase64 } from "../src/auth";
 import { CloseCode, DETACHED_KEY, type Detached, LIMITS } from "../src/core";
-import { DeferredTurn, Harness, type Key, TTL, enrolled, newKey, until } from "./helpers";
+import { CloudflareTurn } from "../src/turn";
+import { DeferredTurn, GatedRevokeTurn, Harness, type Key, TTL, enrolled, newKey, until } from "./helpers";
 
 let hostKey: Key;
 let alice: Key; // allowlisted viewer
@@ -130,9 +131,70 @@ describe("allowlist", () => {
     await h.send(host, { t: "allow", v: 2, fps: [bob.fp] });
     expect(h.last(va)).toEqual({ t: "error", code: "not-allowed" });
     expect(h.closed.get(va)?.code).toBe(CloseCode.forbidden);
-    expect(h.last(host)).toEqual({ t: "peer-gone", sid: sidA });
+    expect(h.msgs(host).slice(-2)).toEqual([
+      { t: "peer-gone", sid: sidA },
+      { t: "allow-ok", v: 2 },
+    ]);
     expect(h.isOpen(vb)).toBe(true);
     expect(h.cf.revoked.sort()).toEqual(["user-1", "user-2"]);
+  });
+
+  it("acks only once the removed viewers' TURN credentials are revoked, live and detached", async () => {
+    const cf = new Harness(hostKey.room, enrolled(hostKey)).cf;
+    const turn = new GatedRevokeTurn(new CloudflareTurn("key-id", "api-token", cf.fetch));
+    const g = new Harness(hostKey.room, enrolled(hostKey), turn);
+    const host = await g.host(hostKey, allowAB());
+    expect(g.last(host)).toEqual({ t: "allow-ok", v: 1 });
+    const vb = await g.viewer(bob);
+    await g.disconnect(vb); // bob's session detaches: its credentials wait in the ledger
+    await g.viewer(alice); // alice's is live
+
+    const pending = g.send(host, { t: "allow", v: 2, fps: [] });
+    await until(() => turn.asked.length === 4);
+    expect(g.store.get("allow")).toEqual({ v: 2, fps: [] }); // stored, but not yet in effect
+    expect(g.of(host, "allow-ok")).toEqual([{ t: "allow-ok", v: 1 }]);
+    expect(turn.done).toEqual([]);
+
+    turn.open();
+    await pending;
+    expect(turn.done.sort()).toEqual(["user-1", "user-2", "user-3", "user-4"]);
+    expect(g.last(host)).toEqual({ t: "allow-ok", v: 2 });
+  });
+
+  it("acks versions in order: a newer allow waits for the older one's teardown", async () => {
+    const cf = new Harness(hostKey.room, enrolled(hostKey)).cf;
+    const turn = new GatedRevokeTurn(new CloudflareTurn("key-id", "api-token", cf.fetch));
+    const g = new Harness(hostKey.room, enrolled(hostKey), turn);
+    const host = await g.host(hostKey, allowAB());
+    await g.viewer(alice);
+
+    const two = g.send(host, { t: "allow", v: 2, fps: [bob.fp] }); // alice's revocation is gated
+    await until(() => turn.asked.length === 2);
+    const three = g.send(host, { t: "allow", v: 3, fps: [bob.fp] }); // nothing to tear down
+    await new Promise((r) => setTimeout(r, 5));
+    expect(g.of(host, "allow-ok")).toEqual([{ t: "allow-ok", v: 1 }]);
+
+    turn.open();
+    await Promise.all([two, three]);
+    expect(g.of(host, "allow-ok").map((m) => m.v)).toEqual([1, 2, 3]);
+    expect(g.store.get("allow")).toEqual({ v: 3, fps: [bob.fp] });
+  });
+
+  it("skips the ack when the host is gone before revocation finishes", async () => {
+    const cf = new Harness(hostKey.room, enrolled(hostKey)).cf;
+    const turn = new GatedRevokeTurn(new CloudflareTurn("key-id", "api-token", cf.fetch));
+    const g = new Harness(hostKey.room, enrolled(hostKey), turn);
+    const host = await g.host(hostKey, allowAB());
+    await g.viewer(alice);
+
+    const pending = g.send(host, { t: "allow", v: 2, fps: [bob.fp] });
+    await until(() => turn.asked.length === 2);
+    await g.disconnect(host);
+    turn.open();
+    await pending;
+    expect(turn.done.sort()).toEqual(["user-1", "user-2"]); // revocation still completes
+    expect(g.of(host, "allow-ok")).toEqual([{ t: "allow-ok", v: 1 }]);
+    expect(g.store.get("allow")).toEqual({ v: 2, fps: [bob.fp] });
   });
 });
 

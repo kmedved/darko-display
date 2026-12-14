@@ -13,9 +13,11 @@
 // addresses and its fallback (`connectTyped`, Wave 10B-2): a saved endpoint always pinned to the Mac's key, a name
 // only once the typed endpoint proved it holds that key; a newer Connect or Cancel ends the probe for an older one.
 // Synced through the user's private CloudKit database in team-signed builds (`DARKO_CLOUDKIT`), else kept on
-// this Mac.
+// this Mac. The Viewer owns the directory while it runs (`directory.lock`) and hands it to the fleet command line on
+// request (`DirectoryHandoffCoordinator`), taking the command line's edits back from the file.
 
 import AppKit
+import DarkoCore
 import DarkoDirect
 import DarkoRelay
 import DarkoSync
@@ -65,6 +67,10 @@ final class HostDirectoryModel {
     private(set) var autoUnlockRevision = 0
 
     @ObservationIgnored private var backend: (any HostDirectoryBackend)?
+    /// The owner lock and the fleet command line's handoff (nil without a directory).
+    @ObservationIgnored private var handoff: DirectoryHandoffCoordinator?
+    /// After every reload (the fleet status file).
+    @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private weak var app: (any ViewerAppControls)?
     @ObservationIgnored private var activeObserver: (any NSObjectProtocol)?
 
@@ -74,22 +80,27 @@ final class HostDirectoryModel {
         // (`start()`, the USB step) is never started: a Mac-to-Mac cable is already LAN.
         links = DirectLinks()
         pathDial = ViewerPathDial(links: links)
+        var store: HostDirectoryStore?
         do {
-            let store = HostDirectoryStore(url: try HostDirectoryStore.defaultURL())
-            backend = try Self.makeBackend(store: store)
+            let made = HostDirectoryStore(url: try HostDirectoryStore.defaultURL())
+            backend = try Self.makeBackend(store: made)
+            store = made
         } catch {
             problem = "Your Macs couldn’t be read: \(error.localizedDescription)"
         }
         backend?.onChange = { [weak self] in self?.reload() }
+        if let store, let backend {
+            handoff = DirectoryHandoffCoordinator(store: store, backend: backend) { [weak self] in self?.reload() }
+        }
         reload()
     }
 
-    /// At launch: the app to dial through, and sync.
+    /// At launch: the app to dial through, and sync once this Viewer holds the directory (`directory.lock`).
     func start(app: any ViewerAppControls) {
         self.app = app
-        guard backend != nil else { return }
+        guard let handoff else { return }
         Task { [weak self] in
-            await self?.backend?.start()
+            await handoff.start(app: app)
             self?.reload()
         }
         #if DARKO_CLOUDKIT
@@ -104,7 +115,12 @@ final class HostDirectoryModel {
         #endif
     }
 
+    /// The saved Macs as diagnostics: counts and the sync's state (`RedactedDiagnostics`).
+    var diagnostics: RedactedDiagnostics.Directory { RedactedDiagnostics.Directory(backend: backend) }
+
     private func reload() {
+        defer { onChange?() }
+        if problem == Self.busyProblem, !directoryBusy { problem = nil }
         hosts = backend?.hosts ?? []
         links.savedHosts = hosts // Direct Wireless tags verify against the saved keys
         #if DARKO_CLOUDKIT
@@ -118,7 +134,8 @@ final class HostDirectoryModel {
 
     // MARK: Backends
 
-    private static func makeBackend(store: HostDirectoryStore) throws -> any HostDirectoryBackend {
+    /// This build's backend for `store`: CloudKit when entitled, else this Mac's file (also the fleet command line's).
+    static func makeBackend(store: HostDirectoryStore) throws -> any HostDirectoryBackend {
         #if DARKO_CLOUDKIT
         // A build without the iCloud entitlement would stop at CloudKit's first call: keep it local then.
         if let container = iCloudContainer() {
@@ -130,7 +147,7 @@ final class HostDirectoryModel {
 
     #if DARKO_CLOUDKIT
     /// The CloudKit container this build is entitled to (`iCloud.$(DARKO_BUNDLE_PREFIX)`).
-    private static func iCloudContainer() -> String? {
+    static func iCloudContainer() -> String? {
         guard let task = SecTaskCreateFromSelf(nil),
               let value = SecTaskCopyValueForEntitlement(
                   task, "com.apple.developer.icloud-container-identifiers" as CFString, nil),
@@ -138,8 +155,9 @@ final class HostDirectoryModel {
         return containers.first
     }
 
+    /// Not while the fleet command line holds the directory: a stopped engine's fetch would start syncing again.
     private func fetchNow() {
-        guard let cloud = backend as? CloudHostDirectory else { return }
+        guard let cloud = backend as? CloudHostDirectory, handoff?.ownsDirectory == true else { return }
         Task { await cloud.fetchNow() }
     }
 
@@ -156,11 +174,30 @@ final class HostDirectoryModel {
 
     // MARK: Saving
 
+    /// The fleet command line holds the directory (`DirectoryHandoffCoordinator.ownsDirectory`): the backend's copy is
+    /// from before its edits, so nothing is written until the Viewer has the file back and has reloaded it.
+    private var directoryBusy: Bool { handoff.map { !$0.ownsDirectory } ?? false }
+    private static let busyProblem = "Your Macs are being updated from the command line. Try again in a moment."
+
+    /// A change the user asked for may be written now; when not (`directoryBusy`), says so.
+    private func mayEditDirectory() -> Bool {
+        guard directoryBusy else { return true }
+        problem = Self.busyProblem
+        return false
+    }
+
     /// A session's key was proved (its TLS handshake and HELLO): the Host goes into the directory under that key,
     /// with this address. An address the directory holds under another key is left as it is, as a `KeyConflict`.
+    /// Bookkeeping, not an edit: skipped while the command line holds the directory, and it never brings back a Mac
+    /// that was removed (the command line's `hosts remove` among them) (`restoringRemoved: false`).
     func sessionVerified(host: String, port: UInt16, fingerprint: String) {
         let fp = HostRecordV1.canonicalFingerprint(fingerprint)
         guard let backend, fp.count == 64, fp.allSatisfy(\.isHexDigit) else { return }
+        guard !directoryBusy else {
+            SessionLog.shared.write("directory",
+                                    "skipped saving host_fp=\(fp.prefix(16)): the fleet command line holds it")
+            return
+        }
         let address = HostAddress(kind: Self.kind(of: host), host: host, port: port)
         if let other = backend.hosts.first(where: { $0.fp != fp && $0.addrs.contains { $0.pinKey == address.pinKey } }) {
             let conflict = KeyConflict(address: address, savedName: other.name, savedFingerprint: other.fp,
@@ -174,13 +211,14 @@ final class HostDirectoryModel {
         // A Mac whose old key Forget Saved Key removed comes back under the key just proved, named and set up as it
         // was, with its other addresses (`ForgottenHosts`); `save` then finds the address already there.
         do {
-            if let restored = try forgotten.restore(at: address, fingerprint: fp, in: backend) {
+            if let restored = try forgotten.restore(at: address, fingerprint: fp, in: backend,
+                                                    restoringRemoved: false) {
                 SessionLog.shared.write("forget_key", "restored host_fp=\(fp.prefix(16)) addrs=\(restored.addrs.count)")
             }
         } catch {
             problem = "Couldn’t save the Mac’s new key: \(error.localizedDescription)"
         }
-        save(address: address, fingerprint: fp, name: nil)
+        save(address: address, fingerprint: fp, name: nil, restoringRemoved: false)
     }
 
     // MARK: Forget Saved Key
@@ -196,7 +234,7 @@ final class HostDirectoryModel {
     /// row (or a typed Connect that matched it) seeded the old key back and met the same alert again.
     func hostKeyForgotten(host: String, port: UInt16, fingerprint: String) {
         cancelProbe()
-        guard let backend else { return }
+        guard let backend, mayEditDirectory() else { return }
         let result: ForgottenHostKey
         do {
             result = try forgotten.forgetKey(fingerprint, host: host, port: port, in: backend)
@@ -285,7 +323,7 @@ final class HostDirectoryModel {
     /// "Key Changed" confirmed: the address moves to the presented key (keeping the saved name); a record left with
     /// no address is removed everywhere.
     func acceptPresentedKey(_ conflict: KeyConflict) {
-        guard let backend else { return }
+        guard let backend, mayEditDirectory() else { return }
         let now = Date()
         do {
             for var other in backend.hosts where other.fp != conflict.presentedFingerprint
@@ -317,6 +355,7 @@ final class HostDirectoryModel {
     }
 
     func remove(_ record: HostRecordV1) {
+        guard mayEditDirectory() else { return }
         do {
             try backend?.remove(fingerprint: record.fp, at: Date())
         } catch {
@@ -345,7 +384,7 @@ final class HostDirectoryModel {
     /// "Curtain Screen While Connected" (per Mac, synced with the record): the Viewer asks for the Privacy Curtain
     /// right after each session's `EXT_HELLO` when the Host offers it. Off is stored as nil (the default).
     func setCurtainOnConnect(_ on: Bool, for record: HostRecordV1) {
-        guard let backend, var current = backend.record(fingerprint: record.fp), !current.removed,
+        guard mayEditDirectory(), let backend, var current = backend.record(fingerprint: record.fp), !current.removed,
               (current.curtainOnConnect == true) != on else { return }
         current.curtainOnConnect = on ? true : nil
         current.editedAt = HostRecordV1.quantized(Date())
@@ -363,9 +402,11 @@ final class HostDirectoryModel {
         return hosts.first { $0.fp == fp && !$0.removed }
     }
 
-    private func save(address: HostAddress, fingerprint fp: String, name: String?) {
+    /// `restoringRemoved` false: over a removed Mac, nothing (a connect's bookkeeping).
+    private func save(address: HostAddress, fingerprint fp: String, name: String?, restoringRemoved: Bool = true) {
         guard let backend else { return }
         let existing = backend.record(fingerprint: fp)
+        if existing?.removed == true, !restoringRemoved { return }
         if let existing, existing.addrs.contains(where: { $0.pinKey == address.pinKey }), name == nil { return }
         let addrs = (existing?.addrs ?? []).filter { $0.pinKey != address.pinKey } + [address]
         // The relay overrides and the curtain choice ride along (an address saved must not reset them).
@@ -373,7 +414,7 @@ final class HostDirectoryModel {
                                   addrs: addrs, prefs: existing?.prefs ?? .empty, editedAt: Date(),
                                   relay: existing?.relay, curtainOnConnect: existing?.curtainOnConnect)
         do {
-            try backend.save(record)
+            try backend.save(record, restoringRemoved: restoringRemoved)
             problem = nil
         } catch {
             problem = "Couldn’t save “\(record.name)”: \(error.localizedDescription)"

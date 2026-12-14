@@ -45,7 +45,8 @@ extension FidelityMode {
         case .strictLossless:
             "Every pixel exactly as the Mac draws it: no video, nothing lossy first. Motion uses more bandwidth."
         case .compressed:
-            "For slow networks: video and tiles kept to a lower rate, motion smoother than sharp."
+            "Data Saver for metered or slow networks (a phone hotspot, a train’s Wi-Fi): video and tiles kept to a "
+                + "lower rate and a smaller picture, motion smoother than sharp."
         }
     }
 }

@@ -8,7 +8,9 @@ public enum FidelityMode: UInt8, Codable, Sendable, CaseIterable {
     /// Every presented pixel is exact (relative to the 8-bit sRGB capture): no video, no lossy first paint, no
     /// capture halving.
     case strictLossless = 1
-    /// Thin links: capped video and tile rates, optional capture scale.
+    /// Data Saver: the preset for metered or slow links (a phone hotspot, a train's Wi-Fi). Capped video and tile
+    /// rates and a smaller capture (`CompressedParams.default`): far fewer bytes, motion smoother than sharp, never
+    /// exact. Shown as "Compressed"; the wire value and the knobs (`FidelityKnobs`) are unchanged.
     case compressed = 2
 
     public static let `default`: FidelityMode = .hybridAuto

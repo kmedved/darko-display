@@ -17,11 +17,19 @@ import SwiftUI
 @MainActor
 func makeViewerExtensions() -> [any ViewerExtension] { [DarkoViewerExtension()] }
 
+/// Darko Viewer's command line, run before the app starts (`ViewerAppDelegate.main`): `--fleet <verb>`
+/// (`ViewerFleetCLI`) exits with its code; anything else launches the Viewer.
+@MainActor
+func handleViewerCLI(_ args: [String]) -> Int32? {
+    FleetCLIRunner.fleetArguments(args).map(ViewerFleetCLI.run)
+}
+
 /// darko-display on the Mac Viewer: the fidelity mode and the Mac's sound (`DarkoViewerSession`, attached to each
 /// dial before it starts), the Zero-VPN relay or Direct Wireless link a saved Mac's Connect races for
 /// (`ViewerPathDial`), All Screens and Next / Previous Screen (`AllScreensPanel`), Auto-Unlock (`MacAutoUnlock`), the
 /// Privacy Curtain (`PrivacyCurtainControl`), the input lease's pause (`InputLeaseHUD`), their settings and View menu
-/// items, and the host directory in the connect window.
+/// items, the host directory in the connect window, and for the fleet command line and support, `viewer-status.json`
+/// (`ViewerStatusWriter`) and Copy Diagnostics (for AI)… (`DiagnosticsSheet.swift`).
 @MainActor
 final class DarkoViewerExtension: ViewerExtension {
     let settings: DarkoViewerSettings
@@ -31,6 +39,7 @@ final class DarkoViewerExtension: ViewerExtension {
     let screens: AllScreensPanel
     let curtain: PrivacyCurtainControl
     private let leaseHUD = InputLeaseHUD()
+    private var statusWriter: ViewerStatusWriter?
     /// Auto-Unlock for the dial in progress (a pinned dial to a Mac with it on).
     private(set) var autoUnlock: MacAutoUnlock?
     private var session: DarkoViewerSession { settings.session }
@@ -64,6 +73,12 @@ final class DarkoViewerExtension: ViewerExtension {
     func viewerDidLaunch(_ app: any ViewerAppControls) {
         directory.start(app: app)
         leaseHUD.attach(app)
+        let writer = ViewerStatusWriter(session: { [weak self] in self?.diagnosticsSession() ?? .idle },
+                                        directory: { [weak self] in self?.directory.diagnostics
+                                            ?? .init(syncStatus: .off, savedHostCount: 0) })
+        directory.onChange = { [weak writer] in writer?.poke() }
+        writer.start()
+        statusWriter = writer
         // The sound's timing follows the panel's refresh rate: ProMotion, or the window moved to another display.
         for name in [NSApplication.didChangeScreenParametersNotification, NSWindow.didChangeScreenNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
@@ -78,11 +93,17 @@ final class DarkoViewerExtension: ViewerExtension {
     }
 
     func settingsPictureSection() -> AnyView? {
-        AnyView(DarkoPictureSettings(settings: settings, live: live, curtain: curtain))
+        AnyView(DarkoPictureSettings(settings: settings, live: live, curtain: curtain) { [weak self] in
+            self?.showDiagnostics()
+        })
     }
 
     func viewMenuItems() -> [NSMenuItem] {
         menu.items()
+    }
+
+    func helpMenuItems() -> [NSMenuItem] {
+        [ViewerActionMenuItem(title: "Copy Diagnostics (for AI)…") { [weak self] in self?.showDiagnostics() }]
     }
 
     /// A typed address that is plainly one saved Mac runs that Mac's LAN-first race (`HostDirectoryModel.connectTyped`).
@@ -158,6 +179,7 @@ final class DarkoViewerExtension: ViewerExtension {
         directory.links.setConnected(true)
         watchForHello(generation: generation)
         watchForExtHello(generation: generation)
+        statusWriter?.sessionStarted()
     }
 
     func sessionDidEnd() {
@@ -174,6 +196,7 @@ final class DarkoViewerExtension: ViewerExtension {
         curtain.dialEnded(failed: failed)
         directory.pathDial.sessionEnded(failed: failed, deviceName: lastTarget?.deviceName ?? ViewerSession.computerName)
         directory.links.setConnected(false)
+        statusWriter?.sessionEnded()
     }
 
     // MARK: The session's callbacks (set once; each reads the dial in progress)
@@ -216,6 +239,7 @@ final class DarkoViewerExtension: ViewerExtension {
         } else {
             leaseHUD.hide()
         }
+        statusWriter?.poke()
     }
 
     /// What `makeController(for:)` was asked for this dial (nil: another address's).
@@ -278,6 +302,7 @@ final class DarkoViewerExtension: ViewerExtension {
         // Wi-Fi is remembered for Direct Wireless.
         directory.pathDial.sessionReady(pathKind: dial.controller.pathInfo.kind)
         autoUnlock?.sessionReady(features: session.activeFeatures, path: unlockPath, observedFingerprint: observed)
+        statusWriter?.poke()
     }
 
     // MARK: The Host's EXT_HELLO
@@ -420,11 +445,12 @@ final class DarkoViewerSettings {
 // MARK: - Settings › Picture
 
 /// The rows at the end of Settings › Picture: the fidelity mode, the sound, the session's path, the Privacy Curtain
-/// (while the Host offers it), and the Zero-VPN relay.
+/// (while the Host offers it), the Zero-VPN relay, and Copy Diagnostics (for AI)….
 struct DarkoPictureSettings: View {
     let settings: DarkoViewerSettings
     let live: DarkoLiveConnection
     let curtain: PrivacyCurtainControl
+    let showDiagnostics: () -> Void
 
     var body: some View {
         FidelityPicker(settings: settings)
@@ -434,5 +460,9 @@ struct DarkoPictureSettings: View {
             PrivacyCurtainRows(curtain: curtain)
         }
         RelaySettingsRows()
+        LabeledContent("Troubleshooting") {
+            Button("Copy Diagnostics (for AI)…", action: showDiagnostics)
+                .help("Shows what would be copied first: counts, states and timings, never addresses, names or keys.")
+        }
     }
 }

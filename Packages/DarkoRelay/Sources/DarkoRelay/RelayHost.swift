@@ -49,6 +49,12 @@ public final class RelayHost {
     public private(set) var isOnline = false
     /// What was last published (canonical, sorted).
     public private(set) var allowedViewers: [String] = []
+    /// The `v` of the last `allow` posted (0: none yet). Monotonic: a republish (reconnect, rollback) only raises it.
+    public private(set) var publishedAllowVersion: Int64 = 0
+    /// The highest `v` the Worker acked. The Worker sends `allow-ok` only after it has ended every live session
+    /// and revoked every TURN credential of a viewer the list dropped, so `ackedAllowVersion >=
+    /// publishedAllowVersion` means the current list is in force at the relay, not merely stored.
+    public private(set) var ackedAllowVersion: Int64 = 0
     /// Relay sessions negotiating or carrying media.
     public var liveSessionCount: Int { sessions.count }
     public var onLog: ((String) -> Void)?
@@ -63,7 +69,10 @@ public final class RelayHost {
     /// Every session not yet ended, by `sid`; connected ones stay here across socket drops (Carbon #1).
     private var sessions: [String: ICESession] = [:]
     private var storedVersion: Int64 = 0
-    private var lastSentVersion: Int64 = 0
+    /// The current `allowedViewers` changed while offline and has not been posted yet.
+    private var allowUnpublished = false
+    /// `waitForAllowAck` callers, each resumed once: acked (true), or offline / stopped / timed out (false).
+    private var allowWaiters: [UUID: (minVersion: Int64, continuation: CheckedContinuation<Bool, Never>)] = [:]
 
     /// - Parameter attachRemotePath: `HostControls.attachRemotePath` (QUICServer `.remotePinnedOnly`).
     public init(configuration: Configuration, signer: any RelaySigning,
@@ -100,7 +109,30 @@ public final class RelayHost {
         let list = Self.canonical(fingerprints)
         guard list != allowedViewers else { return }
         allowedViewers = list
+        allowUnpublished = true
         publishAllow()
+    }
+
+    /// Waits until the Worker acks an allowlist at least as new as `minVersion` (pass `publishedAllowVersion` read
+    /// right after `setAllowedViewers`). False at once while offline or with the current list still unposted (the
+    /// relay can't have applied it; detached TURN credentials stay valid until it does), false if the socket drops
+    /// or `stop()` runs while waiting, and false after `timeout`. Lets a revocation tell "acked" from "relay pending".
+    public func waitForAllowAck(minVersion: Int64, timeout: Duration) async -> Bool {
+        guard isOnline, !allowUnpublished else { return false }
+        if ackedAllowVersion >= minVersion { return true }
+        let id = UUID()
+        let timer = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            self?.resolveAllowWaiter(id, acked: false)
+        }
+        defer { timer.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                allowWaiters[id] = (minVersion, continuation)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.resolveAllowWaiter(id, acked: false) }
+        }
     }
 
     /// Shutdown: every relay session ends with `bye` (revoking its TURN credentials), then the socket closes.
@@ -113,6 +145,7 @@ public final class RelayHost {
         client = nil
         pump = nil
         setOnline(false)
+        resolveAllowWaiters(acked: false)
     }
 
     // MARK: - Events
@@ -140,6 +173,10 @@ public final class RelayHost {
             publishAllow()
         case .allowOK(let v):
             storedVersion = max(storedVersion, v)
+            ackedAllowVersion = max(ackedAllowVersion, v)
+            for (id, waiter) in allowWaiters where waiter.minVersion <= ackedAllowVersion {
+                resolveAllowWaiter(id, acked: true)
+            }
         case .error(let code, let v, _) where code == SignalingMessage.allowRollbackCode:
             storedVersion = max(storedVersion, v ?? 0)
             publishAllow()
@@ -194,14 +231,24 @@ public final class RelayHost {
 
     private func publishAllow() {
         guard isOnline, let client else { return }
-        let v = max(nowMS(), max(storedVersion, lastSentVersion) + 1)
-        lastSentVersion = v
+        let v = max(nowMS(), max(storedVersion, publishedAllowVersion) + 1)
+        publishedAllowVersion = v
+        allowUnpublished = false
         client.post(.allow(v: v, fps: allowedViewers))
+    }
+
+    private func resolveAllowWaiter(_ id: UUID, acked: Bool) {
+        allowWaiters.removeValue(forKey: id)?.continuation.resume(returning: acked)
+    }
+
+    private func resolveAllowWaiters(acked: Bool) {
+        for id in Array(allowWaiters.keys) { resolveAllowWaiter(id, acked: acked) }
     }
 
     private func setOnline(_ online: Bool) {
         guard online != isOnline else { return }
         isOnline = online
+        if !online { resolveAllowWaiters(acked: false) }
         onOnlineChange?(online)
     }
 

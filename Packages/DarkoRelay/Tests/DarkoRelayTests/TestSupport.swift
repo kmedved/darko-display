@@ -205,6 +205,10 @@ actor FakeRelayRoom {
     private(set) var hellos: [RelayRole] = []
     private(set) var welcomed: [String] = []
     private(set) var badSignatures = 0
+    /// While set, an `allow` is stored at once but its `allow-ok` waits for `releaseAllowAcks()`: the Worker still
+    /// tearing down the dropped viewers' sessions and TURN credentials.
+    private(set) var holdsAllowAcks = false
+    private var heldAllowAcks: [(id: Int, v: Int64)] = []
 
     init(viewerICE: [ICEServer] = [], hostICE: [ICEServer] = []) {
         self.viewerICE = viewerICE
@@ -217,6 +221,16 @@ actor FakeRelayRoom {
 
     var hostOnline: Bool { conns.values.contains { $0.role == .host } }
     var liveSessions: Int { sessions.count }
+
+    func holdAllowAcks() { holdsAllowAcks = true }
+
+    /// Sends every held `allow-ok` (to sockets still open) and stops holding.
+    func releaseAllowAcks() async {
+        holdsAllowAcks = false
+        let held = heldAllowAcks
+        heldAllowAcks = []
+        for ack in held { await send(ack.id, .allowOK(v: ack.v)) }
+    }
 
     /// Every socket closes at once (Cloudflare recycling sockets, 1001).
     func dropAll() {
@@ -308,7 +322,11 @@ actor FakeRelayRoom {
             } else {
                 allowVersion = v
                 allowList = fps
-                await send(id, .allowOK(v: v))
+                if holdsAllowAcks {
+                    heldAllowAcks.append((id, v))
+                } else {
+                    await send(id, .allowOK(v: v))
+                }
             }
         case .sig(let sid, _, _):
             guard let s = sessions[sid], s.viewer == id || s.host == id else {

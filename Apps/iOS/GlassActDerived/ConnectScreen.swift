@@ -599,6 +599,13 @@ struct SettingsSheet: View {
                     Text("Macs you allow remember this key. It stays on this device.")
                 }
                 Section {
+                    NavigationLink("Copy Diagnostics (for AI)…") { DiagnosticsView(model: model) }
+                        .accessibilityIdentifier("darko.diagnostics")
+                } footer: {
+                    Text("Counts, states and timings to paste into a chat with an AI assistant. Never addresses, Mac "
+                         + "names, full keys or passwords.")
+                }
+                Section {
                     LabeledContent("Version", value: Bundle.main.versionDescription)
                     NavigationLink("Acknowledgements") { AcknowledgementsView() }
                         .accessibilityIdentifier("darko.acknowledgements")

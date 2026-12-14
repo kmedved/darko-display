@@ -13,6 +13,7 @@
 // over Direct Wireless is saved with its key and no address (its Bonjour name is no address); no alert or sheet here
 // shows over the app lock; the cover's list says when a Mac is asking its user or wants a sign-in, and in a session
 // ends it before dialing another Mac.
+import DarkoCore
 import DarkoRelay
 import DarkoSync
 import DuoDerived
@@ -123,6 +124,9 @@ final class HostDirectoryModel {
     }
 
     private func reload() { hosts = backend?.hosts ?? [] }
+
+    /// The saved Macs as diagnostics: counts and the sync's state (`RedactedDiagnostics`, Copy Diagnostics (for AI)…).
+    var diagnostics: RedactedDiagnostics.Directory { RedactedDiagnostics.Directory(backend: backend) }
 
     // MARK: Addresses
 

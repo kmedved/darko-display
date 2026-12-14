@@ -189,7 +189,7 @@ standard base64 with padding.
 | 1 | server → client, on connect | `{"t":"challenge","nonce":"<b64, 32 bytes>","exp":<ms>}` (expires after 30 s) |
 | 2 | client → server, first and only unauthenticated message | `{"t":"hello","role":"host"\|"viewer","nonce":"<echo>","pub":"<b64 X9.63, 65 bytes>","ts":<unix ms>,"sig":"<b64 X9.62 DER>","dev":"<≤64 UTF-8 bytes, optional>"}` |
 | 3a | server → host | `{"t":"ready","v":<stored allowlist version, 0 if none>}` |
-| 3a | host → server | `{"t":"allow","v":<int>,"fps":["<64 hex>",…]}`. The reply is `{"t":"allow-ok","v"}`, or `{"t":"error","code":"allow-rollback","v":<stored>}` if `v` ≤ the stored version |
+| 3a | host → server | `{"t":"allow","v":<int>,"fps":["<64 hex>",…]}`. The reply is `{"t":"allow-ok","v"}`, sent only once every live session and unexpired TURN credential of a viewer the list dropped has been ended and revoked (nothing, if the host disconnected meanwhile), or `{"t":"error","code":"allow-rollback","v":<stored>}` if `v` ≤ the stored version |
 | 3b | server → viewer | `{"t":"welcome","sid":"<24 hex>","ice":[{"urls":[…],"username","credential"}]}` |
 | 3b | server → host | `{"t":"incoming","sid","viewerFp":"<64 hex>","dev","ice":[…]}` (the host's own credential) |
 | 3b | server → viewer | `{"t":"host-offline"}`, then close 4404. Nothing is minted. |
