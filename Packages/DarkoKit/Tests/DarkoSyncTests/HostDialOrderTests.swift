@@ -4,6 +4,29 @@ import Testing
 
 /// The dial order: a LAN address verified on this device's link beats a sticky Tailscale "last worked"
 /// address; everything else keeps its old order, and nothing is dropped.
+@Suite struct DialRulesTests {
+    @Test(arguments: [
+        ("studio.local", true), ("Studio.local.", true), ("fe80::1c2b", true), ("[fe80::1%en0]", true), ("febf::1", true),
+        ("10.8.0.5", false), ("192.168.1.20", false), ("172.16.4.2", false), ("fd12:3456::1", false),
+        ("203.0.113.9", false), ("studio.example.com", false), ("studio", false), ("100.101.1.2", false),
+        ("fec0::1", false), ("fe8::1", false),
+    ]) func linkLocalIsOnlyWhatSaysSo(host: String, linkLocal: Bool) {
+        #expect(HostAddress(kind: .lan, host: host).isLinkLocal == linkLocal)
+    }
+
+    /// A typed endpoint is redialed alone; one that is plainly a saved Mac's, at its addresses (a custom port keeps to
+    /// that port); the Mac's row, at all of them.
+    @Test func redialsTryOnlyWhatTheConnectAllowed() {
+        let lan = HostAddress(kind: .lan, host: "192.168.1.20"), tailnet = HostAddress(kind: .tailscale, host: "100.101.1.2")
+        let custom = HostAddress(kind: .lan, host: "192.168.1.20", port: 5000)
+        let all = [lan, tailnet, custom]
+        for target in all { #expect(DialAuthority.endpoint.redialed(all, of: target) == []) }
+        #expect(DialAuthority.addresses.redialed(all, of: tailnet) == all)
+        #expect(DialAuthority.addresses.redialed(all, of: custom) == [custom])
+        #expect(DialAuthority.everyPath.redialed(all, of: custom) == all)
+    }
+}
+
 @Suite struct HostDialOrderTests {
     /// This device on 192.168.50.0/24 (en0) and a ULA 2001:db8:50::/64; a Tailscale tunnel isn't listed
     /// (point-to-point).

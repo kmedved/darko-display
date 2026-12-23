@@ -1,5 +1,6 @@
 import DarkoCore
 import Foundation
+import os
 import Testing
 
 /// The fleet command line's shared parts. Exit codes are a contract with scripts/darko-fleet and
@@ -60,6 +61,36 @@ struct FleetCLITests {
     @Test func encodesCodableValuesAsJSON() throws {
         struct Sample: Encodable { var when = Date(timeIntervalSince1970: 0); var count = 2; var name: String? }
         #expect(try FleetJSON(encoding: Sample()) == ["when": "1970-01-01T00:00:00Z", "count": 2])
+    }
+
+    /// Another process looking while a file is written never finds it open to others: not the file, nor the one it is
+    /// written to first.
+    @Test func aFileIsNeverWiderThan0600WhileItIsWritten() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "darko-mode-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.path
+        let (writing, seen) = (OSAllocatedUnfairLock(initialState: true), OSAllocatedUnfairLock(initialState: Set<mode_t>()))
+        let (watching, watched) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        try FleetFiles.writeAtomically(Data(), to: folder.appending(path: "status"))
+        Thread.detachNewThread {
+            while writing.withLock({ $0 }) {
+                for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
+                    var info = stat()
+                    guard stat(path + "/" + name, &info) == 0 else { continue }
+                    let mode = info.st_mode & 0o777
+                    _ = seen.withLock { $0.insert(mode) }
+                    watching.signal()
+                }
+            }
+            watched.signal()
+        }
+        watching.wait()
+        for _ in 0 ..< 8 { try FleetFiles.writeAtomically(Data(count: 64 << 20), to: folder.appending(path: "status")) }
+        writing.withLock { $0 = false }
+        watched.wait()
+        #expect(seen.withLock { $0 } == [0o600])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: path) == ["status"], "no temporary file is left")
     }
 
     @Test func statusFilesAre0600AndReplacedWhole() throws {

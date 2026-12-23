@@ -13,10 +13,10 @@ public import DarkoCore
 @Observable
 public final class PrivacyCurtainControl {
     private let session: DarkoViewerSession
-    /// What this run of dials last asked for (nil: nothing yet, so the saved Mac's setting applies).
+    /// What the person last chose in this run of dials (nil: nothing yet, so the saved Mac's setting applies).
     private var wanted: Bool?
-    /// The `seq` of a `CURTAIN_SET` the Host hasn't answered yet.
-    private var pendingSeq: UInt16?
+    /// The `CURTAIN_SET` the Host hasn't answered yet.
+    private var pending: (seq: UInt16, enabled: Bool)?
     @ObservationIgnored private var seq: UInt16 = 0
     /// Which Mac the run of dials is for (canonical; nil until a trust-on-first-use dial has seen its key).
     @ObservationIgnored private var fingerprint: String?
@@ -31,7 +31,7 @@ public final class PrivacyCurtainControl {
     public var isOffered: Bool { session.activeFeatures.contains(.privacyCurtain) }
 
     /// What was asked of the Host and it hasn't answered yet.
-    public var asked: Bool? { pendingSeq == nil ? nil : wanted }
+    public var asked: Bool? { pending?.enabled }
 
     /// The curtain as the Host last reported it.
     public var state: DarkoCurtainState? { session.curtainState }
@@ -45,7 +45,7 @@ public final class PrivacyCurtainControl {
     /// starts from that Mac's saved setting.
     public func dialWillStart(fingerprint: String?) {
         appliedThisDial = false
-        pendingSeq = nil
+        pending = nil
         let fp = Self.canonical(fingerprint)
         guard fp == nil || fp != self.fingerprint else { return }
         self.fingerprint = fp
@@ -55,19 +55,20 @@ public final class PrivacyCurtainControl {
     /// The dial's connection ended. Unless the app redials the same Mac, the run is over: the next Connect starts from
     /// the saved setting.
     public func dialEnded(redials: Bool) {
-        pendingSeq = nil
+        pending = nil
         guard !redials else { return }
         fingerprint = nil
         wanted = nil
     }
 
     /// The Host's `EXT_HELLO` is in, on a connection to the Mac with this key: once a dial, asks for the curtain when
-    /// this run wants it. Nothing is sent to leave it off.
+    /// this run wants it. The saved setting's raise is no choice of the person's: a redial reads the setting again.
+    /// Nothing is sent to leave it off.
     public func extHelloArrived(fingerprint: String?, curtainOnConnect: Bool) {
         guard isOffered, !appliedThisDial else { return }
         appliedThisDial = true
         if let fp = Self.canonical(fingerprint) { self.fingerprint = fp }
-        if wanted ?? curtainOnConnect { set(true) }
+        if wanted ?? curtainOnConnect { ask(true) }
     }
 
     private static func canonical(_ fingerprint: String?) -> String? {
@@ -76,20 +77,28 @@ public final class PrivacyCurtainControl {
 
     // MARK: Asking
 
-    /// False when the Host doesn't offer the curtain on this connection.
+    /// The person's switch. False when the Host doesn't offer the curtain on this connection.
     @discardableResult
     public func set(_ enabled: Bool) -> Bool {
+        guard ask(enabled) else { return false }
+        wanted = enabled
+        return true
+    }
+
+    @discardableResult
+    private func ask(_ enabled: Bool) -> Bool {
         seq = seq == .max ? 1 : seq + 1 // 0 is the Host's unsolicited state
         guard session.sendCurtainSet(DarkoCurtainSet(seq: seq, enabled: enabled)) else { return false }
-        wanted = enabled
-        pendingSeq = seq
+        pending = (seq, enabled)
         onLog?("darko: privacy curtain \(enabled ? "on" : "off") asked (seq \(seq))")
         return true
     }
 
     /// Every `CURTAIN_STATE` (`DarkoViewerSession.onCurtainState`).
     public func stateArrived(_ state: DarkoCurtainState) {
-        if state.seq == pendingSeq { pendingSeq = nil }
+        // `off` is no answer to a raise: the Host is still keeping the curtain out of its capture, and says next that it
+        // is up, or why it can't be.
+        if let asked = pending, state.seq == asked.seq, !(asked.enabled && state.status == .off) { pending = nil }
         // Someone unlocked at the Mac: it stays theirs, and no redial of this run raises the curtain again.
         if state.status == .takenBack { wanted = false }
         onLog?("darko: privacy curtain \(state.active ? "up" : "down"): \(state.status) seq \(state.seq) "

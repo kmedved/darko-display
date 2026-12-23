@@ -115,4 +115,28 @@ struct HostKeyRotationTests {
         #expect(model.hostKey == Self.oldFP, "the entered key stays for the person to clear")
         #expect(model.directory.hosts.map(\.name) == ["Mac mini"])
     }
+
+    @Test("When no address answers the race they are dialed in turn, pinned, past one that stays silent")
+    func silentRaceDialsTheNextAddress() throws {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        for address in [Self.tailnet, Self.lan] {
+            model.directory.recordConnection(fingerprint: Self.oldFP, name: "MacBook Pro (M5)", address: address,
+                                             prefs: .empty)
+        }
+        let saved = try #require(model.directory.hosts.first)
+        model.connect(to: saved)
+        var dialed: [String] = []
+        for _ in 0 ..< 3 {
+            #expect(model.controller == nil)
+            model.raceFinished(.unanswered(otherKey: nil))
+            #expect(model.controller != nil && model.dialPin == Self.oldFP)
+            dialed.append(model.host)
+            model.controller?.onConnectionFailed?()
+            model.connect() // the redial, before its delay
+        }
+        let order = try #require(model.directoryDial).addresses.map(\.host)
+        #expect(dialed == [order[0], order[1], order[0]])
+        model.cancel()
+    }
 }

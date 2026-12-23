@@ -821,6 +821,58 @@ extension DarkoEngineTests {
         rig.end()
     }
 
+    /// The Host answers a raise with `off` while it keeps the curtain out of its capture, and `active` once that holds:
+    /// asked for until then, never up. A refusal, or `off` for a lift, settles it.
+    @Test func m3_curtainControl_offIsNoAnswerToARaise() async throws {
+        let rig = Rig("curtainPreparing")
+        rig.host.onCurtainSet = { set, _ in DarkoCurtainState(seq: set.seq, active: false, status: .off) }
+        let control = PrivacyCurtainControl(session: rig.viewer)
+        rig.viewer.onCurtainState = { control.stateArrived($0) }
+        try await rig.startAndOpen()
+
+        #expect(control.set(true))
+        #expect(await rig.until { rig.viewer.curtainState?.seq == 1 })
+        #expect(control.asked == true && control.isOn && control.state?.active == false, "asked for, not up")
+        rig.host.sendCurtainState(DarkoCurtainState(seq: 1, active: true, status: .active, screens: 1))
+        #expect(await rig.until { control.asked == nil })
+        #expect(control.isOn && control.state?.active == true)
+
+        #expect(control.set(false))
+        #expect(await rig.until { control.asked == nil })
+        #expect(!control.isOn)
+
+        #expect(control.set(true))
+        rig.host.sendCurtainState(DarkoCurtainState(seq: 3, active: false, status: .unsupported))
+        #expect(await rig.until { control.asked == nil })
+        #expect(!control.isOn, "refused")
+        rig.end()
+    }
+
+    /// Raised by the saved setting, the curtain follows that setting on a redial; the person's own choice outlasts it.
+    @Test func m3_curtainControl_theSavedSettingIsNoChoice() async throws {
+        let rig = Rig("curtainSetting")
+        rig.host.onCurtainSet = { set, _ in
+            DarkoCurtainState(seq: set.seq, active: set.enabled, status: set.enabled ? .active : .off)
+        }
+        let control = PrivacyCurtainControl(session: rig.viewer)
+        rig.viewer.onCurtainState = { control.stateArrived($0) }
+        try await rig.startAndOpen()
+        let mac = String(repeating: "a", count: 64)
+        func raises(savedSetting: Bool) -> Bool {
+            control.dialWillStart(fingerprint: mac)
+            control.extHelloArrived(fingerprint: mac, curtainOnConnect: savedSetting)
+            defer { control.dialEnded(redials: true) }
+            return control.asked == true
+        }
+
+        #expect(raises(savedSetting: true))
+        #expect(!raises(savedSetting: false), "turned off in Mac Settings meanwhile")
+        #expect(raises(savedSetting: true))
+        #expect(control.set(false))
+        #expect(!raises(savedSetting: true), "lowered by the person")
+        rig.end()
+    }
+
     // MARK: Paths and Picture in Picture
 
     /// USB is home for the sound; peer-to-peer Wi‑Fi (AWDL) is away, as WAN, ICE and relayed paths are.

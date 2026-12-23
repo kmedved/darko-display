@@ -302,7 +302,7 @@ struct WindowLedgerStoreTests {
         let crashed = FakeMac()
         crashed.add(7, original)                                // nothing moved before the crash
         let url = temporaryLedger().url
-        try? WindowLedgerStore.atomicWrite(atCrash ?? Data(), to: url)
+        try? FleetFiles.writeAtomically(atCrash ?? Data(), to: url)
         let next = WindowLedgerStore(url: url, now: { Date() })
         #expect(next.entry(7)?.pendingAsked == CGSize(width: 800, height: 500))
         #expect(next.recoverAtLaunch(on: crashed).map(\.outcome) == [.home])

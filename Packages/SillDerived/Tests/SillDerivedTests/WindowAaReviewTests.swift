@@ -189,8 +189,8 @@ struct WindowAaReviewTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("darko-ledger-sync-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent(WindowLedgerStore.fileName)
-        try WindowLedgerStore.atomicWrite(Data("one".utf8), to: url)
-        try WindowLedgerStore.atomicWrite(Data("two".utf8), to: url)
+        try FleetFiles.writeAtomically(Data("one".utf8), to: url)
+        try FleetFiles.writeAtomically(Data("two".utf8), to: url)
         #expect(try Data(contentsOf: url) == Data("two".utf8))
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [WindowLedgerStore.fileName])
         let store = WindowLedgerStore(url: url)

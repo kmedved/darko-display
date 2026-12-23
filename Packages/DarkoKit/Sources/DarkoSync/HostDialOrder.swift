@@ -214,6 +214,34 @@ public struct ConnectPlan: Sendable, Equatable {
     }
 }
 
+extension HostAddress {
+    /// Reached only on this device's own link: an mDNS `.local` name or an IPv6 link-local address. No other address
+    /// says so by itself: a private IPv4 one may be a VPN's, and a host name may be public.
+    public var isLinkLocal: Bool {
+        // (no networks: only a link-local address is on one of them)
+        OnLinkNetworks.mDNSName(host) != nil || OnLinkNetworks(networks: []).contains(host: host)
+    }
+}
+
+/// What the redials of a dial may try, by what the person asked for.
+public enum DialAuthority: Sendable, Equatable {
+    /// Its endpoint alone: one typed, or picked from a saved Mac's addresses.
+    case endpoint
+    /// The saved Mac's addresses: a typed endpoint that is plainly one of its. On a custom port, those on that port.
+    case addresses
+    /// Its addresses, the relay and Direct Wireless: the saved Mac's row.
+    case everyPath
+
+    /// Which of the saved Mac's `addresses` a redial of `target` may race.
+    public func redialed(_ addresses: [HostAddress], of target: HostAddress) -> [HostAddress] {
+        switch self {
+        case .endpoint: []
+        case .addresses where target.port != HostAddress.defaultPort: addresses.filter { $0.port == target.port }
+        case .addresses, .everyPath: addresses
+        }
+    }
+}
+
 /// Which of a saved Mac's addresses a Connect dials, from the answers so far (in dial order). Pure: the Mac Viewer's
 /// probe (`AddressRace`) feeds it the answers as they come.
 public enum AddressProbeRule {

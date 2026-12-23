@@ -29,6 +29,14 @@ public enum ConnectionPathSelector {
     /// How long a connected, unused relay may wait and still carry a session: the Host's QUICServer drops a relay
     /// path that carries no QUIC session within 10 s of attaching it, so this leaves the handshake 4 s.
     public static let maxPrewarmAge: Duration = .seconds(6)
+    /// What timers and main-thread hops may add between a race and the dial of its winner.
+    static let handoverSlack: Duration = .milliseconds(500)
+
+    /// The addresses worth asking on `network` (nil: unknown): on cellular alone nothing answers at a link-local one.
+    /// A private address may still be a VPN's.
+    public static func reachable(_ addresses: [HostAddress], on network: NetworkSnapshot?) -> [HostAddress] {
+        network?.hasLocalNetwork ?? true ? addresses : addresses.filter { !$0.isLinkLocal }
+    }
 
     public enum Winner<Relay: Sendable>: Sendable {
         /// This address answered with the Host's key.
@@ -149,7 +157,12 @@ public enum ConnectionPathSelector {
                 winner = decide()
                 if winner != nil { group.cancelAll() }
             }
-            if case .direct? = winner, let relay { await discardRelay(relay) }
+            switch winner {
+            case .direct?, .unanswered?, nil:
+                if let relay { await discardRelay(relay) }
+            case .link?, .relay?:
+                break
+            }
             return winner ?? .unanswered(otherKey: nil)
         }
     }
@@ -201,18 +214,18 @@ extension ConnectionPathSelector {
     /// Races this Viewer's (`identity`'s) ways to the Host with `fingerprint`: its `addresses` in dial order; with
     /// `findNearby` (`DirectLinks.nearbyCandidate(for:within:)`), Direct Wireless; and with `relay`, an ICE session.
     /// `warmRelay`: one left connected by an earlier race (a failed link's `standby`), used in place of a new one
-    /// while it is young enough to outlast this race, else closed. A cancelled call still returns what it held:
-    /// `discard()` it.
+    /// while it is young enough to outlast this race and the `delay` until its winner is dialed, else closed. A
+    /// cancelled call still returns what it held: `discard()` it.
     @MainActor
     public static func select(
         addresses: [HostAddress], fingerprint: String, identity: SecIdentity?, deviceName: String,
         awaiting: AddressProbeRule.Awaited? = nil, findNearby: (@Sendable () async -> LinkCandidate?)? = nil,
-        relay: RelayDialConfiguration? = nil, warmRelay: ICESession? = nil
+        relay: RelayDialConfiguration? = nil, warmRelay: ICESession? = nil, dialedAfter delay: Duration = .zero
     ) async -> Winner<ICESession> {
         let pin = QUICIdentity.normalize(fingerprint)
         nonisolated(unsafe) let identity = identity // immutable: CF types just aren't marked Sendable
         var prewarmRelay: (@Sendable () async -> ICESession?)?
-        if warmRelay?.usablePath(for: addressTimeout) != nil {
+        if warmRelay?.usablePath(for: addressTimeout + delay + handoverSlack) != nil {
             prewarmRelay = { warmRelay }
         } else if let relay {
             prewarmRelay = { await prewarm(relay) }

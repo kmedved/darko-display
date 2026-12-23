@@ -290,50 +290,52 @@ struct AudioSourceRuleTests {
     }
 }
 
-#if os(macOS)
-@Suite("ScreenCaptureKit's buffers")
-struct CapturedBufferTests {
-    private func format(_ flags: AudioFormatFlags, bits: UInt32 = 32, channels: UInt32 = 2,
-                        id: AudioFormatID = kAudioFormatLinearPCM) -> AudioStreamBasicDescription {
-        AudioStreamBasicDescription(mSampleRate: rate, mFormatID: id, mFormatFlags: flags, mBytesPerPacket: 0, mFramesPerPacket: 1,
-                                    mBytesPerFrame: 0, mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0)
-    }
+@Suite("PCMLayout")
+struct PCMLayoutTests {
+    private func raw<T>(_ values: [T]) -> Data { values.withUnsafeBytes { Data($0) } }
+    private let floatPlanar = PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1 | 8 | 32, bitsPerChannel: 32, channels: 2)
 
-    @Test("the layout read: native-endian 32-bit float stereo, planar or interleaved; nothing else")
+    @Test("layouts read from the description")
     func layouts() {
-        let float = kAudioFormatFlagIsFloat, packed = kAudioFormatFlagIsPacked, planar = kAudioFormatFlagIsNonInterleaved
-        check(AudioCapture.isStereoFloat32(format(float | packed | planar)), "32-bit float, a buffer per channel")
-        check(AudioCapture.isStereoFloat32(format(float | packed)), "32-bit float, interleaved")
-        for (what, refused) in [("big endian", format(float | kAudioFormatFlagIsBigEndian)), ("64-bit float", format(float, bits: 64)),
-                                ("integers", format(kAudioFormatFlagIsSignedInteger)), ("mono", format(float, channels: 1)),
-                                ("AAC", format(0, bits: 0, id: kAudioFormatMPEG4AAC))] {
-            check(!AudioCapture.isStereoFloat32(refused), "\(what): not read")
-        }
+        check(floatPlanar == PCMLayout(sample: .float32, channels: 2, interleaved: false) && floatPlanar?.description == "32-bit float, non-interleaved",
+              "ScreenCaptureKit's documented buffer: 32-bit float, a buffer per channel")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 4 | 8, bitsPerChannel: 16, channels: 2) == PCMLayout(sample: .int16, channels: 2, interleaved: true),
+              "16-bit signed integers, interleaved")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 4, bitsPerChannel: 32, channels: 1) == PCMLayout(sample: .int32, channels: 1, interleaved: true),
+              "32-bit signed integers, mono")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1 | 2, bitsPerChannel: 32, channels: 2) == nil, "big endian: not converted")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1, bitsPerChannel: 64, channels: 2) == nil, "64-bit float: not converted")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 4, bitsPerChannel: 24, channels: 2) == nil, "24-bit integers: not converted")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 8, bitsPerChannel: 16, channels: 2) == nil, "unsigned integers: not converted")
+        check(PCMLayout.from(formatID: 0x6161_6320, flags: 0, bitsPerChannel: 0, channels: 2) == nil, "AAC: not PCM")
+        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1, bitsPerChannel: 32, channels: 0) == nil, "no channels")
     }
 
-    @Test("interleaved stereo from planar and interleaved buffers; nil for one too short")
+    @Test("conversions to interleaved stereo")
     func conversions() {
-        /// `AudioCapture.interleaved` over buffers holding `samples`.
-        func read(_ samples: [[Float]], frames: Int) -> [Float]? {
-            let list = AudioBufferList.allocate(maximumBuffers: samples.count)
-            let copies = samples.map { UnsafeMutableBufferPointer<Float>.allocate(capacity: $0.count) }
-            defer {
-                copies.forEach { $0.deallocate() }
-                free(list.unsafeMutablePointer)
-            }
-            for (i, copy) in copies.enumerated() {
-                _ = copy.initialize(from: samples[i])
-                list[i] = AudioBuffer(copy, numberOfChannels: samples.count == 1 ? 2 : 1)
-            }
-            return AudioCapture.interleaved(list, frames: frames)
-        }
-        let left: [Float] = [0.5, -0.25, 1], right: [Float] = [-0.5, 0.25, -1], both: [Float] = [0.5, -0.5, -0.25, 0.25, 1, -1]
-        check(read([left, right], frames: 3) == both, "planar")
-        check(read([both], frames: 3) == both, "interleaved")
-        check(read([left, right], frames: 4) == nil && read([both], frames: 4) == nil, "shorter than the frames: nil")
+        let left: [Float] = [0.5, -0.25, 1], right: [Float] = [-0.5, 0.25, -1]
+        let l = raw(left), r = raw(right)
+        let out = l.withUnsafeBytes { lb in r.withUnsafeBytes { rb in floatPlanar?.stereo(frames: 3, buffers: [lb, rb]) } }
+        check(out == [0.5, -0.5, -0.25, 0.25, 1, -1], "planar float → interleaved stereo: \(out ?? [])")
+        let short = l.withUnsafeBytes { lb in r.withUnsafeBytes { rb in floatPlanar?.stereo(frames: 4, buffers: [lb, rb]) } }
+        check(short == nil, "buffers shorter than the frames: nil")
+        let one = l.withUnsafeBytes { lb in floatPlanar?.stereo(frames: 3, buffers: [lb]) }
+        check(one == nil, "one buffer for two planar channels: nil")
+        let mono = PCMLayout(sample: .float32, channels: 1, interleaved: false)
+        check(l.withUnsafeBytes { mono.stereo(frames: 3, buffers: [$0]) } == [0.5, 0.5, -0.25, -0.25, 1, 1], "mono doubled into both channels")
+        let six = PCMLayout(sample: .float32, channels: 6, interleaved: true)
+        let sixFrames = raw((0..<12).map { Float($0) })
+        check(sixFrames.withUnsafeBytes { six.stereo(frames: 2, buffers: [$0]) } == [0, 1, 6, 7], "six channels: the first two")
+        let ints = PCMLayout(sample: .int16, channels: 2, interleaved: true)
+        let i16 = raw([Int16.max, Int16.min, 16_384, 0] as [Int16])
+        let got = i16.withUnsafeBytes { ints.stereo(frames: 2, buffers: [$0]) } ?? []
+        check(got.count == 4 && near(Double(got[0]), 32_767.0 / 32_768) && got[1] == -1 && got[2] == 0.5 && got[3] == 0,
+              "16-bit integers scaled by 32,768: \(got)")
+        let i32 = raw([Int32.min, Int32.max / 2 + 1] as [Int32])
+        let got32 = i32.withUnsafeBytes { PCMLayout(sample: .int32, channels: 1, interleaved: true).stereo(frames: 2, buffers: [$0]) } ?? []
+        check(got32 == [-1, -1, 0.5, 0.5], "32-bit integers scaled by 2^31, mono doubled: \(got32)")
     }
 }
-#endif
 
 @Suite("Host helpers")
 struct HostHelperTests {

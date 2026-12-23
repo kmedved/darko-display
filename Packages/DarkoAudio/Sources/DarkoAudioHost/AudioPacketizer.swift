@@ -213,3 +213,83 @@ public enum AudioSourceRule {
         return max(previous, 0) + 1
     }
 }
+
+/// How a delivered buffer's samples are laid out, from its AudioStreamBasicDescription, and the one
+/// conversion the encoder needs: interleaved stereo Float32. ScreenCaptureKit documents 48 kHz stereo,
+/// but the layout is not documented, so it is read from each buffer's description and never assumed.
+struct PCMLayout: Equatable, Sendable, CustomStringConvertible {
+    enum Sample: Equatable, Sendable { case float32, int16, int32 }
+    var sample: Sample
+    var channels: Int
+    var interleaved: Bool
+
+    /// CoreAudioTypes' constants (this file is Foundation-free): kAudioFormatLinearPCM ('lpcm'),
+    /// kAudioFormatFlagIsFloat, kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsSignedInteger,
+    /// kAudioFormatFlagIsNonInterleaved.
+    static let linearPCM: UInt32 = 0x6C70_636D
+    static let flagIsFloat: UInt32 = 1 << 0
+    static let flagIsBigEndian: UInt32 = 1 << 1
+    static let flagIsSignedInteger: UInt32 = 1 << 2
+    static let flagIsNonInterleaved: UInt32 = 1 << 5
+
+    /// The layout of linear PCM of 32-bit float, or 16- or 32-bit signed integers, native endian, one
+    /// channel or more; nil for anything else (the pipeline then says it cannot use the sound).
+    static func from(formatID: UInt32, flags: UInt32, bitsPerChannel: UInt32, channels: UInt32) -> PCMLayout? {
+        guard formatID == linearPCM, channels >= 1, flags & flagIsBigEndian == 0 else { return nil }
+        let sample: Sample
+        if flags & flagIsFloat != 0 {
+            guard bitsPerChannel == 32 else { return nil }
+            sample = .float32
+        } else if flags & flagIsSignedInteger != 0 {
+            switch bitsPerChannel {
+            case 16: sample = .int16
+            case 32: sample = .int32
+            default: return nil
+            }
+        } else {
+            return nil
+        }
+        return PCMLayout(sample: sample, channels: Int(channels), interleaved: flags & flagIsNonInterleaved == 0)
+    }
+
+    /// "32-bit float, non-interleaved", for the first buffer's line.
+    var description: String {
+        let kind: String
+        switch sample {
+        case .float32: kind = "32-bit float"
+        case .int16: kind = "16-bit integer"
+        case .int32: kind = "32-bit integer"
+        }
+        return "\(kind), \(interleaved ? "interleaved" : "non-interleaved")"
+    }
+
+    private var bytesPerSample: Int { sample == .int16 ? 2 : 4 }
+
+    /// `frames` frames from `buffers` (one per channel when non-interleaved, else one holding every
+    /// channel) as interleaved stereo Float32: one channel doubled, the first two of more. Nil when the
+    /// buffers are fewer or shorter than the layout says.
+    func stereo(frames: Int, buffers: [UnsafeRawBufferPointer]) -> [Float]? {
+        guard frames >= 0 else { return nil }
+        let stride = bytesPerSample
+        if interleaved {
+            guard let b = buffers.first, b.count >= frames * channels * stride else { return nil }
+        } else {
+            guard buffers.count >= channels, buffers.prefix(channels).allSatisfy({ $0.count >= frames * stride }) else { return nil }
+        }
+        func value(channel c: Int, frame f: Int) -> Float {
+            let (buffer, offset) = interleaved ? (buffers[0], (f * channels + c) * stride) : (buffers[c], f * stride)
+            switch sample {
+            case .float32: return buffer.loadUnaligned(fromByteOffset: offset, as: Float.self)
+            case .int16: return Float(buffer.loadUnaligned(fromByteOffset: offset, as: Int16.self)) / 32_768
+            case .int32: return Float(Double(buffer.loadUnaligned(fromByteOffset: offset, as: Int32.self)) / 2_147_483_648)
+            }
+        }
+        let right = channels >= 2 ? 1 : 0
+        var out = [Float](repeating: 0, count: frames * 2)
+        for f in 0..<frames {
+            out[2 * f] = value(channel: 0, frame: f)
+            out[2 * f + 1] = value(channel: right, frame: f)
+        }
+        return out
+    }
+}

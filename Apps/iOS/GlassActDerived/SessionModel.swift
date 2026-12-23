@@ -1092,9 +1092,7 @@ final class SessionModel {
         }
         guard dial.addresses.count > 1 || relay != nil || findNearby != nil else { return false }
 
-        // On cellular alone nothing answers at a LAN address.
-        let hasLAN = (network ?? pathMonitor?.current)?.hasLocalNetwork ?? true
-        let addresses = dial.addresses.filter { hasLAN || $0.kind != .lan }
+        let addresses = reachableAddresses(of: dial)
         note("finding a path to “\(sessionName)”: its addresses\(findNearby == nil ? "" : ", Direct Wireless")"
              + (relay == nil ? "…" : " and the relay…"))
         SessionLog.shared.write("path_select", "addresses=\(addresses.count)")
@@ -1111,6 +1109,10 @@ final class SessionModel {
             self.raceFinished(winner)
         }
         return true
+    }
+
+    private func reachableAddresses(of dial: DirectoryDial) -> [HostAddress] {
+        ConnectionPathSelector.reachable(dial.addresses, on: network ?? pathMonitor?.current)
     }
 
     /// Looks for a saved Mac with no address over Direct Wireless, and dials it once it is listed. False, with nothing
@@ -1158,6 +1160,10 @@ final class SessionModel {
             // Dialed, pinned, so the person hears that the Mac's key changed (`handleHostKeyChanged`).
             dial(at: address)
         case .unanswered:
+            // Dialed all the same, pinned (`DirectoryDial.fallback`).
+            if let dial = directoryDial, let address = dial.fallback(among: reachableAddresses(of: dial)) {
+                return self.dial(at: address)
+            }
             note("no path to “\(sessionName)”")
             continueAfterFailure(code: nil, wasInSession: false, reason: "no address or relay answered")
         }
@@ -1899,6 +1905,7 @@ final class SessionModel {
         // Another Mac's key is no answer from this one: the dial moves on as if nothing answered.
         let presentedKey = wrongKeyOnLink ? nil : failed.observedHostFingerprint
         let reason = wrongKeyOnLink ? "another Mac answered on the link" : failed.lastFailureReason
+        if code == nil, presentedKey == nil, !wasInSession, case .direct? = route { directoryDial?.stayedSilent() }
         dropController()
         windowFlow.connectionLost()
         if let failedLink {

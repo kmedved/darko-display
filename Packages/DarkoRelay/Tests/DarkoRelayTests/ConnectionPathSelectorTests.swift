@@ -86,6 +86,9 @@ import Testing
         Race(testDescription: "a typed saved endpoint's other key ends the race",
              addresses: [(lan, .hostKey, 20), (tailscale, .otherKey, 100)], awaiting: .withinGrace(1),
              winner: "another key at 100.101.1.2", at: 100),
+        Race(testDescription: "a race another key ends keeps no relay",
+             addresses: [(lan, .hostKey, 20), (tailscale, .otherKey, 100)], awaiting: .withinGrace(1), relay: 50,
+             winner: "another key at 100.101.1.2", at: 100),
         Race(testDescription: "a typed saved endpoint is waited for only within the grace",
              addresses: [(lan, .hostKey, 20), dead(tailscale)], awaiting: .withinGrace(1), winner: "192.168.1.20",
              at: 220),
@@ -157,6 +160,17 @@ import Testing
         #expect(searches.get() == 0)
     }
 
+    /// A private address may be a VPN's and a name public, so on cellular only what is link-local isn't asked.
+    @Test func onCellularOnlyLinkLocalAddressesAreLeftOut() {
+        let addresses = ["studio.local", "fe80::1", "10.8.0.5", "192.168.1.20", "studio.example.com", "100.101.1.2"]
+            .map { HostAddress(kind: .inferred(forHost: $0), host: $0) }
+        let cellular = NetworkSnapshot(status: .satisfied, interfaces: [.cellular, .other])
+        #expect(ConnectionPathSelector.reachable(addresses, on: cellular) == Array(addresses.dropFirst(2)))
+        let wifi = NetworkSnapshot(status: .satisfied, interfaces: [.wifi, .cellular])
+        #expect(ConnectionPathSelector.reachable(addresses, on: wifi) == addresses)
+        #expect(ConnectionPathSelector.reachable(addresses, on: nil) == addresses)
+    }
+
     // MARK: The apps' race, over real QUIC and ICE
 
     /// A pre-warmed ICE session that loses to a direct address ends with `bye`, so its TURN credentials are revoked
@@ -188,10 +202,12 @@ import Testing
 
     /// The production race from the harness's Viewer to the Mac with `fingerprint`.
     @MainActor static func race(_ h: RelayQUICHarness, to address: HostAddress, fingerprint: String,
-                                relay: RelayDialConfiguration? = nil, warmRelay: ICESession? = nil) async
+                                relay: RelayDialConfiguration? = nil, warmRelay: ICESession? = nil,
+                                dialedAfter delay: Duration = .zero) async
         -> ConnectionPathSelector.Winner<ICESession> {
         await ConnectionPathSelector.select(addresses: [address], fingerprint: fingerprint, identity: h.viewer.identity,
-                                            deviceName: "Test iPad", relay: relay, warmRelay: warmRelay)
+                                            deviceName: "Test iPad", relay: relay, warmRelay: warmRelay,
+                                            dialedAfter: delay)
     }
 
     @Test @MainActor func anAddressWinsOnlyWithTheHostsKey() async throws {
@@ -227,5 +243,28 @@ import Testing
         #expect(await room.welcomed.count == 2, "no third session")
         relayed.discard()
         #expect(await eventually { await room.byes.count == 2 })
+    }
+
+    /// A warm relay the Host would have dropped by the time the winner is dialed is replaced, not raced.
+    @Test @MainActor func aWarmRelayThatWontLastIsReplaced() async throws {
+        let room = FakeRelayRoom()
+        let h = try RelayQUICHarness(room: room, options: ICEQUICLoopbackTests.loopback)
+        defer { h.teardown() }
+        #expect(await h.start())
+        let relay = try h.relayDial()
+        let dead = HostAddress(kind: .lan, host: "127.0.0.1", port: 1)
+
+        let warm = try #require(await ConnectionPathSelector.prewarm(relay))
+        let kept = await Self.race(h, to: dead, fingerprint: h.host.fingerprint, relay: relay, warmRelay: warm,
+                                   dialedAfter: .seconds(1))
+        guard case .relay(let session) = kept else { return #expect(Bool(false), "\(kept)") }
+        #expect(session === warm, "young enough for the Mac Viewer's redial")
+
+        let replaced = await Self.race(h, to: dead, fingerprint: h.host.fingerprint, relay: relay, warmRelay: warm,
+                                       dialedAfter: .milliseconds(3100))
+        guard case .relay(let fresh) = replaced else { return #expect(Bool(false), "\(replaced)") }
+        #expect(fresh !== warm && fresh.usablePath() != nil)
+        #expect(await eventually { await room.byes == [warm.sid] })
+        fresh.close()
     }
 }

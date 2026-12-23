@@ -118,7 +118,8 @@ public final class AudioCapture: NSObject, AudioSource, SCStreamOutput, SCStream
               let format = buffer.formatDescription?.audioStreamBasicDescription else { return }
         let frames = buffer.numSamples
         guard frames > 0 else { return }
-        guard Self.isStereoFloat32(format) else {
+        guard let layout = PCMLayout.from(formatID: format.mFormatID, flags: format.mFormatFlags,
+                                          bitsPerChannel: format.mBitsPerChannel, channels: format.mChannelsPerFrame) else {
             if !layoutWarned {
                 layoutWarned = true
                 hostSay("Audio: a buffer in a layout the Host does not read (format \(format.mFormatID), flags \(format.mFormatFlags), \(format.mBitsPerChannel) bits, \(format.mChannelsPerFrame) channels); it is skipped.")
@@ -126,7 +127,9 @@ public final class AudioCapture: NSObject, AudioSource, SCStreamOutput, SCStream
             return
         }
         guard let samples = try? buffer.withAudioBufferList(flags: .audioBufferListAssure16ByteAlignment, body: { list, _ in
-            Self.interleaved(list, frames: frames)
+            layout.stereo(frames: frames, buffers: list.map {
+                UnsafeRawBufferPointer(start: $0.mData, count: $0.mData == nil ? 0 : Int($0.mDataByteSize))
+            })
         }) else { return }
         // Both on the Host clock (mach uptime), as ScreenCaptureKit stamps its buffers.
         let now = HostClock.now()
@@ -141,36 +144,10 @@ public final class AudioCapture: NSObject, AudioSource, SCStreamOutput, SCStream
         }
         if !firstLogged {
             firstLogged = true
-            let layout = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0 ? "interleaved" : "non-interleaved"
-            hostSay("Audio: first buffer \(frames) frames, \(Int(format.mSampleRate)) Hz, \(format.mChannelsPerFrame) channels, 32-bit float, \(layout), "
+            hostSay("Audio: first buffer \(frames) frames, \(Int(format.mSampleRate)) Hz, \(format.mChannelsPerFrame) channels, \(layout), "
                     + "\(Int(((now - time) * 1000).rounded())) ms after its time stamp.")
         }
         onPCM?(PCMChunk(samples: samples, channels: 2, sampleRate: format.mSampleRate, hostTime: time))
-    }
-
-    /// The one layout the Host reads, and the one ScreenCaptureKit is configured to deliver: native-endian
-    /// 32-bit float, two channels.
-    static func isStereoFloat32(_ format: AudioStreamBasicDescription) -> Bool {
-        format.mFormatID == kAudioFormatLinearPCM && format.mBitsPerChannel == 32 && format.mChannelsPerFrame == 2
-            && format.mFormatFlags & (kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian) == kAudioFormatFlagIsFloat
-    }
-
-    /// `frames` frames of `list` (a buffer a channel, or one that holds both) as interleaved stereo. Nil when
-    /// a buffer is shorter than that.
-    static func interleaved(_ list: UnsafeMutableAudioBufferListPointer, frames: Int) -> [Float]? {
-        let buffers = list.map { UnsafeBufferPointer<Float>($0) }
-        if buffers.count == 1 {
-            return buffers[0].count >= 2 * frames ? Array(buffers[0].prefix(2 * frames)) : nil
-        }
-        guard buffers.count == 2, buffers.allSatisfy({ $0.count >= frames }) else { return nil }
-        let left = buffers[0], right = buffers[1]
-        return [Float](unsafeUninitializedCapacity: 2 * frames) { out, count in
-            for f in 0..<frames {
-                out[2 * f] = left[f]
-                out[2 * f + 1] = right[f]
-            }
-            count = 2 * frames
-        }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {

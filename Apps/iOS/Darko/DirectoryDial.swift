@@ -10,6 +10,8 @@ struct DirectoryDial: Equatable {
     let addresses: [HostAddress]
     /// The address the race reached, or until then the first.
     private(set) var current: HostAddress
+    /// How many of its dials stayed silent (`fallback`).
+    private var silentDials = 0
 
     /// Nil without a key or an address.
     init?(fingerprint: String, name: String, addresses: [HostAddress]) {
@@ -24,6 +26,15 @@ struct DirectoryDial: Equatable {
     }
 
     mutating func select(_ address: HostAddress) { current = address }
+
+    /// The one of `usable` (its addresses) to dial when the race heard nothing: a slow link can miss a probe's time and
+    /// still carry a dial, and a Host may not answer sign-in queries. The next one each time a dial stays silent.
+    func fallback(among usable: [HostAddress]) -> HostAddress? {
+        usable.isEmpty ? nil : usable[silentDials % usable.count]
+    }
+
+    /// A dial of one of its addresses ended without a word from the Mac.
+    mutating func stayedSilent() { silentDials += 1 }
 
     /// The dial about to be made is this one's: its current address, pinned to its key.
     func isDialing(host: String, port: UInt16, fingerprint: String) -> Bool {

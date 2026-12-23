@@ -217,15 +217,34 @@ public enum FleetFiles {
         return try? makeDecoder().decode(type, from: data)
     }
 
+    /// Replaces `url` with `data`: a sibling created 0600 (never wider), written whole, renamed over it. A reader sees
+    /// the old file or the new one, never part of one. Not flushed to the disk.
     public static func writeAtomically(_ data: Data, to url: URL) throws {
-        let files = FileManager.default
         let folder = url.deletingLastPathComponent()
-        try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         let temp = folder.appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
             .path(percentEncoded: false)
-        defer { unlink(temp) } // renamed away on success
-        guard files.createFile(atPath: temp, contents: data, attributes: [.posixPermissions: 0o600]),
-              rename(temp, url.path(percentEncoded: false)) == 0 else { throw posixError() }
+        let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        var failure: Int32 = 0
+        data.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let n = write(fd, buffer.baseAddress! + offset, buffer.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    failure = errno
+                    return
+                }
+                offset += n
+            }
+        }
+        if close(fd) != 0, failure == 0 { failure = errno }
+        if failure == 0, rename(temp, url.path(percentEncoded: false)) != 0 { failure = errno }
+        guard failure != 0 else { return }
+        unlink(temp)
+        throw posixError(failure)
     }
 
     /// Appends one line (newline added) to the audit log at `url`, made 0600; `O_APPEND` keeps concurrent writers'

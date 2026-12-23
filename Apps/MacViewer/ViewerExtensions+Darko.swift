@@ -111,7 +111,12 @@ final class DarkoViewerExtension: ViewerExtension {
 
     /// The connect window's Connect or Cancel: a saved Mac's race still running dials nothing.
     func connectsSuperseded() {
+        directory.connectsSuperseded()
+    }
+
+    func redialsEnded() {
         directory.cancelProbe()
+        curtain.dialEnded(redials: false)
     }
 
     /// Forget Saved Key: the saved Mac under that key leaves Your Macs with its addresses' pins, its settings kept for
@@ -169,8 +174,6 @@ final class DarkoViewerExtension: ViewerExtension {
         screens.attach(controller)
         autoUnlock = makeAutoUnlock(controller, host: host)
         curtain.dialWillStart(fingerprint: lastTarget?.fingerprint)
-        // Nothing browses peer-to-peer Wi-Fi while a session is up: AWDL would cost it jitter (`NearbyPolicy`).
-        directory.links.setConnected(true)
         when({ [session] in session.hostCapsKnown }, generation: generation) { [weak self] in self?.helloArrived() }
         when({ [session] in session.hostExtHello != nil }, generation: generation) { [weak self] in
             self?.extHelloArrived()
@@ -297,6 +300,9 @@ final class DarkoViewerExtension: ViewerExtension {
     /// The TLS handshake proved the key by now.
     private func helloArrived() {
         guard let dial else { return }
+        // Nothing browses peer-to-peer Wi-Fi while a session is up: AWDL would cost it jitter (`NearbyPolicy`). Not
+        // before: a redial still looks for the Mac there beside the address it dials.
+        directory.links.setConnected(true)
         settings.noteHost(host: dial.host, port: dial.port, speaksDarko: session.hostSupportsDarko)
         let observed = dial.controller.observedHostFingerprint
         // A relay or a link is dialed as the record's first address, which was never reached: it isn't the address that

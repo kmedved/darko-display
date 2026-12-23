@@ -10,6 +10,7 @@ import DarkoRelay
 import DarkoSync
 import DuoDerived
 import Foundation
+import GlassActCore
 import GlassActSession
 import GlassActTransport
 import GlassActWire
@@ -31,6 +32,8 @@ struct PinConflict: Identifiable, Equatable {
     var record: HostRecordV1
     var address: HostAddress
     var localFingerprint: String
+    /// The Connect's, for the dial once the key is confirmed.
+    var authority: DialAuthority
     var id: String { address.pinKey }
 }
 
@@ -287,6 +290,8 @@ final class HostDirectoryModel: SavedMacs {
     private(set) var probingRecord: String?
     /// Why the last typed Connect dialed nothing (`connectTyped`), until the next Connect.
     private(set) var connectProblem: String?
+    /// The last dial made from here, and what its redials may try. Any other dial's stay on its own endpoint.
+    @ObservationIgnored private var dialed: (address: HostAddress, fingerprint: String, authority: DialAuthority)?
     /// A redial's race found a path and holds it.
     @ObservationIgnored var onRedialPathHeld: (() -> Void)?
 
@@ -312,23 +317,23 @@ final class HostDirectoryModel: SavedMacs {
         let (relay, findNearby) = pathsBesidesAddresses(to: record)
         guard plan.needsRace(relay: relay != nil, link: findNearby != nil) else {
             log("only", plan.fallback)
-            return connect(record, via: plan.fallback)
+            return connect(record, via: plan.fallback, authority: .everyPath)
         }
         probingRecord = record.recordName
         startRace(plan.race, fingerprint: record.fp, relay: relay, findNearby: findNearby) { model, winner in
             switch winner {
             case .direct(let address):
                 log("direct", address)
-                return model.connect(record, via: address)
+                return model.connect(record, via: address, authority: .everyPath)
             case .unanswered:
                 log("unanswered", plan.fallback)
-                return model.connect(record, via: plan.fallback)
+                return model.connect(record, via: plan.fallback, authority: .everyPath)
             case .relay: log("relay", nil)
             case .link: log("direct-wireless", nil)
             }
             // The Viewer dials an address, so a relay or a link is dialed as the first saved one.
             model.pathDial.hold(winner, fingerprint: record.fp, host: plan.fallback.host, port: plan.fallback.port)
-            model.connect(record, via: plan.fallback)
+            model.connect(record, via: plan.fallback, authority: .everyPath)
         }
     }
 
@@ -378,7 +383,7 @@ final class HostDirectoryModel: SavedMacs {
             }
             guard request.finish() else { return true }
             log("only", address)
-            connect(record, via: address)
+            connect(record, via: address, authority: .addresses)
             return true
         }
         startRace(plan.race, fingerprint: match.pin, awaiting: match.awaited(at: typedIndex)) { model, winner in
@@ -390,7 +395,7 @@ final class HostDirectoryModel: SavedMacs {
             case .pinned(let address):
                 guard request.finish() else { return }
                 log(otherKey ? "typed-other-key-pinned" : outcome == .unanswered ? "unanswered" : "direct", address)
-                model.connect(record, via: address)
+                model.connect(record, via: address, authority: .addresses)
             case .asTyped:
                 guard request.dialAsTyped() else { return }
                 log(otherKey ? "typed-other-key" : "typed", match.typed)
@@ -401,31 +406,34 @@ final class HostDirectoryModel: SavedMacs {
 
     /// A session or dial pinned to a saved Mac's key was lost, and the Viewer is about to redial `target`. That
     /// address may be out of reach now (this Mac changed networks), so the Mac's paths are raced again meanwhile and
-    /// the winner is held for the redial. `warmRelay`: the relay kept beside a failed link.
+    /// the winner is held for the redial. Only ways the person's Connect allowed (`DialAuthority`), and none while the
+    /// Mac's user decides whether to allow this one. `warmRelay`: the relay kept beside a failed link.
     func raceForRedial(of target: ViewerDialTarget, warmRelay: ICESession?) {
-        guard raceTask == nil, !pathDial.isHolding, let app, let record = record(fingerprint: target.fingerprint) else {
+        let targetAddress = HostAddress(kind: .lan, host: target.host, port: target.port)
+        guard raceTask == nil, !pathDial.isHolding, let app, !app.isAwaitingApproval,
+              let dialed, dialed.address.pinKey == targetAddress.pinKey, dialed.authority != .endpoint,
+              let record = record(fingerprint: target.fingerprint), record.fp == dialed.fingerprint else {
             warmRelay?.close()
             return
         }
         let networks = OnLinkNetworks.current()
         let plan = ConnectPlan(saved: record.addrs, lastWorking: workingAddresses[record.fp],
                                networks: networks, sightings: lanSightings(for: record, networks: networks))
-        let addresses = (plan?.race ?? []).filter { address in
+        let addresses = dialed.authority.redialed(plan?.race ?? [], of: targetAddress).filter { address in
             // An address pinned here to another key waits for a Connect, where "Key Changed" is confirmed first.
             let local = app.knownHosts.fingerprint(host: address.host, port: address.port)
             if case .keyChanged = HostDirectoryRules.checkPin(localFingerprint: local,
                                                               directoryFingerprint: record.fp) { return false }
-            // A custom port is the user's explicit choice of endpoint.
-            return target.port == HostAddress.defaultPort || address.port == target.port
+            return true
         }
-        let (relay, findNearby) = pathsBesidesAddresses(to: record)
-        func isTarget(_ address: HostAddress) -> Bool { address.host == target.host && address.port == target.port }
+        let (relay, findNearby) = dialed.authority == .everyPath ? pathsBesidesAddresses(to: record) : (nil, nil)
+        func isTarget(_ address: HostAddress) -> Bool { address.pinKey == targetAddress.pinKey }
         guard relay != nil || findNearby != nil || !addresses.allSatisfy(isTarget) else {
             warmRelay?.close()
             return
         }
-        startRace(addresses, fingerprint: record.fp, relay: relay, findNearby: findNearby,
-                  warmRelay: warmRelay) { model, winner in
+        startRace(addresses, fingerprint: record.fp, relay: relay, findNearby: findNearby, warmRelay: warmRelay,
+                  dialedAfter: .seconds(ReconnectPolicy.delaySeconds)) { model, winner in
             switch winner {
             case .direct(let address) where isTarget(address): return // the redial gets there by itself
             case .unanswered: return
@@ -450,6 +458,7 @@ final class HostDirectoryModel: SavedMacs {
     private func startRace(_ addresses: [HostAddress], fingerprint: String, awaiting: AddressProbeRule.Awaited? = nil,
                            relay: RelayDialConfiguration? = nil,
                            findNearby: (@Sendable () async -> LinkCandidate?)? = nil, warmRelay: ICESession? = nil,
+                           dialedAfter delay: Duration = .zero,
                            finished: @escaping (HostDirectoryModel, ViewerPathDial.Path) -> Void) {
         raceGeneration += 1
         let generation = raceGeneration
@@ -458,7 +467,7 @@ final class HostDirectoryModel: SavedMacs {
             let winner = await ConnectionPathSelector.select(
                 addresses: addresses, fingerprint: fingerprint, identity: identity,
                 deviceName: ViewerSession.computerName, awaiting: awaiting, findNearby: findNearby, relay: relay,
-                warmRelay: warmRelay)
+                warmRelay: warmRelay, dialedAfter: delay)
             guard let self, self.raceGeneration == generation else { return winner.discard() }
             self.raceTask = nil
             self.probingRecord = nil
@@ -469,13 +478,19 @@ final class HostDirectoryModel: SavedMacs {
     /// A row's Connect at the one address the user picked: it ends a race still running for an earlier Connect too.
     func connectChosen(_ record: HostRecordV1, via address: HostAddress) {
         cancelProbe()
-        connect(record, via: address)
+        connect(record, via: address, authority: .endpoint)
+    }
+
+    /// The connect window's Connect or Cancel: what follows is no dial from here until `dial` makes one.
+    func connectsSuperseded() {
+        cancelProbe()
+        dialed = nil
     }
 
     /// Ends the race still running, drops a path one holds (their relays send `bye`), and clears what an earlier typed
     /// Connect had to say. Every user Connect starts with it, whatever it dials, and so do the connect window's Connect
-    /// or Cancel before the Viewer checks what was typed (`ViewerExtension.connectsSuperseded`), a session that reached
-    /// its Host, and one that ended for good.
+    /// or Cancel before the Viewer checks what was typed (`connectsSuperseded`), a session that reached its Host, and
+    /// one that ended for good.
     func cancelProbe() {
         raceTask?.cancel()
         raceTask = nil
@@ -500,7 +515,11 @@ final class HostDirectoryModel: SavedMacs {
         // and is never pinned.
         let address = saved ?? HostAddress(kind: .lan, host: link.name, port: HostAddress.defaultPort)
         pathDial.hold(.link(link, standby: nil), fingerprint: record.fp, host: address.host, port: address.port)
-        if saved == nil { dial(record, via: address) } else { connect(record, via: address) }
+        if saved == nil {
+            dial(record, via: address, authority: .everyPath)
+        } else {
+            connect(record, via: address, authority: .everyPath)
+        }
     }
 
     /// "Search Nearby": browse peer-to-peer Wi-Fi for saved Macs with Direct Wireless on, until the next session.
@@ -515,19 +534,20 @@ final class HostDirectoryModel: SavedMacs {
 
     /// Dials a directory host at one address, pinned to its key. An address with no pin here takes the directory's;
     /// one pinned here to another key waits for "Key Changed" to be confirmed.
-    func connect(_ record: HostRecordV1, via address: HostAddress) {
+    private func connect(_ record: HostRecordV1, via address: HostAddress, authority: DialAuthority) {
         guard let app else { return }
         let local = app.knownHosts.fingerprint(host: address.host, port: address.port)
         switch HostDirectoryRules.checkPin(localFingerprint: local, directoryFingerprint: record.fp) {
         case .matches:
-            dial(record, via: address)
+            dial(record, via: address, authority: authority)
         case .newHost:
             // Nothing pinned here: the directory's key is. Other spellings of the address holding keys that disagree
             // (an older Viewer's) are left for the user to settle; the dial still pins the directory's key.
             _ = try? app.knownHosts.seed(host: address.host, port: address.port, fingerprint: record.fp)
-            dial(record, via: address)
+            dial(record, via: address, authority: authority)
         case .keyChanged(let localFP, _):
-            pendingPinConflict = PinConflict(record: record, address: address, localFingerprint: localFP)
+            pendingPinConflict = PinConflict(record: record, address: address, localFingerprint: localFP,
+                                             authority: authority)
         }
     }
 
@@ -541,10 +561,11 @@ final class HostDirectoryModel: SavedMacs {
             problem = "Couldn’t save the key for \(conflict.address.host): \(error.localizedDescription)"
             return
         }
-        dial(conflict.record, via: conflict.address)
+        dial(conflict.record, via: conflict.address, authority: conflict.authority)
     }
 
-    private func dial(_ record: HostRecordV1, via address: HostAddress) {
+    private func dial(_ record: HostRecordV1, via address: HostAddress, authority: DialAuthority) {
+        dialed = (address, record.fp, authority)
         app?.connect(host: address.host, port: address.port, fingerprint: record.fp, name: record.name)
     }
 }

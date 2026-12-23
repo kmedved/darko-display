@@ -15,6 +15,7 @@
 
 #if os(macOS)
 public import CoreGraphics
+import DarkoCore
 import Darwin
 public import Foundation
 
@@ -445,7 +446,9 @@ public final class WindowLedgerStore {
             if file.entries.isEmpty {
                 if unlink(url.path) != 0, errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             } else {
-                try Self.atomicWrite(file.encoded(), to: url)
+                // Not flushed to the disk: recovery uses an entry only in the boot that wrote it, and the file cache
+                // outlives the Host's own crash.
+                try FleetFiles.writeAtomically(file.encoded(), to: url)
             }
             lastWriteError = nil
             onPersist?(file)
@@ -455,22 +458,6 @@ public final class WindowLedgerStore {
             log("Window ledger: could not write \(url.path): \(error)")
             onPersist?(file)
             return false
-        }
-    }
-
-    /// Writes `data` to a file beside `url`, mode 0600, then renames it over `url`: a reader sees the old
-    /// ledger or the new one, never part of one. Not flushed to the disk: recovery uses an entry only in the
-    /// boot that wrote it, and the file cache outlives the Host's own crash. The directory is made 0700 when
-    /// missing.
-    public nonisolated static func atomicWrite(_ data: Data, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let tmp = url.appendingPathExtension("tmp")
-        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]),
-              rename(tmp.path, url.path) == 0 else {
-            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            unlink(tmp.path)
-            throw error
         }
     }
 }
