@@ -1,8 +1,7 @@
-// darko-display (MIT). Relay constants and small helpers shared by the Host and the Viewers (transport blueprint
-// §3.4, §3.5). Every string here that reaches the Worker is part of the wire contract with
-// Server/SignalingWorker/src/auth.ts: change one side, change both.
+// darko-display (MIT). Relay constants and small helpers shared by the Host and the Viewers. Every string here that
+// reaches the Worker is part of the wire contract with Server/SignalingWorker/src/auth.ts: change one side, change
+// both.
 import CryptoKit
-import DarkoICEC
 public import DarkoSync
 public import Foundation
 public import GlassActTransport
@@ -39,12 +38,16 @@ public enum RelayDefaults {
         return true
     }
 
+    /// This device's setting (unset: on).
+    public static func isOnForDevice(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: relayEnabledKey) == nil || defaults.bool(forKey: relayEnabledKey)
+    }
+
     /// Whether to try the relay for a Host: the record's `enabled` (nil: yes), this device's setting (unset: yes),
     /// and a configured URL.
     public static func isRelayEnabled(for relay: RelayConfig? = nil, defaults: UserDefaults = .standard) -> Bool {
         if relay?.enabled == false { return false }
-        if defaults.object(forKey: relayEnabledKey) != nil, !defaults.bool(forKey: relayEnabledKey) { return false }
-        return signalingBaseURL(for: relay, defaults: defaults) != nil
+        return isOnForDevice(defaults: defaults) && signalingBaseURL(for: relay, defaults: defaults) != nil
     }
 
     /// `wss://host[/prefix]` from what a person typed: http(s) becomes ws(s), a trailing slash goes, and anything
@@ -93,18 +96,9 @@ public enum RelayRoom {
         let fp = QUICIdentity.normalize(hostFingerprint)
         return SHA256.hash(data: Data((domain + fp).utf8)).map { String(format: "%02x", $0) }.joined()
     }
-
-    /// A Host's room: its record's override when set, else `id(hostFingerprint:)`.
-    public static func id(for record: HostRecordV1) -> String {
-        if let room = record.relay?.room?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           room.count == 64, room.allSatisfy(\.isHexDigit) {
-            return room
-        }
-        return id(hostFingerprint: record.fp)
-    }
 }
 
-/// How a session's path reads in the UI (blueprint §3.4 "Indicator").
+/// How a session's path reads in the UI.
 public enum RelayPathLabel {
     /// "Direct · LAN", "Direct · Tailscale", "Direct · USB", "Direct · P2P Wi-Fi" (Direct Wireless, AWDL),
     /// "Internet · P2P", "Internet · Relayed (UDP)" / "(TCP)" / "(TLS 443)" / "(DTLS)", or "Internet · Relayed" when
@@ -123,7 +117,7 @@ public enum RelayPathLabel {
             case .none: return "Internet · Relayed"
             }
         case .udp:
-            let kind = directKind ?? directHost.map(inferredKind(forHost:)) ?? .lan
+            let kind = directKind ?? directHost.map(HostAddress.Kind.inferred(forHost:)) ?? .lan
             return kind == .lan ? "Direct · LAN" : "Direct · Tailscale"
         case .peerToPeer:
             return "Direct · P2P Wi-Fi"
@@ -131,22 +125,4 @@ public enum RelayPathLabel {
             return "Direct · USB"
         }
     }
-
-    /// Tailscale for its CGNAT range (100.64.0.0/10), its ULA prefix (fd7a:115c:a1e0::/48) and MagicDNS names
-    /// (`*.ts.net`); LAN otherwise.
-    public static func inferredKind(forHost host: String) -> HostAddress.Kind {
-        let h = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased()
-        if h.hasSuffix(".ts.net") || h.hasSuffix(".ts.net.") { return .magicDNS }
-        if h.hasPrefix("fd7a:115c:a1e0:") { return .tailscale }
-        let octets = h.split(separator: ".")
-        if octets.count == 4, let a = UInt8(octets[0]), let b = UInt8(octets[1]), a == 100, (64...127).contains(b) {
-            return .tailscale
-        }
-        return .lan
-    }
-}
-
-/// `darko_ice_version()`: "DarkoICE <version> (pion/ice v4.4.10; <go version>)". A link smoke test.
-public func darkoICEVersion() -> String {
-    String(cString: darko_ice_version())
 }

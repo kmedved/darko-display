@@ -6,14 +6,18 @@ Portions derived from Sill (https://github.com/Saffsanity/sill @16a7d44), Copyri
 This package is licensed under the Apache License, Version 2.0 (see LICENSE).
 Sill ships no NOTICE file of its own, so none is carried forward. Every source
 file derived from Sill names the Sill file it came from, carries Sill's
-copyright notice, and states the changes made to it (Apache-2.0 §4(b), §4(c)).
-No target here imports Glass Act, DarkoKit, DarkoEngine or DarkoAudio.
+copyright notice, and says that darko-display modified it (Apache-2.0 §4(b),
+§4(c)). SillWindowResize, SillMenuMirror, SillMenuUI and SillPrivacyCurtain
+import DarkoKit's DarkoCore (MIT) for the wire messages they take and answer.
+No target here imports Glass Act, DarkoEngine or DarkoAudio.
 
 SillPosture and SillTextScale / SillTextScaleUI (the Viewer's Duo postures and
 its Aa control) add these files derived from Sill:
 
   Sources/SillPosture/DuoPosture.swift               from iOSClient/DuoPosture.swift
+                                                     (with iOSClient/ContentView.swift's LayoutHarness)
   Sources/SillPosture/DuoPostureReader.swift         from iOSClient/DuoPostureReader.swift
+                                                     (with iOSClient/ContentView.swift's LayoutHarness)
   Sources/SillTextScale/TextScale.swift              from Sources/StreamProtocol/TextScale.swift
   Sources/SillTextScaleUI/TextScaleControl.swift     from iOSClient/StreamScreen.swift (TextScaleControl)
   Sources/SillTextScaleUI/TextScaleRuler.swift       from iOSClient/StreamScreen.swift (TextScaleControl's ruler)
@@ -29,6 +33,7 @@ adds these files derived from Sill's Sources/SillHost and Tests/checks:
   Sources/SillWindowResize/WindowRestore.swift       from Sources/SillHost/WindowRestore.swift
   Sources/SillWindowResize/WindowSizer.swift         from Sources/SillHost/WindowSizer.swift
   Sources/SillWindowResize/VirtualDisplaySize.swift  from Sources/SillHost/CaptureScale.swift
+                                                     (and VirtualStage.swift's display size)
   Sources/SillWindowResize/WindowStage.swift         from Sources/SillHost/VirtualStage.swift
   Sources/SillWindowResize/StageRelease.swift        from Sources/SillHost/StageRelease.swift
   Sources/SillWindowResize/WindowAaShutdown.swift    from Sources/SillHost/HostShutdown.swift
@@ -44,14 +49,19 @@ and these files written for darko-display (Apache-2.0, no Sill code):
   Tests/SillDerivedTests/WindowAaFakes.swift
   Tests/SillDerivedTests/WindowLedgerStoreTests.swift
   Tests/SillDerivedTests/WindowAaResizerTests.swift
+  Tests/SillDerivedTests/WindowAaReviewTests.swift
+
+SillText (one clean line of text from another app; SillMenuMirror and SillMenuUI
+use it) adds this file derived from Sill:
+
+  Sources/SillText/SafeText.swift                    from Sources/StreamProtocol/SafeText.swift
 
 SillMenuMirror (the Mac Host's mirror of the streamed app's menu bar; pure
 types on every platform, the Accessibility reader macOS only) adds these files
 derived from Sill:
 
   Sources/SillMenuMirror/MenuFormat.swift            from Sources/SillHost/MenuFormat.swift
-                                                     (with Sources/StreamProtocol/SafeText.swift's
-                                                     bounds and Sources/StreamProtocol/MacMenu.swift's
+                                                     (with Sources/StreamProtocol/MacMenu.swift's
                                                      item and path)
   Sources/SillMenuMirror/MenuPolicy.swift            from Sources/SillHost/MenuPolicy.swift
   Sources/SillMenuMirror/MenuReader.swift            from Sources/SillHost/MenuReader.swift
@@ -67,7 +77,6 @@ SillMenuUI (the Viewer's Mac menus: the iPad's menu bar and the Menus button;
 the model on every platform, UIKit iOS only) adds these files derived from Sill:
 
   Sources/SillMenuUI/MacMenuSource.swift             from Sources/StreamProtocol/MacMenu.swift
-                                                     (with Sources/StreamProtocol/SafeText.swift)
   Sources/SillMenuUI/MacMenuState.swift              from iOSClient/MacMenuState.swift
   Sources/SillMenuUI/MacMenuModel.swift              from iOSClient/StreamClient.swift
                                                      (its "The Mac's menus" extension)

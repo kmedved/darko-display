@@ -1,4 +1,4 @@
-// darko-display (MIT). The session's layouts at the Duo's, the iPhone's and the iPad's sizes (UI blueprint §8): what
+// darko-display (MIT). The session's layouts at the Duo's, the iPhone's and the iPad's sizes: what
 // sits where relative to the fold, the cover's freeze, and the size of every target.
 import DarkoCore
 @testable import DarkoDisplay
@@ -112,10 +112,8 @@ struct SessionLayoutTests {
         #expect(sink.events.contains { $0.kind == InputKind.buttonUp }, "\(sink.events)")
         #expect(model.geometryFrozen)
         #expect(model.currentGeometryRequest == nil)
-        #expect(presentation.savedPresentation != nil)
         presentation.layoutChanged(to: .duoLaptop(fold: Fixtures.laptopFold))
         #expect(!model.geometryFrozen)
-        #expect(presentation.savedPresentation == nil)
     }
 
     // MARK: Phone and pad

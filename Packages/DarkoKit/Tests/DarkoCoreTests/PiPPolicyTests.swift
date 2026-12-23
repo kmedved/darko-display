@@ -1,4 +1,4 @@
-import DarkoCore
+@testable import DarkoCore
 import Foundation
 import Testing
 
@@ -16,16 +16,13 @@ struct PiPPolicyTests {
 
     // MARK: Offered
 
-    /// All 128 inputs: it qualifies only with everything on and nothing covering, and is offered only when chosen.
-    @Test func qualifiesAndOfferedTable() {
+    /// All 128 inputs: it qualifies only with everything on and nothing covering.
+    @Test func qualifiesTable() {
         for bits in 0 ..< 128 {
             func bit(_ i: Int) -> Bool { bits & (1 << i) != 0 }
             let s = P.Session(switchOn: bit(0), supported: bit(1), connected: bit(2), streaming: bit(3),
                               pictureCame: bit(4), covered: bit(5), appLockOK: bit(6))
-            let expected = bits == 0b101_1111
-            #expect(s.qualifies == expected, "bits \(bits)")
-            #expect(s.offered(chosen: true) == expected)
-            #expect(s.offered(chosen: false) == false)
+            #expect(s.qualifies == (bits == 0b101_1111), "bits \(bits)")
         }
     }
 
@@ -45,7 +42,7 @@ struct PiPPolicyTests {
         let s = P.Session(switchOn: true, supported: true, connected: true, streaming: true, pictureCame: true,
                           covered: false,
                           appLockOK: P.allowedByAppLock(required: true, relockSeconds: 0))
-        #expect(!s.offered(chosen: true))
+        #expect(!s.qualifies)
     }
 
     @Test func leaseDeadline() {
@@ -82,19 +79,12 @@ struct PiPPolicyTests {
         #expect(!P.endsSession(from: .off, to: .off, appForeground: false)) // never had it
     }
 
-    @Test func onlyInPiPAndSound() {
+    @Test func onlyInPiPAndFrozen() {
         for pip in [P.State.off, Self.on, Self.paused] {
             for scene in [false, true] {
                 #expect(P.onlyInPiP(sceneForegroundActive: scene, pip: pip) == (pip.active && !scene))
-                for app in [false, true] {
-                    #expect(P.soundHeard(appForeground: app, sceneForeground: scene, pip: pip)
-                            == ((app && scene) || (pip.active && !pip.paused)))
-                }
             }
         }
-        #expect(P.soundHeard(appForeground: false, sceneForeground: false, pip: Self.on))
-        #expect(!P.soundHeard(appForeground: false, sceneForeground: false, pip: Self.paused))
-        #expect(!P.soundHeard(appForeground: true, sceneForeground: false, pip: .off)) // another window in front
         #expect(P.frozen(Self.paused) && !P.frozen(Self.on) && !P.frozen(P.State(active: false, paused: true)))
     }
 

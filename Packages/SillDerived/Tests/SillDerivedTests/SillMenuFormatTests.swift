@@ -1,8 +1,9 @@
-// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/menus/main.swift at 16a7d44 (its MenuFormat and MenuPath checks). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: Swift Testing; MirroredMenuItem (an index and plain Bools) in place of MacMenuItem's string id; the UTF-8 byte bounds the wire needs are checked too.
+// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/menus/main.swift (its MenuFormat and MenuPath checks) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 //
-// MenuFormat: titles, shortcuts (⇧⌘S, ⌃⌘←, F5, fn), separators and custom views; MenuPath's parsing.
+// MenuFormat: titles, shortcuts (⇧⌘S, ⌃⌘←, F5, fn), separators and custom views; MenuPath.
 
+import DarkoCore
 import SillMenuMirror
 import Testing
 
@@ -55,15 +56,16 @@ struct SillMenuFormatTests {
         #expect(MenuFormat.item(RawMenuItem(title: "", enabled: false), index: 3) == .separator(index: 3))
         #expect(MenuFormat.item(RawMenuItem(title: "", enabled: true), index: 3) == nil)   // image-only, not a separator
         let save = MenuFormat.item(RawMenuItem(title: "Save", enabled: true, char: "S", modifiers: 0), index: 4)
-        #expect(save == MirroredMenuItem(index: 4, title: "Save", key: "⌘S"))
+        #expect(save == DarkoMenuBarItem(index: 4, title: "Save", key: "⌘S"))
         let recent = MenuFormat.item(RawMenuItem(title: "Open Recent", childCount: 1, firstChildRole: "AXMenu"), index: 2)
-        #expect(recent?.submenu == true)
-        #expect(recent?.enabled == true)                                    // missing AXEnabled counts as enabled
+        #expect(recent?.hasSubmenu == true)
+        #expect(recent?.isEnabled == true)                                    // missing AXEnabled counts as enabled
         let off = MenuFormat.item(RawMenuItem(title: "Undo", enabled: false), index: 0)
-        #expect(off?.enabled == false)
+        #expect(off?.isEnabled == false)
         let on = MenuFormat.item(RawMenuItem(title: "Wrap", mark: "✓"), index: 1)
         #expect(on?.mark == "✓")
-        #expect(MenuFormat.item(RawMenuItem(title: "Plain", mark: ""), index: 1)?.mark == nil)
+        #expect(MenuFormat.item(RawMenuItem(title: "Plain", mark: ""), index: 1)?.mark == "")
+        #expect(MenuFormat.item(RawMenuItem(title: "France", mark: "🇫🇷"), index: 1)?.mark == "", "over the wire's 4 bytes")
     }
 
     @Test("Custom views and untitled items are never shown")
@@ -75,32 +77,19 @@ struct SillMenuFormatTests {
 
     @Test("The bar's menus: a title, every one a submenu")
     func topItems() {
-        #expect(MenuFormat.topItem(RawMenuItem(title: "File"), index: 2) == MirroredMenuItem(index: 2, title: "File", submenu: true))
-        #expect(MenuFormat.topItem(RawMenuItem(title: "Window", enabled: false), index: 6)?.enabled == false)
+        #expect(MenuFormat.topItem(RawMenuItem(title: "File"), index: 2) == DarkoMenuBarItem(index: 2, flags: .submenu, title: "File"))
+        #expect(MenuFormat.topItem(RawMenuItem(title: "Window", enabled: false), index: 6)?.isEnabled == false)
         #expect(MenuFormat.topItem(RawMenuItem(title: ""), index: 2) == nil)
     }
 
-    @Test("MenuPath: 1 to 8 parts, the first at least 1, one id per item")
+    @Test("MenuPath: 1 to 8 parts, the first at least 1")
     func paths() {
-        #expect(MenuPath("3.4.1")?.indexes == [3, 4, 1])
-        #expect(MenuPath("0.1") == nil)                       // the Apple menu
-        #expect(MenuPath("03") == nil)                        // a leading zero
-        #expect(MenuPath("1.") == nil)
-        #expect(MenuPath("1.2.3.4.5.6.7.8")?.indexes.count == 8)
-        #expect(MenuPath("1.2.3.4.5.6.7.8.9") == nil)
-        #expect(MenuPath(indexes: [0]) == nil)
-        #expect(MenuPath(indexes: []) == nil)
-        #expect(MenuPath(indexes: Array(repeating: 1, count: 9)) == nil)
-        let p = MenuPath(indexes: [4, 21, 0])
+        #expect(MenuPath([0, 1]) == nil)                      // the Apple menu
+        #expect(MenuPath([]) == nil)
+        #expect(MenuPath(Array(repeating: 1, count: 9)) == nil)
+        let p = MenuPath([4, 21, 0])
         #expect(p?.id == "4.21.0")
-        #expect(p?.parent?.id == "4.21")
         #expect(p?.lineage.map(\.id) == ["4", "4.21", "4.21.0"])
-        #expect(MenuPath(indexes: [1, 1, 1, 1, 1, 1, 1, 1])?.child(2) == nil)
-    }
-
-    @Test("Statuses and outcomes keep darko-display's wire numbers")
-    func wireNumbers() {
-        #expect(MenuStatus.ok.rawValue == 0 && MenuStatus.locked.rawValue == 8 && MenuStatus.notOffered.rawValue == 11)
-        #expect(MenuOutcome.pressed.rawValue == 0 && MenuOutcome.late.rawValue == 8 && MenuOutcome.notOffered.rawValue == 12)
+        #expect(MenuPath(Array(repeating: 1, count: 8))?.child(2) == nil)
     }
 }

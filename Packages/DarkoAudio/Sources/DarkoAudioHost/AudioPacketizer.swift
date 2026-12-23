@@ -1,16 +1,9 @@
-// DarkoAudio — PCM chunks to packet-sized blocks stamped in host time; the source rule; PCM layouts.
+// DarkoAudio — PCM chunks to packet-sized blocks stamped in host time; the source rule.
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/SillHost/AudioPacketizer.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Public, Sendable API for the DarkoAudioHost module.
-// - `AudioKey.desktop` carries the ID of the (physical) display its filter is built on, as `.app` already
-//   did (Sill #365): a desktop capture rebuilt on another display is a new source and a new epoch.
-// - Comments: the pipeline sends a block's host time as `captureUS` (Host mach µs); it is never turned
-//   into the wall clock.
-// - The packetizer, the tolerance, the anchors, AudioSourceRule's table and PCMLayout are unchanged.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 /// PCM from a source: interleaved Float32 frames, and the host time of the first.
 public struct PCMChunk: Sendable {
@@ -72,9 +65,6 @@ public struct AudioPacketizer: Sendable {
     public let channels: Int
     public let sampleRate: Double
 
-    /// Segments begun after a gap (a chunk late or early).
-    public private(set) var gaps = 0
-
     /// What is not yet a whole block, interleaved.
     private var fifo: [Float] = []
     /// Each chunk's first frame (its number in the segment) and its host time, oldest first; only those
@@ -113,7 +103,6 @@ public struct AudioPacketizer: Sendable {
         if let expected, abs(chunk.hostTime - expected) <= tolerance {
             // Contiguous: appended as it is.
         } else {
-            if expected != nil { gaps += 1 }
             fifo.removeAll(keepingCapacity: true)
             anchors.removeAll(keepingCapacity: true)
             segmentFrames = 0
@@ -151,32 +140,21 @@ public struct AudioPacketizer: Sendable {
 
 /// What the sound should be of, as `AudioPipeline.follow` is asked for it: one app's (by pid, and the
 /// ID of the display its capture is built on, 0 for none; the name is for the log and the format), the
-/// whole Mac's (on the ID of the physical display its filter is built on, 0 for none), the test tone, or
-/// none.
-public enum AudioKey: Equatable, Sendable, CustomStringConvertible {
+/// whole Mac's (on the ID of the physical display its filter is built on, 0 for none), or none.
+public enum AudioKey: Equatable, Sendable {
     case none
     case desktop(display: UInt32 = 0)
-    case test
     case app(pid: Int32, display: UInt32 = 0, name: String)
 
     /// The same source: an app by its pid and its display, the desktop by its display (the name is only
     /// shown). An app's window moving to another display, or the display a capture is built on being
-    /// remade under a new ID (Sill #365; Glass Act's virtual display), is a new capture.
+    /// remade under a new ID (Glass Act's virtual display), is a new capture.
     public static func == (a: AudioKey, b: AudioKey) -> Bool {
         switch (a, b) {
-        case (.none, .none), (.test, .test): return true
+        case (.none, .none): return true
         case (.desktop(let d1), .desktop(let d2)): return d1 == d2
         case (.app(let p, let d1, _), .app(let q, let d2, _)): return p == q && d1 == d2
         default: return false
-        }
-    }
-
-    public var description: String {
-        switch self {
-        case .none: return "none"
-        case .desktop(let display): return display == 0 ? "desktop" : "desktop (display \(display))"
-        case .test: return "test"
-        case .app(let pid, _, let name): return "\(name) (pid \(pid))"
         }
     }
 }
@@ -202,7 +180,7 @@ public enum AudioSourceRule {
     /// The same source (an app by its pid and its display) running or starting: keep it (a resize, another
     /// window of the same app on the same display). The same one ended by itself or failed: start it
     /// again, at most once every `retryInterval` since its last start. Another app, the same app on
-    /// another display, the desktop, the test tone: a new stream and a new epoch. None: stop.
+    /// another display, the desktop: a new stream and a new epoch. None: stop.
     public static func decide(current: AudioKey, phase: Phase, lastStartAt: Double, wanted: AudioKey,
                               now: Double) -> Action {
         if wanted == .none { return current == .none && phase == .idle ? .keep : .stop }
@@ -233,122 +211,5 @@ public enum AudioSourceRule {
     public static func failures(after previous: Int, ranFor: Double?) -> Int {
         if let ranFor, ranFor >= retryInterval { return 1 }
         return max(previous, 0) + 1
-    }
-}
-
-/// How a delivered buffer's samples are laid out, from its AudioStreamBasicDescription, and the one
-/// conversion the encoder needs: interleaved stereo Float32. ScreenCaptureKit documents 48 kHz stereo,
-/// but the layout is not documented, so it is read from each buffer's description and never assumed.
-public struct PCMLayout: Equatable, Sendable, CustomStringConvertible {
-    public enum Sample: Equatable, Sendable { case float32, int16, int32 }
-    public var sample: Sample
-    public var channels: Int
-    public var interleaved: Bool
-
-    public init(sample: Sample, channels: Int, interleaved: Bool) {
-        self.sample = sample
-        self.channels = channels
-        self.interleaved = interleaved
-    }
-
-    /// CoreAudioTypes' constants (this file is Foundation-free): kAudioFormatLinearPCM ('lpcm'),
-    /// kAudioFormatFlagIsFloat, kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsSignedInteger,
-    /// kAudioFormatFlagIsNonInterleaved.
-    public static let linearPCM: UInt32 = 0x6C70_636D
-    public static let flagIsFloat: UInt32 = 1 << 0
-    public static let flagIsBigEndian: UInt32 = 1 << 1
-    public static let flagIsSignedInteger: UInt32 = 1 << 2
-    public static let flagIsNonInterleaved: UInt32 = 1 << 5
-
-    /// The layout of linear PCM of 32-bit float, or 16- or 32-bit signed integers, native endian, one
-    /// channel or more; nil for anything else (the pipeline then says it cannot use the sound).
-    public static func from(formatID: UInt32, flags: UInt32, bitsPerChannel: UInt32, channels: UInt32) -> PCMLayout? {
-        guard formatID == linearPCM, channels >= 1, flags & flagIsBigEndian == 0 else { return nil }
-        let sample: Sample
-        if flags & flagIsFloat != 0 {
-            guard bitsPerChannel == 32 else { return nil }
-            sample = .float32
-        } else if flags & flagIsSignedInteger != 0 {
-            switch bitsPerChannel {
-            case 16: sample = .int16
-            case 32: sample = .int32
-            default: return nil
-            }
-        } else {
-            return nil
-        }
-        return PCMLayout(sample: sample, channels: Int(channels), interleaved: flags & flagIsNonInterleaved == 0)
-    }
-
-    /// "32-bit float, non-interleaved", for the first buffer's line.
-    public var description: String {
-        let kind: String
-        switch sample {
-        case .float32: kind = "32-bit float"
-        case .int16: kind = "16-bit integer"
-        case .int32: kind = "32-bit integer"
-        }
-        return "\(kind), \(interleaved ? "interleaved" : "non-interleaved")"
-    }
-
-    private var bytesPerSample: Int { sample == .int16 ? 2 : 4 }
-
-    /// `frames` frames from `buffers` (one per channel when non-interleaved, else one holding every
-    /// channel) as interleaved stereo Float32: one channel doubled, the first two of more. Nil when the
-    /// buffers are fewer or shorter than the layout says.
-    public func stereo(frames: Int, buffers: [UnsafeRawBufferPointer]) -> [Float]? {
-        guard frames >= 0 else { return nil }
-        let stride = bytesPerSample
-        if interleaved {
-            guard let b = buffers.first, b.count >= frames * channels * stride else { return nil }
-        } else {
-            guard buffers.count >= channels, buffers.prefix(channels).allSatisfy({ $0.count >= frames * stride }) else { return nil }
-        }
-        func value(channel c: Int, frame f: Int) -> Float {
-            let (buffer, offset) = interleaved ? (buffers[0], (f * channels + c) * stride) : (buffers[c], f * stride)
-            switch sample {
-            case .float32: return buffer.loadUnaligned(fromByteOffset: offset, as: Float.self)
-            case .int16: return Float(buffer.loadUnaligned(fromByteOffset: offset, as: Int16.self)) / 32_768
-            case .int32: return Float(Double(buffer.loadUnaligned(fromByteOffset: offset, as: Int32.self)) / 2_147_483_648)
-            }
-        }
-        let right = channels >= 2 ? 1 : 0
-        var out = [Float](repeating: 0, count: frames * 2)
-        for f in 0..<frames {
-            out[2 * f] = value(channel: 0, frame: f)
-            out[2 * f + 1] = value(channel: right, frame: f)
-        }
-        return out
-    }
-}
-
-/// The first minute of a capture's buffers, for one log line: how many, how close their time stamps
-/// kept to contiguous, how many were further off than the packetizer's tolerance (each such one starts
-/// a new segment), and how many were silent.
-public struct AudioBufferTally: Equatable, Sendable {
-    public private(set) var buffers = 0
-    public private(set) var gaps = 0
-    public private(set) var silent = 0
-    /// The largest distance from contiguous among the buffers within the tolerance, in seconds.
-    public private(set) var worstJitter = 0.0
-    private var expected: Double?
-
-    public init() {}
-
-    public mutating func add(frames: Int, sampleRate: Double, hostTime: Double, silent isSilent: Bool) {
-        buffers += 1
-        if isSilent { silent += 1 }
-        if let expected {
-            let off = abs(hostTime - expected)
-            if off <= 0.25 * Double(frames) / sampleRate { worstJitter = max(worstJitter, off) } else { gaps += 1 }
-        }
-        expected = hostTime + Double(frames) / sampleRate
-    }
-
-    /// "Audio: first minute: 2812 buffers, time stamps at most 0.3 ms from contiguous, 0 gaps, 1406 silent."
-    public var line: String {
-        let jitter = (worstJitter * 10_000).rounded() / 10   // ms, one decimal
-        return "Audio: first minute: \(buffers) buffers, time stamps at most \(jitter) ms from contiguous, "
-            + "\(gaps) gap\(gaps == 1 ? "" : "s"), \(silent) silent."
     }
 }

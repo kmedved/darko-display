@@ -2,15 +2,15 @@
 // darko-display changes: `@MainActor` for Swift 6 (Duo documents it as "Main thread"); public API; the Host's
 // pointer is followed whenever the pad is idle (Duo stops at the first touch), and `adopt` takes the pointer from a
 // touch or pointer on the picture, with an injected clock for the echo window; `modifierHold` keeps the latched
-// modifiers down from a press to its release, so a drag's moves and its up carry them too. Wave 13B: scrolls carry
-// their gesture's phases (INPUT kind 8, `sendsScrollPhases`), the fingers' and the glide's each ended or cancelled.
+// modifiers down from a press to its release, so a drag's moves and its up carry them too; scrolls carry their
+// gesture's phases (`ScrollSender`).
 import CoreGraphics
 import Foundation
 
 /// The trackpad's behaviour, apart from any view. It keeps its own pointer in canvas pixels and sends absolute INPUT
 /// moves to it.
 @MainActor
-public final class TrackpadEngine {
+public final class TrackpadEngine: ScrollSender {
     /// Gain (Mac pixels per pad point) from 2 at slow speed to 6 at `fastSpeed` and above, smoothly.
     public static let slowGain = 2.0
     public static let fastGain = 6.0
@@ -19,7 +19,6 @@ public final class TrackpadEngine {
     public static let multiClickInterval: TimeInterval = 0.35
     public static let multiClickSlop = 10.0
 
-    public let sink: any InputSink
     /// Wraps clicks so latched keyboard modifiers apply (Command-click).
     public var modifierWrap: (() -> Void) -> Void = { $0() }
     /// Holds the latched keyboard modifiers down from a button's press until every button this pad pressed is up
@@ -47,12 +46,6 @@ public final class TrackpadEngine {
     /// The click buttons held down (0 left, 1 right), and the last press, for counting double clicks.
     public private(set) var heldButtons: Set<Int> = []
     private var lastPress: (time: TimeInterval, count: Int, button: Int, x: Int, y: Int)?
-    /// Scrolls go out with their gesture's phases (INPUT kind 8, `PhasedScroll`): the session's Host takes them
-    /// (Glass Act's `ViewerController.sendsScrollPhases`). Otherwise kind 7, and a gesture's ends send nothing.
-    public var sendsScrollPhases = false
-    private var scrollOut = ScrollOutput()
-    /// The pad has been used.
-    public private(set) var touchedYet = false
 
     /// How long after this device last placed the pointer (a pad move, click or drag, or `adopt`) the Host's reports
     /// are taken as stale echoes of it and ignored. The picture draws its own pointer for as long (`CanvasView`).
@@ -63,9 +56,11 @@ public final class TrackpadEngine {
 
     /// `now`: a monotonic clock in seconds (tests pass their own).
     public init(sink: any InputSink, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
-        self.sink = sink
         self.now = now
+        super.init(sink: sink)
     }
+
+    override var scrollPoint: (Int, Int) { pixel }
 
     /// This device placed the pointer within `hostEchoWindow`: it leads, and the Host's reports may be stale.
     public var localCursorActive: Bool {
@@ -155,7 +150,6 @@ public final class TrackpadEngine {
     /// One finger moved by (dx, dy) pad points over `dt` seconds: the pointer moves, or, while the Scroll button
     /// is held, the Mac scrolls at the pointer exactly as a two-finger scroll does.
     public func move(dx: Double, dy: Double, dt: Double) {
-        touchedYet = true
         if scrollHeld { return scroll(dx: dx, dy: dy) }
         // Moves pause while the Mac switches screens after an edge crossing.
         if switching { return }
@@ -181,7 +175,6 @@ public final class TrackpadEngine {
 
     /// A tap: button 0 (one finger) or 1 (two fingers), at `padPoint` for click counting.
     public func tap(button: Int, at padPoint: CGPoint, time: TimeInterval) {
-        touchedYet = true
         var count = 1
         if let last = lastTap, last.button == button, time - last.time <= Self.multiClickInterval,
            hypot(padPoint.x - last.point.x, padPoint.y - last.point.y) <= Self.multiClickSlop {
@@ -210,7 +203,6 @@ public final class TrackpadEngine {
     /// (`modifierHold`), so every move of the drag carries them.
     public func beginDrag() {
         guard !dragging else { return }
-        touchedYet = true
         dragging = true
         lastTap = nil
         placedLocally()
@@ -259,7 +251,6 @@ public final class TrackpadEngine {
     /// so moving on the trackpad meanwhile drags. Held keyboard modifiers apply as to a trackpad click.
     public func pressButton(_ button: Int, time: TimeInterval) {
         guard !heldButtons.contains(button) else { return }
-        touchedYet = true
         heldButtons.insert(button)
         placedLocally()
         let p = pixel
@@ -298,7 +289,6 @@ public final class TrackpadEngine {
 
     /// The Scroll button went down. Nothing is sent: a press alone does nothing on the Mac.
     public func pressScroll() {
-        touchedYet = true
         scrollHeld = true
     }
 
@@ -312,49 +302,6 @@ public final class TrackpadEngine {
         cancelGlide()
     }
 
-    /// Two fingers moved by (dx, dy) pad points: scroll in points, the content following the fingers (a Mac
-    /// trackpad's natural direction). Points are the Mac's own (the Host posts them unscaled, kinds 7 and 8), so the
-    /// distance is the same whatever picture size is being sent. With phases, the gesture opens with its first whole
-    /// point (`began`) and carries `changed` after.
-    public func scroll(dx: Double, dy: Double) { scrollBy(dx: dx, dy: dy, momentum: false) }
-
-    /// The fingers lifted: with phases, the gesture's end (`ended`, no delta). Fractions left go.
-    public func endScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: false)) }
-
-    /// The system took the touches: with phases, the gesture's `cancelled`.
-    public func cancelScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: true)) }
-
-    /// One frame of the glide after a flick, (dx, dy) pad points: with phases, the momentum's (`began` on the first,
-    /// `changed` after); without, a scroll like the fingers'.
-    public func glide(dx: Double, dy: Double) { scrollBy(dx: dx, dy: dy, momentum: true) }
-
-    /// The glide slowed to a stop: with phases, the momentum's `ended`.
-    public func endGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: false)) }
-
-    /// The glide was cut short (a touch, the Scroll button's release, a release of everything): with phases, the
-    /// momentum's `cancelled`.
-    public func cancelGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: true)) }
-
-    public func resetScroll() { scrollOut.resetRemainder() }
-
-    private func scrollBy(dx: Double, dy: Double, momentum: Bool) {
-        for out in scrollOut.move(dx: dx, dy: dy, momentum: momentum, phased: sendsScrollPhases) {
-            switch out {
-            case let .points(sx, sy):
-                let p = pixel
-                sink.sendInput(kind: InputKind.scrollPoints, x: p.0, y: p.1, a: sx, b: sy)
-            case let .phased(scroll):
-                sendScroll(scroll)
-            }
-        }
-    }
-
-    private func sendScroll(_ scroll: PhasedScroll?) {
-        guard let scroll else { return }
-        let p = pixel
-        sink.sendInput(kind: PhasedScroll.kind, x: p.0, y: p.1, a: scroll.a, b: scroll.b)
-    }
-
     /// The view's scroll glide stops here.
     public var onReleaseAll: (() -> Void)?
 
@@ -362,8 +309,7 @@ public final class TrackpadEngine {
     /// the app is leaving the foreground, or the session is ending): the Mac is never left in a gesture.
     public func releaseAll() {
         onReleaseAll?()
-        // What the view didn't close: the fingers' gesture cancelled, the glide ended, as the Host ends one.
-        for scroll in scrollOut.close() { sendScroll(scroll) }
+        closeScroll()
         for b in heldButtons.sorted() { releaseButton(b) }
         releaseScroll()
         endDrag()

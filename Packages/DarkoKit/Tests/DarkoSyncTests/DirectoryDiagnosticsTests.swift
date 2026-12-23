@@ -3,7 +3,7 @@ import DarkoSync
 import Foundation
 import Testing
 
-/// DEC-05 / DEC-06: the directory in the diagnostics for AI is counts and the sync's state; a local directory takes
+/// the directory in the diagnostics for AI is counts and the sync's state; a local directory takes
 /// the fleet command line's edit from the file, so its next save never writes the older records back.
 @Suite("Directory diagnostics", .serialized)
 @MainActor

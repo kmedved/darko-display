@@ -1,7 +1,6 @@
-// darko-display (MIT). A Network.framework UDP connection as Glass Act's packet path (DESIGN §6.10, M3 blueprint
-// §3.2): QUIC runs over it unchanged. One class carries the Viewer's USB dial (pinned to the wired interface), the
-// Viewer's Direct Wireless dial (pinned to awdl0/llw0, peer-to-peer allowed) and the Host's accepted Direct Wireless
-// connections. BSD sockets can't opt into AWDL with public API; Network.framework can.
+// darko-display (MIT). A Network.framework UDP connection as Glass Act's packet path: QUIC runs over it unchanged.
+// It carries the Viewer's USB and Direct Wireless dials and the Host's accepted Direct Wireless connections. BSD
+// sockets can't opt into AWDL with public API; Network.framework can.
 //
 // Threading: everything runs on the queue passed to `start(on:)` (the connection is started there, so its receive,
 // send and state completions fire there). The callbacks live behind a lock so `cancel()` clears them at once from
@@ -9,11 +8,9 @@
 //
 // Receive: one preallocated 2 KB slot (rust decrypts in place, so it needs a mutable pointer). The completions are
 // serialized on the queue, so re-arming before `onPacket` never lets a second datagram overwrite the slot mid-call.
-// Network.framework's `Data` is the one allocation per packet, acceptable outside glassact's hot-path rule (measure:
-// blueprint §6.4).
 //
 // Send: never blocks. Before `.ready`, up to 8 packets wait (QUIC's Initials) and go out on `.ready`; after it, past
-// 512 sends in flight the packet is dropped and counted (QUIC's loss recovery repairs what matters).
+// 512 sends in flight the packet is dropped (QUIC's loss recovery repairs what matters).
 public import Dispatch
 import Foundation
 public import GlassActTransport
@@ -37,31 +34,6 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     /// How long a cancelled connection lingers before `NWConnection.cancel()`, so QUIC's CONNECTION_CLOSE leaves
     /// (as `ICEPacketTransport.closeLingerS`).
     public static let closeLingerS = 0.1
-
-    /// Counters, for tests and diagnostics.
-    public struct Stats: Sendable, Equatable {
-        /// Datagrams handed to `onPacket`.
-        public var received = 0
-        /// `onDrainComplete` calls (each after at least one packet).
-        public var drains = 0
-        /// Received datagrams over `slotBytes`, dropped.
-        public var oversizeDrops = 0
-        /// Receive completions that carried an error.
-        public var receiveErrors = 0
-        /// Packets given to the connection.
-        public var sent = 0
-        /// Sends dropped past `maxInFlightSends`.
-        public var sendDrops = 0
-        /// Sends dropped before `.ready` past `preReadySlots`.
-        public var preReadyDrops = 0
-        /// Sends refused: empty, or over `maxPacket`.
-        public var refusedSends = 0
-        /// The largest packet offered to `send` and the largest received.
-        public var largestSent = 0
-        public var largestReceived = 0
-        /// Sends the connection hasn't finished with yet.
-        public var inFlight = 0
-    }
 
     // MARK: PacketTransport
 
@@ -89,8 +61,10 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     }
 
     public var isCancelled: Bool { lock.withLock { cancelled } }
-    public var isReady: Bool { lock.withLock { linkState?.isReady ?? false } }
-    public var stats: Stats { lock.withLock { statsValue } }
+    /// Tests.
+    var isReady: Bool { lock.withLock { linkState?.isReady ?? false } }
+    /// Sends the connection hasn't finished with yet.
+    var inFlight: Int { lock.withLock { inFlightValue } }
 
     let connection: NWConnection
     private let slot: UnsafeMutablePointer<UInt8>
@@ -109,7 +83,7 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     private var checkScheduledAt: Double?
     private var drainScheduled = false
     private var preReady: [Data] = []
-    private var statsValue = Stats()
+    private var inFlightValue = 0
 
     // MARK: - Construction
 
@@ -187,32 +161,17 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     }
 
     public func send(_ bytes: UnsafePointer<UInt8>, count: Int) {
-        enum Route { case drop, buffered, send }
-        let route: Route = lock.withLock {
-            statsValue.largestSent = max(statsValue.largestSent, count)
-            guard !cancelled else { return .drop }
-            guard count > 0, count <= maxPacket else {
-                statsValue.refusedSends &+= 1
-                return .drop
-            }
+        let sendNow: Bool = lock.withLock {
+            guard !cancelled, count > 0, count <= maxPacket else { return false }
             guard linkState?.isReady == true else {
-                guard preReady.count < Self.preReadySlots else {
-                    statsValue.preReadyDrops &+= 1
-                    return .drop
-                }
-                preReady.append(Data(bytes: bytes, count: count))
-                return .buffered
+                if preReady.count < Self.preReadySlots { preReady.append(Data(bytes: bytes, count: count)) }
+                return false
             }
-            guard statsValue.inFlight < Self.maxInFlightSends else {
-                statsValue.sendDrops &+= 1
-                return .drop
-            }
-            statsValue.inFlight += 1
-            statsValue.sent &+= 1
-            return .send
+            guard inFlightValue < Self.maxInFlightSends else { return false }
+            inFlightValue += 1
+            return true
         }
-        guard route == .send else { return }
-        transmit(Data(bytes: bytes, count: count))
+        if sendNow { transmit(Data(bytes: bytes, count: count)) }
     }
 
     /// Stops the path at once: every callback is released now and nothing fires after this returns. The connection
@@ -244,7 +203,7 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     private func transmit(_ data: Data) {
         connection.send(content: data, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
-            self.lock.withLock { self.statsValue.inFlight -= 1 }
+            self.lock.withLock { self.inFlightValue -= 1 }
         })
     }
 
@@ -261,37 +220,26 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
         if error != nil {
             // A UDP connection reports an ICMP error (ECONNREFUSED) here and stays usable; a dead one goes `.failed`
             // through the state handler. Re-arm after a breath so a persistent error can't spin.
-            lock.withLock { statsValue.receiveErrors &+= 1 }
             packetQueueValue?.asyncAfter(deadline: .now() + 0.01) { [weak self] in
                 guard let self, !self.isCancelled else { return }
                 self.receiveNext()
             }
             return
         }
-        // 1. Copy into the slot.
         var count = 0
-        var oversize = false
-        if let content, !content.isEmpty {
-            if content.count > Self.slotBytes {
-                oversize = true
-            } else {
-                count = content.copyBytes(to: UnsafeMutableBufferPointer(start: slot, count: Self.slotBytes))
-            }
+        if let content, content.count <= Self.slotBytes {
+            count = content.copyBytes(to: UnsafeMutableBufferPointer(start: slot, count: Self.slotBytes))
         }
-        // 2. Re-arm first: the next completion can't run before this one returns (serial queue).
+        // Re-arm first: the next completion can't run before this one returns (serial queue).
         receiveNext()
-        // 3. Deliver, and 4. schedule one drain for the whole burst.
+        guard count > 0 else { return }
+        // Deliver, and schedule one drain for the whole burst.
         let (deliver, queue): (((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?, DispatchQueue?) = lock.withLock {
             guard !cancelled else { return (nil, nil) }
-            if oversize { statsValue.oversizeDrops &+= 1 }
-            guard count > 0 else { return (nil, nil) }
-            statsValue.received &+= 1
-            statsValue.largestReceived = max(statsValue.largestReceived, count)
             let scheduleDrain = !drainScheduled
             drainScheduled = true
             return (onPacketValue, scheduleDrain ? packetQueue : nil)
         }
-        guard count > 0 else { return }
         deliver?(slot, count, MonotonicClock.nowUS)
         queue?.async { [weak self] in self?.drainComplete() }
     }
@@ -299,9 +247,7 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
     private func drainComplete() {
         let callback: ((UInt64) -> Void)? = lock.withLock {
             drainScheduled = false
-            guard !cancelled else { return nil }
-            statsValue.drains &+= 1
-            return onDrainCompleteValue
+            return cancelled ? nil : onDrainCompleteValue
         }
         callback?(MonotonicClock.nowUS)
     }
@@ -329,7 +275,7 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
         }
     }
 
-    /// `.ready` (also after a recovery): flush the Initials, name the peer, resolve the kind (§2.5).
+    /// `.ready` (also after a recovery): flush the Initials, name the peer, resolve the kind.
     private func becameReady() {
         let path = connection.currentPath
         let remote = path?.remoteEndpoint ?? connection.endpoint
@@ -341,8 +287,7 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
             guard !cancelled else { return ([], nil, nil) }
             let flush = preReady
             preReady.removeAll()
-            statsValue.inFlight += flush.count
-            statsValue.sent &+= flush.count
+            inFlightValue += flush.count
             peerDescriptionValue = remote.debugDescription
             var info = pathInfoValue
             info.kind = kind
@@ -382,7 +327,7 @@ public final class NWPacketTransport: PacketTransport, @unchecked Sendable {
 
     // MARK: - Pure policy
 
-    /// What a ready link turned out to be (§2.5). `.usb` needs a wired interface and a link-local peer (else it's an
+    /// What a ready link turned out to be. `.usb` needs a wired interface and a link-local peer (else it's an
     /// Ethernet adapter on a LAN: `.udp`, "Direct · LAN"); `.peerToPeer` needs the peer scoped on awdl*/llw* (else
     /// `.udp`). Other kinds stand.
     public static func resolvedKind(requested: PacketPathInfo.Kind, interfaceType: NWInterface.InterfaceType?,

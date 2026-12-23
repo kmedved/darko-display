@@ -1,13 +1,10 @@
 import Foundation
 import Testing
 
-/// CI lint (darko-display Wave 11, both repositories): no lock keeps a closure as its state — `OSAllocatedUnfairLock<…>`, `Mutex<…>` or
-/// `Atomic<…>` whose generic argument is (or holds) a function type, or one made with a closure
-/// literal as its initial state. Postmortem, darko-display edb0254 (live R7, Studio ↔ Air,
-/// 2026-12-07): the Viewer's lease clock was `OSAllocatedUnfairLock<@Sendable () -> UInt64>`; every
-/// `withLock` re-abstracted the stored closure through its `inout` writeback, wrapping it in one more
-/// thunk, so each read went one call deeper, and after ~100 s of leases a read overflowed the
-/// controller queue's 512 KB stack. Box the closure in a struct (`LeaseClock { var read }`) instead.
+/// No lock keeps a closure as its state: every `withLock` re-abstracts the stored closure through its `inout`
+/// writeback, wrapping it in one more thunk, so each read goes one call deeper. The Viewer's lease clock, an
+/// `OSAllocatedUnfairLock<@Sendable () -> UInt64>`, overflowed its queue's 512 KB stack that way after ~100 s of
+/// leases. Box the closure in a struct (`LeaseClock { var read }`) instead.
 @Suite struct ClosureInLockLintTests {
 
     /// The repository's root (this file is `Packages/DarkoKit/Tests/DarkoCoreTests/…`).
@@ -16,62 +13,19 @@ import Testing
     static let scanned = ["Apps", "Packages", "Server", "Tests", "vendor/glassact/Sources", "vendor/glassact/Apps",
                           "vendor/glassact/Tests"]
 
-    /// The lock types whose state must never be a closure.
-    static let lockTypes = ["OSAllocatedUnfairLock", "Mutex", "Atomic"]
+    /// A lock whose generic argument is (or holds) a function type, or one made with a closure literal as its state.
+    static let closureInLock = #"\b(?:OSAllocatedUnfairLock|Mutex|Atomic)\s*"#
+        + #"(?:<(?:[^>]|->)*->|(?:<.*>)?\s*\(\s*(?:initialState:|uncheckedState:)?\s*\{)"#
 
-    /// Every violation in `text`: a lock whose generic argument is (or holds) a function type, or one
-    /// made with a closure literal as its initial state. Comment lines are skipped.
+    /// Every violation in `text`, comment lines skipped.
     static func violations(in text: String) -> [String] {
-        var found: [String] = []
-        for (number, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+        text.split(separator: "\n", omittingEmptySubsequences: false).enumerated().compactMap { number, rawLine in
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("//") { continue }
-            let chars = Array(line)
-            for type in lockTypes {
-                var search = line.startIndex
-                while let range = line.range(of: type, range: search..<line.endIndex) {
-                    search = range.upperBound
-                    // A whole identifier only (not `MyMutex`, `MutexBox`).
-                    if range.lowerBound > line.startIndex {
-                        let before = line[line.index(before: range.lowerBound)]
-                        if before.isLetter || before.isNumber || before == "_" { continue }
-                    }
-                    var i = line.distance(from: line.startIndex, to: range.upperBound)
-                    if i < chars.count, chars[i].isLetter || chars[i].isNumber || chars[i] == "_" { continue }
-                    while i < chars.count, chars[i] == " " { i += 1 }
-                    if i < chars.count, chars[i] == "<" {
-                        // The generic argument, balanced; `->` is an arrow, not a bracket.
-                        var depth = 0, j = i, argument = ""
-                        while j < chars.count {
-                            let c = chars[j]
-                            if c == "-", j + 1 < chars.count, chars[j + 1] == ">" {
-                                argument += "->"
-                                j += 2
-                                continue
-                            }
-                            if c == "<" { depth += 1 } else if c == ">" { depth -= 1 }
-                            argument.append(c)
-                            j += 1
-                            if depth == 0 { break }
-                        }
-                        if argument.contains("->") { found.append("\(number + 1): \(line)") }
-                        while j < chars.count, chars[j] == " " { j += 1 }
-                        i = j
-                    }
-                    // `Lock(initialState: { … })`, `Mutex({ … })`: a closure literal as the state.
-                    if i < chars.count, chars[i] == "(" {
-                        var k = i + 1
-                        while k < chars.count, chars[k] == " " { k += 1 }
-                        let rest = String(chars[k...])
-                        for label in ["initialState:", "uncheckedState:", ""] where rest.hasPrefix(label) {
-                            let after = rest.dropFirst(label.count).drop { $0 == " " }
-                            if after.hasPrefix("{") { found.append("\(number + 1): \(line)"); break }
-                        }
-                    }
-                }
+            guard !line.hasPrefix("//"), line.range(of: closureInLock, options: .regularExpression) != nil else {
+                return nil
             }
+            return "\(number + 1): \(line)"
         }
-        return found
     }
 
     @Test func theLintCatchesEveryForm() {

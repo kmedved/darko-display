@@ -26,5 +26,8 @@
 		<string>remote-notification</string>
 		<string>audio</string>
 	</array>
+	<!-- Without it a ProMotion iPhone holds every CADisplayLink to 60 Hz (an iPad doesn't need it). -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 </dict>
 </plist>

@@ -1,11 +1,8 @@
-// Darko Viewer: the running Viewer's half of the fleet handoff (DEC-05 / DEC-06; FleetDirectoryLock.swift,
-// ViewerFleetCLI.swift). The Viewer owns the saved-Mac directory while it syncs: it holds `directory.lock` from before
-// its backend starts until it quits. The fleet command line asks for it with a `fleet-handoff` marker; the Viewer then
-// pauses its sync (`CloudHostDirectory.pauseForHandoff`: a live session and the connect window are untouched), lets
-// go, waits off the main thread for the command line to finish, takes the lock back, and reloads everything from the
-// files (`resumeFromHandoff`, the pins), never writing its older copy back. Your Macs updates live.
-//
-// The folder is watched with a vnode source and a 250 ms look (an event can be missed); the same look reloads
+// Darko Viewer: the running Viewer's half of the fleet handoff (FleetDirectoryLock.swift, ViewerFleetCLI.swift). The
+// Viewer owns the saved-Mac directory while it syncs: it holds `directory.lock` from before its backend starts until it
+// quits. The fleet command line asks for it with a `fleet-handoff` marker; the Viewer then pauses its sync (a live
+// session and the connect window are untouched), lets go, waits for the command line to finish, takes the lock back,
+// and reloads everything from the files, never writing its older copy back. The same folder watch reloads
 // `known_host_keys` when another process changed it (`pins forget`), so the next dial uses the pins on disk.
 
 import AppKit
@@ -22,8 +19,7 @@ final class DirectoryHandoffCoordinator {
     private let onReload: @MainActor () -> Void
     private let log: @MainActor (String) -> Void
     private weak var app: (any ViewerAppControls)?
-    private var source: (any DispatchSourceFileSystemObject)?
-    private var timer: Timer?
+    private var watcher: FolderWatcher?
     private var terminateObserver: (any NSObjectProtocol)?
     private var handingOff = false
     private var stopped = false
@@ -47,7 +43,7 @@ final class DirectoryHandoffCoordinator {
     func start(app: any ViewerAppControls) async {
         self.app = app
         pinsModified = Self.modified(ViewerFleetFiles.knownHostsURL)
-        watch()
+        watcher = FolderWatcher(folder) { [weak self] in self?.check() }
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.stop() }
@@ -59,32 +55,15 @@ final class DirectoryHandoffCoordinator {
         }
         await backend.start()
         onReload()
+        check() // asked for while this Viewer was still taking the lock
     }
 
     /// Quit: stops watching and lets go of the lock (the process ending would too).
     func stop() {
         stopped = true
-        source?.cancel()
-        source = nil
-        timer?.invalidate()
-        timer = nil
+        watcher?.stop()
+        watcher = nil
         ownerLock.release()
-    }
-
-    private func watch() {
-        let fd = open(folder.path(percentEncoded: false), O_EVTONLY)
-        if fd >= 0 {
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
-                                                                   eventMask: [.write, .rename, .delete, .link],
-                                                                   queue: .main)
-            source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.check() } }
-            source.setCancelHandler { close(fd) }
-            source.resume()
-            self.source = source
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.check() }
-        }
     }
 
     private func check() {
@@ -96,7 +75,10 @@ final class DirectoryHandoffCoordinator {
         }
         guard !handingOff, ownerLock.isHeld, ownerLock.handoffRequested() else { return }
         handingOff = true
-        Task { await handOff() }
+        Task {
+            await handOff()
+            check() // asked for again meanwhile
+        }
     }
 
     /// Pause, let go, wait, take back, reload.

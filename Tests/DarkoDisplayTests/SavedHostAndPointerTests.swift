@@ -1,6 +1,5 @@
-// darko-display (MIT). From the M1 simulator review: a saved Mac with a LAN and a Tailscale address is reachable
-// away from home (each address in turn, one pinned key), and the trackpad deck carries on from a pointer the
-// picture's touch put down.
+// darko-display (MIT). A saved Mac's addresses (raced, each with its one pinned key) and settings, and the trackpad
+// deck carrying on from a pointer the picture's touch put down.
 import CoreGraphics
 @testable import DarkoDisplay
 import DarkoSync
@@ -12,55 +11,27 @@ import Testing
 @Suite("Saved Macs' addresses and the deck's pointer", .serialized)
 struct SavedHostAndPointerTests {
     static let fp = String(repeating: "ab", count: 32)
-    static let lan = HostAddress(kind: .lan, host: "192.168.1.20")
+    static let lan = HostAddress(kind: .lan, host: "192.0.2.20") // TEST-NET: never on this Mac's link
     static let tailscale = HostAddress(kind: .tailscale, host: "100.101.102.103")
     static let magicDNS = HostAddress(kind: .magicDNS, host: "studio.tailnet.ts.net")
 
     // MARK: Saved addresses
 
-    @Test("Dial order: the address that last worked, then LAN, Tailscale, MagicDNS; one per address")
-    func dialOrder() {
-        #expect(DirectoryDial.ordered([Self.magicDNS, Self.tailscale, Self.lan], lastWorking: nil)
-            == [Self.lan, Self.tailscale, Self.magicDNS])
-        #expect(DirectoryDial.ordered([Self.lan, Self.tailscale, Self.magicDNS], lastWorking: Self.tailscale.pinKey)
-            == [Self.tailscale, Self.lan, Self.magicDNS])
-        // The same address twice (a trailing dot, another case) is dialed once.
-        let again = HostAddress(kind: .lan, host: "192.168.1.20.")
-        #expect(DirectoryDial.ordered([Self.lan, again, Self.tailscale], lastWorking: nil) == [Self.lan, Self.tailscale])
-    }
-
-    @Test("A Mac saved at LAN and Tailscale: an unreachable LAN dial moves on to Tailscale, pinned to the same key")
-    func unreachableLANMovesToTailscale() async throws {
+    @Test("A Mac saved at two addresses has them raced; at one, it is dialed at once; both pinned to its key")
+    func twoAddressesAreRaced() {
         let model = Fixtures.model()
         model.setLocked(false)
-        var dials: [(host: String, port: UInt16, pin: String)] = []
-        model.dialHook = { [weak model] host, port in
-            dials.append((host, port, model?.dialPin ?? ""))
-            return true
-        }
-        let record = HostRecordV1(fp: Self.fp, name: "Studio", addrs: [Self.lan, Self.tailscale], editedAt: Date())
-        model.connect(to: record)
-        #expect(dials.count == 1)
-        #expect(dials.last?.host == Self.lan.host)
-        #expect(dials.last?.pin == Self.fp)
-        #expect(model.sessionName == "Studio")
-
-        // The LAN address never answered (no key seen, nothing to approve): the redial goes to Tailscale.
-        model.dialFailed(code: nil, presentedKey: nil, wasInSession: false, reason: "timed out")
-        #expect(model.directoryDial?.current == Self.tailscale)
-        #expect(model.host == Self.tailscale.host)
-        #expect(model.hostKey == Self.fp)
-        try await Task.sleep(for: .seconds(1.6)) // the first pass's next address goes at once (Carbon #6)
-        #expect(dials.count == 2)
-        #expect(dials.last?.host == Self.tailscale.host)
-        #expect(dials.last?.port == Self.tailscale.port)
-        #expect(dials.last?.pin == Self.fp, "the Tailscale dial must pin the record's key, never trust on first use")
-
-        // Tailscale didn't answer either: back to the LAN (wrapping), the key unchanged.
-        model.dialFailed(code: nil, presentedKey: nil, wasInSession: false, reason: "timed out")
-        #expect(model.directoryDial?.current == Self.lan)
-        #expect(model.hostKey == Self.fp)
+        model.connect(to: HostRecordV1(fp: Self.fp, name: "Studio", addrs: [Self.lan], editedAt: Date()))
+        #expect(model.controller != nil)
+        #expect(model.dialPin == Self.fp)
         model.cancel()
+
+        model.connect(to: HostRecordV1(fp: Self.fp, name: "Studio", addrs: [Self.lan, Self.tailscale], editedAt: Date()))
+        #expect(model.controller == nil && model.phase == .connecting, "no address is dialed before one answers")
+        #expect(model.dialPin == Self.fp)
+        #expect(model.sessionName == "Studio")
+        model.cancel()
+        #expect(model.phase == .idle)
     }
 
     @Test("A dial that reached the Mac (its key seen, or its user deciding) stays at that address")
@@ -68,7 +39,7 @@ struct SavedHostAndPointerTests {
         let model = Fixtures.model()
         model.setLocked(false)
         model.dialHook = { _, _ in true }
-        model.connect(addresses: [Self.lan, Self.tailscale], fingerprint: Self.fp, name: "Studio")
+        model.connect(to: HostRecordV1(fp: Self.fp, name: "Studio", addrs: [Self.lan, Self.tailscale], editedAt: Date()))
         // A session lost at the LAN: the first redial goes back there.
         model.dialFailed(code: nil, presentedKey: Self.fp, wasInSession: true, reason: "connection lost")
         #expect(model.directoryDial?.current == Self.lan)
@@ -95,12 +66,12 @@ struct SavedHostAndPointerTests {
         model.cancel()
     }
 
-    @Test("Typing another address leaves the saved Mac's rotation")
-    func typedAddressLeavesTheRotation() {
+    @Test("Typing another address leaves the saved Mac's dial")
+    func typedAddressLeavesTheSavedMac() {
         let model = Fixtures.model()
         model.setLocked(false)
         model.dialHook = { _, _ in true }
-        model.connect(addresses: [Self.lan, Self.tailscale], fingerprint: Self.fp, name: "Studio")
+        model.connect(to: HostRecordV1(fp: Self.fp, name: "Studio", addrs: [Self.lan, Self.tailscale], editedAt: Date()))
         #expect(model.directoryDial != nil)
         model.cancel()
         model.host = "192.0.2.40"
@@ -108,6 +79,53 @@ struct SavedHostAndPointerTests {
         model.connect()
         #expect(model.directoryDial == nil)
         model.cancel()
+    }
+
+    @Test("A saved Mac's settings changed during its session hold for the redial")
+    func settingsChangedInASessionHoldForTheRedial() throws {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        let directory = model.directory
+        directory.recordConnection(fingerprint: Self.fp, name: "Studio", address: Self.lan, prefs: .empty)
+        model.connect(to: try #require(directory.hosts.first))
+        #expect(model.controller != nil)
+        #expect(model.savedRecord?.curtainOnConnect == nil)
+
+        directory.setCurtainOnConnect(for: Self.fp, true)
+        directory.setRelay(for: Self.fp, enabled: false, url: nil)
+        model.controller?.onConnectionFailed?()
+        #expect(model.savedRecord?.curtainOnConnect == true)
+        #expect(model.savedRecord?.relay == RelayConfig(enabled: false))
+        model.cancel()
+    }
+
+    #if DEBUG // `applyFake(configuredWithHostKey:)`, `darkoProbe`
+    @Test("A Mac trusted on first use has its Mac Settings button in that first session")
+    func macSettingsInAFirstUseSession() async {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        model.host = Self.lan.host
+        model.connect()
+        #expect(model.dialPin == "")
+        model.applyFake(configuredWithHostKey: Self.fp)
+        let info = Rendered(ConnectionInfo(model: model), size: CGSize(width: 400, height: 600))
+        defer { info.close() }
+        await info.settle()
+        #expect(info.probe("darko.macSettings") != nil)
+        model.cancel()
+    }
+    #endif
+
+    @Test("A saved Mac with no address (paired over Direct Wireless) that isn't nearby says so")
+    func noAddressSaysItIsNotNearby() {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        model.connect(to: HostRecordV1(fp: Self.fp, name: "Studio", addrs: [], editedAt: Date()))
+        #expect(model.linkOnlyDial)
+        #expect(model.dialPin == Self.fp, "never trusted on first use")
+        #expect(model.notice?.title == "“Studio” isn’t nearby")
+        #expect(model.phase == .idle)
+        #expect(model.recents.isEmpty)
     }
 
     // MARK: The deck's pointer
@@ -148,6 +166,10 @@ struct SavedHostAndPointerTests {
         presentation.picturePointerPlaced(x: 1200, y: 700)
         #expect(pad.pixel.0 == 1200 && pad.pixel.1 == 700)
     }
+}
+
+struct InputEvent: Equatable {
+    var kind: UInt8, x: Int, y: Int, a: Int, b: Int
 }
 
 /// Records what reaches the Mac.

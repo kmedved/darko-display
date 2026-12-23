@@ -1,8 +1,8 @@
 # Golden vectors
 
-`swift-p256.json` is written by a `DarkoRelayTests` case (Wave 2) from Swift
-`SecKeyCreateSignature(.ecdsaSignatureMessageX962SHA256)` / CryptoKit, and checked by
-`test/auth.test.ts` ("Swift golden vectors"). Until it exists that test is skipped.
+`swift-p256.json` holds signatures made by Swift (`SecKeyCreateSignature(.ecdsaSignatureMessageX962SHA256)` and
+CryptoKit), which `test/auth.test.ts` ("Swift golden vectors") verifies. It is a frozen fixture: signatures are
+randomized, so nothing regenerates it.
 
 ```json
 {
@@ -20,5 +20,4 @@
 }
 ```
 
-Include at least one signature whose `r` needs a leading `0x00` and one whose `s` encodes
-in 31 bytes or fewer.
+Among them are an `r` and an `s` with a leading `0x00`, and an `r` and an `s` that encode in 31 bytes or fewer.

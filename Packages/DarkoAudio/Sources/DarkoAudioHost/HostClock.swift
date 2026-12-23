@@ -2,13 +2,8 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/SillHost/AudioPipeline.swift
 // (`HostClock`). Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE
-// and NOTICE). Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Reads DispatchTime.uptimeNanoseconds (mach_absolute_time in ns), the source of Glass Act's
-//   `MonotonicClock.nowUS`, instead of scaling mach_absolute_time itself (the same ticks).
-// - New: `nowUS` and `microseconds(fromSeconds:)`, the captureUS convention (truncating, as Glass Act's
-//   `UInt64(pts.seconds * 1_000_000)` for video FRAME captureUS).
+// and NOTICE). Modified by darko-display contributors. Modifications Copyright 2026 darko-display
+// contributors, under the same license.
 
 import Dispatch
 
@@ -19,11 +14,6 @@ public enum HostClock {
     /// Seconds of mach uptime.
     public static func now() -> Double {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
-    }
-
-    /// Microseconds of mach uptime: exactly Glass Act's `MonotonicClock.nowUS`.
-    public static var nowUS: UInt64 {
-        DispatchTime.now().uptimeNanoseconds / 1_000
     }
 
     /// A Host time in seconds as `captureUS`: truncated to whole microseconds, 0 for a time before boot or

@@ -8,6 +8,7 @@
 
 #if os(macOS)
 import CoreGraphics
+import DarkoCore
 import Foundation
 import SillWindowResize
 import Testing
@@ -62,9 +63,9 @@ struct WindowLedgerStoreTests {
         var json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any])
         json["version"] = WindowLedgerFile.currentVersion + 1
         try JSONSerialization.data(withJSONObject: json).write(to: store.url)
-        #expect(WindowLedgerStore(url: store.url).isEmpty, "a newer layout is never misread")
+        #expect(WindowLedgerStore(url: store.url).entries.isEmpty, "a newer layout is never misread")
         try Data("not json".utf8).write(to: store.url)
-        #expect(WindowLedgerStore(url: store.url).isEmpty)
+        #expect(WindowLedgerStore(url: store.url).entries.isEmpty)
         #expect(WindowLedgerFile.decode(Data("{\"version\":1}".utf8)) == nil, "version 1 without entries is no ledger")
     }
 
@@ -119,7 +120,7 @@ struct WindowLedgerStoreTests {
             order.append(what)
             if seenAtFirstWrite == nil { seenAtFirstWrite = WindowLedgerStore(url: store.url).entry(7) }
         }
-        let result = resizer.applyInPlace(WindowAaRequest(windowID: 7, enabled: true, aaX100: 100, paneWidth: 800, paneHeight: 500))
+        let result = await resizer.apply(aa(100, 800, 500))
         #expect(result.status == .applied)
         let ahead = seenAtFirstWrite
         #expect(ahead != nil, "something was on disk at the first write")
@@ -138,8 +139,8 @@ struct WindowLedgerStoreTests {
         mac.boot = "BOOT-B"
         let store = relaunched([entry()])
         #expect(store.recoverAtLaunch(on: mac) == [WindowLedgerRecovery(windowID: 7, outcome: .discarded(.differentBoot))])
-        #expect(mac.frameOf(7) == fitted && mac.writes.isEmpty && store.isEmpty)
-        #expect(WindowLedgerStore(url: store.url).isEmpty, "and gone from disk")
+        #expect(mac.frameOf(7) == fitted && mac.writes.isEmpty && store.entries.isEmpty)
+        #expect(WindowLedgerStore(url: store.url).entries.isEmpty, "and gone from disk")
     }
 
     @Test("a dead process, or its pid reused: discarded")
@@ -202,7 +203,7 @@ struct WindowLedgerStoreTests {
         let staged = WindowRestore.Record(original: original, set: R(1612, 24, 800, 500), asked: CGSize(width: 800, height: 500), moved: false)
         let store = relaunched([entry(record: staged, staged: true)])
         #expect(store.recoverAtLaunch(on: mac).map(\.outcome) == [.restored(original, whole: true)])
-        #expect(mac.frameOf(7) == original && store.isEmpty)
+        #expect(mac.frameOf(7) == original && store.entries.isEmpty)
     }
 
     @Test("staged, but resized on the Mac since: left")
@@ -278,7 +279,7 @@ struct WindowLedgerStoreTests {
         #expect(WindowLedgerStore(url: store.url).entry(7)?.attempts == 1, "the count is on disk")
         #expect(store.recoverAtLaunch(on: mac).map(\.outcome) == [.failed(attempts: 2)])
         #expect(store.recoverAtLaunch(on: mac).map(\.outcome) == [.dropped])
-        #expect(store.isEmpty && WindowLedgerStore(url: store.url).isEmpty)
+        #expect(store.entries.isEmpty && WindowLedgerStore(url: store.url).entries.isEmpty)
         #expect(relaunched([entry(attempts: 2)]).recoverAtLaunch(on: mac).map(\.outcome) == [.dropped])
         mac.locked = false
         #expect(relaunched([entry(attempts: 2)]).recoverAtLaunch(on: mac).map(\.outcome) == [.restored(original, whole: true)],
@@ -297,7 +298,7 @@ struct WindowLedgerStoreTests {
         // The Host dies at its first Accessibility write: the file is as it was then.
         var atCrash: Data?
         mac.beforeWrite = { [store] _ in if atCrash == nil { atCrash = try? Data(contentsOf: store.url) } }
-        _ = resizer.applyInPlace(WindowAaRequest(windowID: 7, enabled: true, aaX100: 100, paneWidth: 800, paneHeight: 500))
+        _ = await resizer.apply(aa(100, 800, 500))
         let crashed = FakeMac()
         crashed.add(7, original)                                // nothing moved before the crash
         let url = temporaryLedger().url
@@ -305,7 +306,7 @@ struct WindowLedgerStoreTests {
         let next = WindowLedgerStore(url: url, now: { Date() })
         #expect(next.entry(7)?.pendingAsked == CGSize(width: 800, height: 500))
         #expect(next.recoverAtLaunch(on: crashed).map(\.outcome) == [.home])
-        #expect(next.isEmpty && crashed.writes.isEmpty)
+        #expect(next.entries.isEmpty && crashed.writes.isEmpty)
     }
 
     @Test("a crash after the size went through, before the fit was recorded: back whole")
@@ -337,7 +338,7 @@ struct WindowLedgerStoreTests {
             WindowLedgerRecovery(windowID: 5, outcome: .discarded(.differentBoot)),
             WindowLedgerRecovery(windowID: 9, outcome: .left(.resized)),
         ])
-        #expect(store.isEmpty)
+        #expect(store.entries.isEmpty)
     }
 
     @Test("the rules recovery adds to Sill's")

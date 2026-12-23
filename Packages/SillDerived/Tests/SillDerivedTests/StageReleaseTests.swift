@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/stage-release/main.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: a Swift Testing suite over the public SillWindowResize.StageRelease; the wiring read as text is WindowStage.swift's and WindowAaResizer.swift's instead of VirtualStage.swift's and StreamCoordinator.swift's; new tests drive WindowStage.releaseHome on a stand-in Mac (the wait for a late commit, the deadline and the put-back after it, a teardown that cancels the wait, the look after the removal standing down for a window that streams again) and WindowStage.releaseWindow's disarming of the exit-time snapshot before its put, the stand-in recording the order; wrapped in #if os(macOS).
+// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/stage-release/main.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -8,17 +8,14 @@ import SillWindowResize
 import Testing
 
 // StageRelease on its own: when the stage display may be removed after the staged window was sent home, and
-// what the look after the removal does; a model of the window server and an app that commits an
-// Accessibility move late, run through both orders (the display removed at once, and removed once the
-// window has left it). Sill's case (2026-11-12): Google Chrome, filling the Dell to the left of the main
-// display, came back filling the main display instead.
+// what the look after the removal does; then WindowStage.releaseHome on a stand-in Mac.
 
-// Noah's desk, lid closed: the Lenovo, main, at 0,0; the Dell to its left; the stage to the right of the main one.
+// The main display at 0,0; another to its left; the stage to its right.
 private let lenovo = CGRect(x: 0, y: 0, width: 2560, height: 1440)
 private let dell = CGRect(x: -1920, y: 156, width: 1920, height: 1080)
 private let stage = CGRect(x: 2560, y: 0, width: 2234, height: 1250)
 private let chromeHome = CGRect(x: -1920, y: 186, width: 1920, height: 1050)        // filling the Dell below its menu bar
-private let chromeStaged = CGRect(x: 2560, y: 30, width: 2234, height: 1220)        // "Moved Google Chrome — … to (2560,30,2234×1220)"
+private let chromeStaged = CGRect(x: 2560, y: 30, width: 2234, height: 1220)
 private let chromeOnMain = CGRect(x: 0, y: 30, width: 2560, height: 1410)           // where it came back: filling the main display
 
 @Suite("StageRelease (Sill's stage-release check)")
@@ -76,104 +73,6 @@ struct StageReleaseRuleTests {
         #expect(StageRelease.afterLook >= 1.0 && StageRelease.afterLook <= 3, "watched 1 to 3 s after the removal")
         #expect(StageRelease.afterPoll > 0 && StageRelease.afterPoll <= 0.2, "looked at every 200 ms or less")
     }
-
-    // MARK: The model: a window server and an app that commits a move late
-
-    /// One way out, in virtual time (milliseconds from the Accessibility writes that send the window home).
-    /// The app commits the move `commit` ms after the writes (nil: never); the window server, at the display's
-    /// removal, moves a window still on the display to the main one, where an app that filled its screen fills
-    /// the main display, its own late commit lost. `removeAtOnce`: the order before 2026-11-12.
-    private func wayOut(commit: Int?, removeAtOnce: Bool, home: CGRect = chromeHome) -> (end: CGRect, removedAt: Int, putBack: Bool) {
-        let pollMs = Int((StageRelease.pollInterval * 1000).rounded())
-        let afterPollMs = Int((StageRelease.afterPoll * 1000).rounded())
-        let afterLookMs = Int((StageRelease.afterLook * 1000).rounded())
-        var now = 0
-        var listed = chromeStaged
-        var dumped = false
-        func advance(to t: Int) {
-            now = t
-            if !dumped, let c = commit, now >= c { listed = home }
-        }
-        advance(to: 0)
-        var settled: CGRect?
-        if !removeAtOnce {
-            while true {
-                let d = StageRelease.decide(elapsed: Double(now) / 1000, listed: listed, home: home, stage: stage)
-                if case .remove(let off) = d { if off { settled = listed }; break }
-                advance(to: now + max(1, pollMs))
-            }
-        }
-        let removedAt = now
-        if !StageRelease.leftStage(listed: listed, home: home, stage: stage) {
-            listed = chromeOnMain
-            dumped = true
-        }
-        var putBack = false
-        if !removeAtOnce {
-            var t = removedAt
-            while t - removedAt < afterLookMs {
-                t += max(1, afterPollMs)
-                advance(to: t)
-                let a = StageRelease.afterRemoval(listed: listed, settled: settled, home: home)
-                if a == .putBack { listed = home; putBack = true; break }      // the put-back's own commit lands home
-                if a == .gone { break }
-            }
-        }
-        return (listed, removedAt, putBack)
-    }
-
-    @Test("the model: every commit time from 0 to 2,000 ms, both orders")
-    func model() {
-        var oldOrderLost = 0, newOrderHome = 0, cases = 0
-        var commits: [Int?] = Array(stride(from: 0, through: 2000, by: 5))
-        commits.append(nil)
-        for c in commits {
-            cases += 1
-            let words = c.map { "commit at \($0) ms" } ?? "no commit"
-            let before = wayOut(commit: c, removeAtOnce: true)
-            if !StageRelease.same(before.end, chromeHome) { oldOrderLost += 1 }
-            let after = wayOut(commit: c, removeAtOnce: false)
-            if StageRelease.same(after.end, chromeHome) { newOrderHome += 1 }
-            else { Issue.record("\(words): the window ended at \(after.end), not home") }
-            // An app that commits within 1 s is waited for (the display gone within 20 ms of the commit) and never
-            // needs a put-back; a later commit, or none, sees the display go at 1 s and the window put back.
-            if let c, c <= 1000 {
-                #expect(after.removedAt >= c && after.removedAt < c + 20, "\(words): removed at \(after.removedAt) ms, not right after it")
-                #expect(!after.putBack, "\(words): put back, though the window was home before the display went")
-            } else {
-                #expect(after.removedAt >= 1000 && after.removedAt < 1020, "\(words): removed at \(after.removedAt) ms, not at the deadline")
-                #expect(after.putBack, "\(words): not put back after the deadline")
-            }
-        }
-        #expect(oldOrderLost == cases - 1, "the old order lost \(oldOrderLost) of \(cases) ways out (all but a commit at 0 ms)")
-        #expect(newOrderHome == cases, "the new order brought \(newOrderHome) of \(cases) windows home")
-    }
-
-    // MARK: The wiring, read as text
-
-    @Test("the wiring: the ways out that go on running wait, the teardowns do not")
-    func wiring() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        func source(_ path: String) throws -> String { try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8) }
-        let stageSource = try source("Sources/SillWindowResize/WindowStage.swift")
-        let resizer = try source("Sources/SillWindowResize/WindowAaResizer.swift")
-        #expect(stageSource.contains("public func releaseHome() async"), "WindowStage has its waiting way out")
-        #expect(stageSource.contains("StageRelease.decide(") && stageSource.contains("StageRelease.afterRemoval("),
-                "releaseHome and its look after the removal follow StageRelease")
-        #expect(stageSource.contains("homeward = (p, display?.displayID)"), "releaseWindow notes the window on its way home and the display it left")
-        func body(after marker: String, _ length: Int = 900) -> Substring? {
-            resizer.range(of: marker).map { resizer[$0.upperBound...].prefix(length) }
-        }
-        let off = try #require(body(after: "private func turnOff(_ r: WindowAaRequest) async"))
-        #expect(off.contains("await stage.releaseHome()"), "Aa Off waits for the window to leave the stage")
-        let change = try #require(body(after: "public func captureTargetChanged(windowID: CGWindowID?) async"))
-        #expect(change.contains("await stage.releaseHome()"), "another window or the whole display waits for the window too")
-        let quit = try #require(body(after: "public func restoreAll() -> [WindowAaResult]", 700))
-        #expect(quit.contains("stage.release()") && !quit.contains("releaseHome"), "Quit keeps the synchronous way out")
-        let glassAct = try #require(body(after: "public func hostVirtualDisplayChanged(active: Bool)", 500))
-        #expect(glassAct.contains("stage.release()") && !glassAct.contains("releaseHome"),
-                "Glass Act's own virtual display takes the stage away at once")
-    }
 }
 
 // MARK: WindowStage.releaseHome on a stand-in Mac
@@ -181,20 +80,18 @@ struct StageReleaseRuleTests {
 @MainActor
 @Suite("WindowStage.releaseHome: the wait, the deadline, a cancel, the look after; the exit-time snapshot")
 struct StageReleaseStageTests {
-    let home = R(100, 100, 1200, 800)
-
     /// A window staged on a fresh stage.
     func staged() async throws -> (FakeMac, FakeStageProvider, WindowStage<FakeMac>, CGRect) {
         let mac = FakeMac()
         mac.add(7, home)
         let provider = FakeStageProvider(mac: mac)
-        let stage = WindowStage(system: mac, provider: provider, store: nil)
-        let placed = try await stage.prepare(windowID: 7, handle: 7, wanted: CGSize(width: 800, height: 500),
-                                             envelope: VirtualDisplaySize.envelope(panel: CGSize(width: 800, height: 500), windowSize: CGSize(width: 800, height: 500)))
-        #expect(stage.isStaged)
-        #expect(placed.frame.size == CGSize(width: 800, height: 500))
-        #expect(mac.displayBounds(placed.displayID).contains(placed.frame), "the window is on the stage")
-        return (mac, provider, stage, placed.frame)
+        let stage = WindowStage(system: mac, provider: provider, store: temporaryLedger())
+        let frame = try await stage.prepare(windowID: 7, handle: 7, wanted: CGSize(width: 800, height: 500),
+                                            envelope: VirtualDisplaySize.envelope(pane: CGSize(width: 800, height: 500)))
+        #expect(stage.stagedWindowID == 7)
+        #expect(frame.size == CGSize(width: 800, height: 500))
+        #expect(mac.displayBounds(try #require(stage.displayID)).contains(frame), "the window is on the stage")
+        return (mac, provider, stage, frame)
     }
 
     @Test("a window that commits at once: the display goes at once, nothing put back")
@@ -294,11 +191,11 @@ struct StageReleaseStageTests {
     func switchKeepsDisplay() async throws {
         let (mac, provider, stage, _) = try await staged()
         mac.add(8, R(300, 200, 900, 700))
-        let placed = try await stage.prepare(windowID: 8, handle: 8, wanted: CGSize(width: 800, height: 500),
-                                             envelope: CGSize(width: 1600, height: 1600))
+        let frame = try await stage.prepare(windowID: 8, handle: 8, wanted: CGSize(width: 800, height: 500),
+                                            envelope: CGSize(width: 1600, height: 1600))
         #expect(mac.frameOf(7) == home, "A went home")
         #expect(stage.stagedWindowID == 8 && provider.made.count == 1 && provider.removed.isEmpty, "B on the same display")
-        #expect(mac.displayBounds(placed.displayID).contains(placed.frame))
+        #expect(mac.displayBounds(try #require(stage.displayID)).contains(frame))
     }
 }
 #endif

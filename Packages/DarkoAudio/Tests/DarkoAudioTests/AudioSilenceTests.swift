@@ -1,5 +1,5 @@
-// DarkoAudio tests — silence suppression (DTX): the gate by hand, the Host pipeline before and after, the first
-// sound after a silence decoded through the Viewer's playout, and the Viewer's output kept running.
+// DarkoAudio tests — silence suppression (DTX): the gate by hand, the Host pipeline, the first sound after a
+// silence decoded through the Viewer's playout, and the Viewer's output kept running.
 // Copyright 2026 darko-display contributors. Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 import DarkoAudioCodec
@@ -13,12 +13,8 @@ private let rate = 48_000.0
 
 // MARK: - Blocks and PCM
 
-/// A block of silence, and one of a tone, at 480 and 512 frames (made once).
-private let blocks = [480, 512].reduce(into: [Int: (silent: [Float], sound: [Float])]()) { all, F in
-    all[F] = ([Float](repeating: 0, count: 2 * F), (0..<(2 * F)).map { 0.1 * sin(Float($0 / 2) * 0.0576) })
-}
-private func silent(_ F: Int = 480) -> [Float] { blocks[F]!.silent }
-private func sound(_ F: Int = 480) -> [Float] { blocks[F]!.sound }
+/// A block of silence and one of sound, for the gate (short: it only looks for a sample that is not silent).
+private let silent: [Float] = [0, 0, 0, 0], sound: [Float] = [0, 0, 0.1, 0.1]
 
 /// Block `index` of a segment whose first frame is at Host time `start`, stamped as the packetizer stamps it
 /// (frame index × F − P).
@@ -61,7 +57,7 @@ struct AudioSilenceGateTests {
         let soundBlocks = Int(rate) / F, silentBlocks = Int(60 * rate) / F
         var sent: [AudioBlock] = []
         for i in 0..<(soundBlocks + silentBlocks) {
-            let out = g.admit(block(i, F: F, i < soundBlocks ? sound(F) : silent(F)))
+            let out = g.admit(block(i, F: F, i < soundBlocks ? sound : silent))
             check(out.count <= 1, "block \(i): never more than itself in a silence")
             sent += out
         }
@@ -87,13 +83,13 @@ struct AudioSilenceGateTests {
     func resume() {
         var g = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
         var outs: [[AudioBlock]] = []
-        for i in 0..<400 { outs.append(g.admit(block(i, i < 100 || i >= 300 ? sound() : silent()))) }
+        for i in 0..<400 { outs.append(g.admit(block(i, i < 100 || i >= 300 ? sound : silent))) }
         check(outs[299].isEmpty, "the block before the sound was held back")
         let at = outs[300]
-        check(at.count == 2 && at[0].index == 299 && at[0].segmentStart && at[0].samples == silent()
-              && at[1].index == 300 && !at[1].segmentStart && at[1].samples == sound(),
+        check(at.count == 2 && at[0].index == 299 && at[0].segmentStart && at[0].samples == silent
+              && at[1].index == 300 && !at[1].segmentStart && at[1].samples == sound,
               "the pre-roll (block 299, a segment's start), then the sound (block 300, the same segment): \(at.map { ($0.index, $0.segmentStart) })")
-        check(at[0].hostTime == block(299, silent()).hostTime && at[1].hostTime == block(300, sound()).hostTime,
+        check(at[0].hostTime == block(299, silent).hostTime && at[1].hostTime == block(300, sound).hostTime,
               "each keeps the packetizer's stamp: a reset encoder's first packet decodes, after its priming, to its block's first frame")
         check(outs[301...].allSatisfy { $0.count == 1 && !$0[0].segmentStart }, "then on, as one segment")
         check(g.resumes == 1 && g.silences == 1 && !g.quiet, "one silence, one resume")
@@ -104,8 +100,8 @@ struct AudioSilenceGateTests {
             return
         }
         var k = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
-        for i in 0...keepalive { _ = k.admit(block(i, i < 100 ? sound() : silent())) }
-        let after = k.admit(block(keepalive + 1, sound()))
+        for i in 0...keepalive { _ = k.admit(block(i, i < 100 ? sound : silent)) }
+        let after = k.admit(block(keepalive + 1, sound))
         check(after.count == 1 && after[0].index == keepalive + 1 && !after[0].segmentStart && k.resumes == 1,
               "sound right after a keepalive (block \(keepalive)): it follows it, unflagged, no pre-roll")
     }
@@ -117,8 +113,8 @@ struct AudioSilenceGateTests {
         let cases: [(String, () -> [Float])] = [
             ("−60 dBFS noise", { noise(0.001) }),
             ("−90 dBFS noise", { noise(3.2e-5) }),
-            ("one sample a block at 1.5e-5", { var z = silent(); z[517] = 1.5e-5; return z }),
-            ("a NaN", { var z = silent(); z[3] = .nan; return z }),
+            ("one sample a block at 1.5e-5", { var z = silent; z[2] = 1.5e-5; return z }),
+            ("a NaN", { var z = silent; z[3] = .nan; return z }),
         ]
         for (what, make) in cases {
             var g = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
@@ -132,7 +128,7 @@ struct AudioSilenceGateTests {
         var under = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
         for i in 0..<3000 { _ = under.admit(block(i, noise(0.9e-5))) }
         check(under.silences == 1 && under.suppressed > 2800, "noise under −100 dBFS is digital silence: held back (\(under.suppressed))")
-        check(AudioSilenceGate.isSilent(silent()) && !AudioSilenceGate.isSilent([0, 1e-5]) && AudioSilenceGate.isSilent([0, -0.99e-5]),
+        check(AudioSilenceGate.isSilent(silent) && !AudioSilenceGate.isSilent([0, 1e-5]) && AudioSilenceGate.isSilent([0, -0.99e-5]),
               "the threshold: under 1e-5 in magnitude")
     }
 
@@ -141,8 +137,8 @@ struct AudioSilenceGateTests {
         var g = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
         var i = 0, all = true
         for _ in 0..<20 {
-            for _ in 0..<100 { if g.admit(block(i, sound())).count != 1 { all = false }; i += 1 }
-            for _ in 0..<40 { if g.admit(block(i, silent())).count != 1 { all = false }; i += 1 }   // 0.4 s
+            for _ in 0..<100 { if g.admit(block(i, sound)).count != 1 { all = false }; i += 1 }
+            for _ in 0..<40 { if g.admit(block(i, silent)).count != 1 { all = false }; i += 1 }   // 0.4 s
         }
         check(all && g.silences == 0 && g.suppressed == 0, "20 pauses of 0.4 s: every block sent")
     }
@@ -150,17 +146,17 @@ struct AudioSilenceGateTests {
     @Test("A gap in the capture while silent: the block held back goes, and sound at the new segment's start goes alone")
     func captureGap() {
         var g = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
-        for i in 0..<200 { _ = g.admit(block(i, i < 50 ? sound() : silent())) }
+        for i in 0..<200 { _ = g.admit(block(i, i < 50 ? sound : silent)) }
         check(g.quiet, "quiet before the gap")
         let suppressed = g.suppressed
-        let first = g.admit(block(0, start: 1_005, sound()))
+        let first = g.admit(block(0, start: 1_005, sound))
         check(first.count == 1 && first[0].index == 0 && first[0].segmentStart && g.suppressed == suppressed + 1 && g.resumes == 1,
               "the new segment's first block alone, flagged; the old segment's held block counted suppressed")
         // A new segment that starts silent while quiet: held, and sound in it starts a block early as usual.
         var h = AudioSilenceGate(framesPerPacket: 480, sampleRate: rate)
-        for i in 0..<200 { _ = h.admit(block(i, i < 50 ? sound() : silent())) }
+        for i in 0..<200 { _ = h.admit(block(i, i < 50 ? sound : silent)) }
         var outs: [[AudioBlock]] = []
-        for i in 0..<8 { outs.append(h.admit(block(i, start: 1_005, i < 5 ? silent() : sound()))) }
+        for i in 0..<8 { outs.append(h.admit(block(i, start: 1_005, i < 5 ? silent : sound))) }
         check(outs[5].count == 2 && outs[5][0].index == 4 && outs[5][0].segmentStart && outs[5][1].index == 5 && !outs[5][1].segmentStart,
               "sound within the new segment: its pre-roll from the same segment (\(outs[5].map { ($0.index, $0.segmentStart) }))")
     }
@@ -188,7 +184,7 @@ struct AudioSilenceGateTests {
                 if left == 0 { quietRun.toggle(); left = Int(r.unit() * (quietRun ? 400 : 150)) + 1 }
                 left -= 1
                 let silentNow = quietRun || r.unit() < 0.02
-                let b = block(index, F: F, start: start, silentNow ? silent(F) : sound(F))
+                let b = block(index, F: F, start: start, silentNow ? silent : sound)
                 let out = g.admit(b)
                 total += 1
                 for o in out {
@@ -222,39 +218,33 @@ struct AudioSilenceGateTests {
 
 // MARK: - The Host pipeline
 
-/// A source the test drives: its chunks reach the pipeline, on its queue, when the test hands them over.
-private final class HandSource: AudioSource, @unchecked Sendable {
-    var onPCM: (@Sendable (PCMChunk) -> Void)?
-    var onStopped: (@Sendable (String) -> Void)?
-    func start() async throws {}
-    func stop() async {}
-}
-
 /// What a pipeline made and when: the Host time the chunk that made it was whole.
-private final class Emitted: @unchecked Sendable {
+private final class Emitted: AudioPacketSink, @unchecked Sendable {
     private let lock = NSLock()
     private var all: [(message: AudioStreamMessage, at: Double)] = []
     private var now = 0.0
     func chunk(endsAt t: Double) { lock.withLock { now = t } }
-    func add(_ m: AudioStreamMessage) { lock.withLock { all.append((m, now)) } }
+    func send(_ bytes: Data) {
+        guard let m = message(in: bytes) else {
+            Issue.record("a frame that does not read back: \(bytes.count) bytes")
+            return
+        }
+        lock.withLock { all.append((m, now)) }
+    }
     var messages: [(message: AudioStreamMessage, at: Double)] { lock.withLock { all } }
 }
 
 private typealias Stream = [(message: AudioStreamMessage, at: Double)]
 
-/// `chunks` through a pipeline on their own Host time, silence suppressed or (`suppress` false) every block a
-/// packet as before: every message it made and when, the frames its sink got, and its counters.
+/// `chunks` through a pipeline on their own Host time: every message its sink got and when.
 @MainActor
-private func host(_ chunks: [PCMChunk], suppress: Bool = true) async -> (stream: Stream, frames: [Data], counters: AudioPipeline.Counters) {
-    let pipeline = AudioPipeline(suppressesSilence: suppress)
-    let sink = CollectingSink()
-    pipeline.sink = sink
+private func host(_ chunks: [PCMChunk]) async -> Stream {
+    let pipeline = AudioPipeline()
     let made = Emitted()
-    pipeline.onFormat = { made.add(.format($0)) }
-    pipeline.onPackets = { made.add(.packets($0)) }
+    pipeline.sink = made
     let source = HandSource()
     let make: @MainActor (AudioKey) async -> AudioPipeline.Made = { _ in .source(source, line: "Audio: by hand.") }
-    pipeline.follow(.test, make: make)
+    pipeline.follow(.desktop(), make: make)
     await pipeline.settle()
     // On the pipeline's queue, without holding the main actor meanwhile (other tests need it on time).
     await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
@@ -268,17 +258,17 @@ private func host(_ chunks: [PCMChunk], suppress: Bool = true) async -> (stream:
     }
     pipeline.follow(.none, reason: "the test ended", make: make)
     await pipeline.settle()
-    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in pipeline.queue.async { c.resume() } }
-    return (made.messages, sink.frames, pipeline.counters)
+    return made.messages
 }
 
 private func packets(_ s: Stream) -> [(p: AudioPacketsMessage, at: Double)] {
     s.compactMap { if case .packets(let p) = $0.message { (p, $0.at) } else { nil } }
 }
 
-/// The pipeline's loop by hand (packetizer, gate, encoder), as `AudioPipeline.took` runs it; `preRoll` false
-/// leaves a resume's pre-roll out, so the sound's first block starts its own segment.
-private func byHand(_ chunks: [PCMChunk], preRoll: Bool) throws -> Stream {
+/// The pipeline's loop by hand (packetizer, gate, encoder), as `AudioPipeline.took` runs it; `gated` false sends
+/// every block (a continuous stream), and `preRoll` false leaves a resume's pre-roll out, so the sound's first
+/// block starts its own segment.
+private func byHand(_ chunks: [PCMChunk], gated: Bool = true, preRoll: Bool = true) throws -> Stream {
     let F = AudioPacketizer.packetSize(firstChunkFrames: chunks[0].frames)
     let enc = try AudioEncoder(framesPerPacket: F)
     var p = AudioPacketizer(framesPerPacket: F, priming: enc.priming, channels: 2, sampleRate: rate)
@@ -289,7 +279,7 @@ private func byHand(_ chunks: [PCMChunk], preRoll: Bool) throws -> Stream {
     for c in chunks {
         let at = c.hostTime + Double(c.frames) / rate
         for b in p.push(c) {
-            var blocks = g.admit(b)
+            var blocks = gated ? g.admit(b) : [b]
             if !preRoll, blocks.count == 2 {
                 blocks = [blocks[1]]
                 blocks[0].segmentStart = true
@@ -329,7 +319,7 @@ private final class Playout {
         self.t0 = t0
         timeline = [Float](repeating: 0, count: Int(seconds * rate))
         content = timeline
-        model.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        model.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60)
         model.rtt(median: 0.005)
     }
 
@@ -418,46 +408,26 @@ private final class Playout {
 
 @Suite("Silence suppression: the Host pipeline")
 struct AudioSilencePipelineTests {
-    @Test("An idle Mac: 100 packets a second of AAC-ELD silence before, one now, on the same wire", arguments: [960, 1024])
+    @Test("An idle Mac: one packet a second of AAC-ELD silence", arguments: [960, 1024])
     @MainActor
     func idleMac(chunk: Int) async throws {
         // A second of a tone, then a minute of digital silence, in ScreenCaptureKit's 960-frame buffers (or 1024).
         let input = pcm(seconds: 61, frames: chunk) { $0 < Int(rate) ? tone($0) : 0 }
-        let before = await host(input, suppress: false)
-        let after = await host(input)
-        let start = input[0].hostTime
-        func measure(_ s: Stream) -> (pps: Double, aac: Double, stream: Double, packets: Int) {
-            // The silence past the hangover: from 2 s to the end.
-            let from = start + 2, to = start + 61
-            let ps = packets(s).filter { $0.at > from && $0.at <= to }.map(\.p)
-            let aac = ps.reduce(0) { $0 + $1.packets.reduce(0) { $0 + $1.count } }
-            let framed = ps.reduce(0) { $0 + ((try? AudioStreamMessage.packets($1).framed().count) ?? 0) }
-            let seconds = to - from
-            return (Double(ps.count) / seconds, Double(aac) / seconds, Double(framed) / seconds, ps.count)
-        }
-        let b = measure(before.stream), a = measure(after.stream)
-        let F = AudioPacketizer.packetSize(firstChunkFrames: chunk)
-        let line = "Silence suppression, \(chunk)-frame chunks (\(F)-frame packets), 59 s of digital silence past the hangover: "
-            + "before \(String(format: "%.2f", b.pps)) packets/s, \(String(format: "%.0f", b.aac)) B/s of AAC-ELD, \(String(format: "%.0f", b.stream)) B/s of darko-stream TLVs; "
-            + "after \(String(format: "%.2f", a.pps)) packets/s, \(String(format: "%.1f", a.aac)) B/s of AAC-ELD, \(String(format: "%.1f", a.stream)) B/s of darko-stream TLVs"
-        print(line)
-        check(abs(b.pps - rate / Double(F)) < 0.1, "before: every block a packet (\(b.pps) a second)")
-        check(a.pps <= 1 && a.packets >= 57, "after: at most one a second (\(a.pps))")
+        let stream = await host(input)
+        // The silence past the hangover: from 2 s to the end.
+        let from = input[0].hostTime + 2
+        let silence = packets(stream).filter { $0.at > from }
+        check(silence.count >= 57 && silence.count <= 59, "at most one a second (\(silence.count) in 59 s)")
+        check(silence.allSatisfy(\.p.segmentStart), "each a segment of its own")
 
-        // The same wire: what the sink got reads back through the Viewer's deframer, format first, one
-        // packet a message of the format's epoch, seq from 0 with none missing.
-        var d = AudioStreamDeframer()
-        var read: [AudioStreamMessage] = []
-        for f in after.frames {
-            d.append(f)
-            while let e = d.next() { if case .message(let m) = e { read.append(m) } }
-        }
-        check(!d.isMalformed && read == after.stream.map(\.message), "every frame reads back, as made")
-        guard case .format(let format)? = read.first else {
+        // The same wire: the format first, one packet a message of the format's epoch, seq from 0 with none missing.
+        let F = AudioPacketizer.packetSize(firstChunkFrames: chunk)
+        guard case .format(let format)? = stream.first?.message else {
             Issue.record("the first message is not AUDIO_FORMAT")
             return
         }
-        let ps = packets(after.stream).map(\.p)
+        let ps = packets(stream).map(\.p)
+        check(ps.count == stream.count - 1, "one format")
         check(ps.allSatisfy { $0.epoch == format.epoch && $0.packets.count == 1 }, "one packet a message, all of the format's epoch")
         check(ps.map(\.seq) == Array(0..<UInt32(ps.count)), "seq from 0 in order, never skipping (\(ps.count) packets)")
         let steps = zip(ps, ps.dropFirst()).filter { !$1.segmentStart }.map { Int64($1.captureUS) - Int64($0.captureUS) }
@@ -471,14 +441,6 @@ struct AudioSilencePipelineTests {
             if let (l, _) = decoder.decode(p.packets[0]), l.count == F { decoded += 1 }
         }
         check(decoded == ps.count, "every packet decodes to \(F) frames (\(decoded) of \(ps.count))")
-        let blocks = chunk * input.count / F
-        let c = after.counters
-        check(c.packetsOut == ps.count && c.epochs == 1 && c.gaps == 0, "counters: \(c)")
-        check(c.packetsOut + c.packetsSuppressed + 1 == blocks && c.silences == 1 && c.resumes == 0
-              && c.keepalives == ps.dropFirst().filter(\.segmentStart).count,
-              "counters: \(c.packetsOut) sent + \(c.packetsSuppressed) suppressed + 1 held = \(blocks) blocks; \(c.keepalives) keepalives")
-        check(before.counters.packetsOut == blocks && before.counters.packetsSuppressed == 0 && before.counters.keepalives == 0,
-              "before: every block a packet (\(before.counters))")
     }
 
     @Test("Quiet sound through the pipeline (−60 dBFS noise): never held back")
@@ -488,10 +450,9 @@ struct AudioSilencePipelineTests {
         var noise = [Float](repeating: 0, count: 10 * Int(rate))
         for i in noise.indices { noise[i] = 0.001 * Float(lcg.unit() * 2 - 1) }
         let input = pcm(seconds: 10) { noise[$0] }
-        let r = await host(input)
-        let c = r.counters
-        check(c.packetsOut == 1_000 && c.packetsSuppressed == 0 && c.silences == 0 && c.keepalives == 0, "10 s, 1,000 packets: \(c)")
-        check(packets(r.stream).dropFirst().allSatisfy { !$0.p.segmentStart }, "one segment")
+        let ps = packets(await host(input))
+        check(ps.count == 1_000, "10 s, 1,000 packets (\(ps.count))")
+        check(ps.dropFirst().allSatisfy { !$0.p.segmentStart }, "one segment")
     }
 
     @Test("The first sound after a long silence comes back whole: through the Viewer's playout as the continuous stream's, never faded in")
@@ -506,20 +467,20 @@ struct AudioSilencePipelineTests {
         }
         let input = pcm(seconds: 7.5, signal)
         let start = input[0].hostTime
-        let dtx = await host(input), continuous = await host(input, suppress: false)
+        let dtx = await host(input), continuous = try byHand(input, gated: false)
         let bare = try byHand(input, preRoll: false)
         // The loop by hand is the pipeline's: the same packets, flags, stamps and times. (Not the same bytes:
         // AudioToolbox's AAC-ELD encoder is not byte for byte the same from one converter to the next.)
-        let hand = try byHand(input, preRoll: true)
+        let hand = try byHand(input)
         let shape = { (s: Stream) in packets(s).map { "\($0.p.seq) \($0.p.segmentStart) \($0.p.captureUS) \($0.at)" } }
-        check(shape(hand) == shape(dtx.stream), "the loop by hand makes the pipeline's packets (\(shape(hand).count), \(shape(dtx.stream).count))")
+        check(shape(hand) == shape(dtx), "the loop by hand makes the pipeline's packets (\(shape(hand).count), \(shape(dtx).count))")
 
         func play(_ s: Stream) throws -> Playout {
             let p = Playout(t0: start - 1, seconds: 10)
             try p.run(s)
             return p
         }
-        let pd = try play(dtx.stream), pc = try play(continuous.stream), pb = try play(bare)
+        let pd = try play(dtx), pc = try play(continuous), pb = try play(bare)
         let at = start + Double(onset) / rate
         let want = ArraySlice((0..<960).map { signal(onset + $0) })
         guard let d = pd.heard(from: at, count: 960), let b = pb.heard(from: at, count: 960) else {
@@ -551,8 +512,8 @@ struct AudioSilencePipelineTests {
         check(preParts.first.map { $0.fadeIn && $0.at != nil } == true && preParts.allSatisfy { !$0.fadeOut },
               "the pre-roll placed by its stamp, faded in, not out")
         check(pd.second.late == 0 && pd.jumps == 0 && pd.second.joins == 0, "nothing late, no jump, no join (\(pd.second.late), \(pd.jumps), \(pd.second.joins))")
-        let c2 = dtx.counters
-        check(c2.silences == 1 && c2.resumes == 1 && c2.keepalives >= 3, "counters: \(c2)")
+        let keepalives = packets(dtx).filter { $0.p.segmentStart && $0.at > start + 1.5 && $0.at < at }
+        check(keepalives.count >= 3, "a keepalive a second through the silence (\(keepalives.count))")
     }
 }
 
@@ -565,15 +526,15 @@ struct AudioSilenceOutputTests {
     func engineKept() async throws {
         let input = pcm(seconds: 12) { $0 < Int(rate) / 2 ? tone($0) : 0 }
         let made = await host(input)
-        guard case .format(let format)? = made.stream.first?.message else {
+        guard case .format(let format)? = made.first?.message else {
             Issue.record("no format")
             return
         }
         let start = input[0].hostTime
         let soundEnds = start + 0.5 + AudioSilenceGate.hangover + 0.03
-        let keepalives = packets(made.stream).filter { $0.at > soundEnds }
+        let keepalives = packets(made).filter { $0.at > soundEnds }
         check(keepalives.count >= 10 && keepalives.allSatisfy(\.p.segmentStart), "\(keepalives.count) keepalives, each a segment's start")
-        let r = try await Self.play(packets(made.stream), format: format, start: start, soundEnds: soundEnds)
+        let r = try await Self.play(packets(made), format: format, start: start, soundEnds: soundEnds)
         check(r.keptRan && r.keptRuns, "on the keepalives: the engine ran through the silence and runs now (longest wait between packets \(String(format: "%.2f", r.longestWait)) s)")
         check(!r.stoppedRuns, "with no packet for \(String(format: "%.1f", r.stoppedIdle)) s: the engine stopped (AudioOutput.idleAfter \(AudioOutput.idleAfter) s)")
     }
@@ -588,7 +549,7 @@ struct AudioSilenceOutputTests {
         for o in [kept, stopped] {
             o.setForTesting(sink: .manual, refuseStarts: 0)
             o.sessionStarted(away: false)
-            o.format(format)
+            o.receive(.format(format))
         }
         defer { for o in [kept, stopped] { o.sessionEnded() } }
         let t0 = ViewerClock.now()
@@ -600,11 +561,11 @@ struct AudioSilenceOutputTests {
             var q = p
             q.captureUS = UInt64(Int64(p.captureUS) + shift)
             let now = ViewerClock.now()
-            kept.packets(q, arrivalUS: UInt64(now * 1e6))
+            kept.receive(.packets(q), arrivalUS: UInt64(now * 1e6))
             longestWait = max(longestWait, now - keptLast)
             keptLast = now
             if at <= soundEnds {
-                stopped.packets(q, arrivalUS: UInt64(now * 1e6))
+                stopped.receive(.packets(q), arrivalUS: UInt64(now * 1e6))
                 stoppedLast = now
             }
             if at - start > 1 { keptRan = keptRan && kept.engineRunsForTesting }

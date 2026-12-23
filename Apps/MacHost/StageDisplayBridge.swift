@@ -1,10 +1,8 @@
-// Darko Host: per-window Aa's stage display (extras blueprint §4). SillDerived's `WindowStage` (Apache-2.0) never links
-// GlassAct: it asks the app for an extended display through `StageDisplayProviding`, and this glue (MIT) answers with
-// Glass Act's MIT `VirtualDisplay.make(widthPoints:heightPoints:scale:)` (vendor/glassact Apps/Host/VirtualDisplay.swift).
+// Darko Host: per-window Aa's stage display. SillDerived's `WindowStage` (Apache-2.0) never links GlassAct: it asks the
+// app for a display through `StageDisplayProviding`, and this glue (MIT) answers with Glass Act's `VirtualDisplay`.
 //
-// The stage is an EXTENDED display: `VirtualDisplay.mirror(true)` is never called here (that is Glass Act's own
-// Virtual Display geometry mode, which mirrors every other display onto its display; while it exists there is no
-// stage at all, `hostVirtualDisplayActive`).
+// The stage is an extended display, never mirrored (`VirtualDisplay.mirror(true)` is Glass Act's own Virtual Display
+// geometry mode, which mirrors every other display onto its own: while it exists there is no stage at all).
 
 import CoreGraphics
 import Foundation

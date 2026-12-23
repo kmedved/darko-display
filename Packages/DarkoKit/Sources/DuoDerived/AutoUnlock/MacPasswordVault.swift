@@ -1,9 +1,9 @@
 // Adapted from Duo Desktop app/DuoDesktop/AutoUnlock.swift (`MacPasswordKeeping`, `MacPasswordKeychain`) at 8249be0.
 // MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §2.2): items keyed by the Host's canonical key fingerprint instead of a Mac
-// id; the darko service name; `deleteAll()` for App Lock off; `kSecUseDataProtectionKeychain` on macOS (the Mac
-// Viewer); `@MainActor` for Swift 6; the query and attribute dictionaries built by a pure `MacPasswordItem` with an
-// injected access-control factory, so tests check every security attribute without a live Keychain.
+// darko-display changes: items keyed by the Host's canonical key fingerprint instead of a Mac id; the darko service
+// name; `deleteAll()` for App Lock off; `kSecUseDataProtectionKeychain` on macOS (the Mac Viewer); `@MainActor` for
+// Swift 6; the query and attribute dictionaries built by a pure `MacPasswordItem` with an injected access-control
+// factory, so tests check every security attribute without a live Keychain.
 import DarkoCore
 import Foundation
 import LocalAuthentication
@@ -110,19 +110,10 @@ public enum MacPasswordItem {
 public final class MacPasswordVault: MacPasswordKeeping {
     public static let shared = MacPasswordVault()
 
-    /// The last save's Keychain status (an error code only, for the log).
-    public private(set) var lastSaveStatus: OSStatus = errSecSuccess
-
-    public init() {}
-
     public func save(_ password: Data, fingerprint: String) -> Bool {
         delete(fingerprint: fingerprint)
-        guard let q = MacPasswordItem.addAttributes(password, fingerprint: fingerprint) else {
-            lastSaveStatus = errSecParam
-            return false
-        }
-        lastSaveStatus = SecItemAdd(q as CFDictionary, nil)
-        return lastSaveStatus == errSecSuccess
+        guard let q = MacPasswordItem.addAttributes(password, fingerprint: fingerprint) else { return false }
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 
     public func delete(fingerprint: String) {

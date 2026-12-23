@@ -5,20 +5,8 @@
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): iOSClient/PictureInPicturePolicy.swift
 // (`soundHeard`) and iOSClient/PictureInPicture.swift (`holdSession` and its `SessionHold`).
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - `soundHeard` takes Picture in Picture's active and paused as two Bools (`PictureInPictureAudio.heard`)
-//   instead of PictureInPicturePolicy.State.
-// - The hold's rule is a pure value of its own (`PictureInPictureHold`), with darko-display's narrower hold:
-//   offered only while the scene is foreground-active (Sill: offered at all), kept `backgroundSettle` (1 s)
-//   after the scene leaves the foreground for AVKit's automatic start, while Picture in Picture is active,
-//   and let go at once at the session's end or an App Lock lock (`end`).
-// - `SessionHold` is public as `PictureInPictureSessionHold`, its session call injected (iOS:
-//   `AudioOutput.holdSessionForPictureInPicture`, the convenience `init()`), its queue its own and the
-//   hold given back when it goes; DEBUG's lines and `-SillPiPSession` are left to the glue. A held session
-//   is taken again after a media services reset (iOS: `mediaServicesWereResetNotification`).
-// - `heard` takes App Lock: locked, nothing is heard, in front or in Picture in Picture.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 import Foundation
 #if os(iOS)
@@ -32,7 +20,7 @@ public enum PictureInPictureAudio {
     /// (`appLocked`: Lock Now in front, a lock or lease from Picture in Picture, the device's lock), whatever
     /// else holds. Mute is the output's own.
     public static func heard(appForeground: Bool, sceneForeground: Bool, pipActive: Bool, pipPaused: Bool,
-                             appLocked: Bool = false) -> Bool {
+                             appLocked: Bool) -> Bool {
         guard !appLocked else { return false }
         return (appForeground && sceneForeground) || (pipActive && !pipPaused)
     }

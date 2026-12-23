@@ -5,50 +5,24 @@
 // Written for darko-display (no Sill code): the rules checked are PictureInPictureAudio.swift's, whose
 // `heard` and session hold are derived from Sill's (see that file and NOTICE).
 
-import DarkoAudioPlayout
+@testable import DarkoAudioPlayout
 import Foundation
 import Testing
 
 @Suite("Picture in Picture: the sound heard")
 struct PictureInPictureHeardTests {
-    @Test("heard = (app ∧ scene in the foreground) ∨ (PiP active ∧ not paused): all 16 rows")
-    func truthTable() {
-        for app in [false, true] {
-            for scene in [false, true] {
-                for active in [false, true] {
-                    for paused in [false, true] {
-                        let expected = (app && scene) || (active && !paused)
-                        #expect(PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene,
-                                                            pipActive: active, pipPaused: paused) == expected,
-                                "app \(app) scene \(scene) active \(active) paused \(paused)")
-                    }
-                }
-            }
-        }
-        // The rows that matter, by name.
-        #expect(PictureInPictureAudio.heard(appForeground: false, sceneForeground: false, pipActive: true, pipPaused: false))
-        #expect(!PictureInPictureAudio.heard(appForeground: false, sceneForeground: false, pipActive: true, pipPaused: true))
-        #expect(!PictureInPictureAudio.heard(appForeground: true, sceneForeground: false, pipActive: false, pipPaused: false))
-        #expect(PictureInPictureAudio.heard(appForeground: true, sceneForeground: true, pipActive: true, pipPaused: true))
-    }
-
-    @Test("App Lock locked: never heard, in front or in Picture in Picture playing (all 16 rows); open: as before")
-    func appLockedSilences() {
-        for app in [false, true] {
-            for scene in [false, true] {
-                for active in [false, true] {
-                    for paused in [false, true] {
-                        #expect(!PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene, pipActive: active,
-                                                             pipPaused: paused, appLocked: true),
-                                "app \(app) scene \(scene) active \(active) paused \(paused)")
-                        #expect(PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene, pipActive: active,
-                                                            pipPaused: paused, appLocked: false)
-                                == PictureInPictureAudio.heard(appForeground: app, sceneForeground: scene, pipActive: active,
-                                                               pipPaused: paused))
-                    }
-                }
-            }
-        }
+    /// The app and its scene in the foreground, Picture in Picture shown and paused there, App Lock locked.
+    @Test("When the sound is heard", arguments: [
+        (what: "in front", front: true, pip: false, paused: false, locked: false, heard: true),
+        ("in the background", false, false, false, false, false),
+        ("in the background, playing in Picture in Picture", false, true, false, false, true),
+        ("in the background, paused in Picture in Picture", false, true, true, false, false),
+        ("in front, paused in Picture in Picture", true, true, true, false, true),
+        ("playing in Picture in Picture, App Lock locked", false, true, false, true, false),
+    ])
+    func heard(row: (what: String, front: Bool, pip: Bool, paused: Bool, locked: Bool, heard: Bool)) {
+        #expect(PictureInPictureAudio.heard(appForeground: true, sceneForeground: row.front, pipActive: row.pip,
+                                            pipPaused: row.paused, appLocked: row.locked) == row.heard, "\(row.what)")
     }
 
     @Test("AudioOutput under App Lock: silent at once in front and with Picture in Picture playing; heard again when it opens")

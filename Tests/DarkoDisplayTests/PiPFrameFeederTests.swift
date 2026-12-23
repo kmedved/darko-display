@@ -1,9 +1,5 @@
-// darko-display (MIT). Milestone 3, Picture in Picture's frame path (M3 blueprint §2.1): `PiPFrameFeeder` with an
-// injected renderer side in place of the PiP layer's. The copy is the canvas's pixels exactly, tagged sRGB and shown
-// at once, on a strictly increasing clock; its pool stays at three buffers; the Mac's cursor lands where it is; a
-// renderer that isn't taking frames gets none; a new grid starts afresh; and App Lock's gate holds synchronously —
-// past the lease's deadline every push is refused and the PiP window erased, once. The `async` erase returns only once
-// the renderer's removing flush has finished (a gated flush in place of the renderer's).
+// darko-display (MIT). Picture in Picture's frame path: `PiPFrameFeeder` with an injected renderer side in place of the
+// PiP layer's.
 import CoreMedia
 import CoreVideo
 @testable import DarkoDisplay
@@ -170,7 +166,7 @@ struct PiPFrameFeederTests {
         let feeder = sink.feeder(now: { clock.now })
         feeder.setCadence(PiPPolicy.Cadence(fps: 10))
         #expect(feeder.push(Self.solid(width: 32, height: 32)) == .enqueued)
-        feeder.reset(grid: TileGrid(width: 64, height: 48))
+        feeder.reset()
         #expect(feeder.push(Self.solid(width: 64, height: 48)) == .enqueued)
         let sample = try #require(sink.samples.last)
         let dims = CMVideoFormatDescriptionGetDimensions(try #require(CMSampleBufferGetFormatDescription(sample)))

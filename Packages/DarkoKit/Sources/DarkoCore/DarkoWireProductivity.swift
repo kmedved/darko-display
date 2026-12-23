@@ -1,14 +1,11 @@
-// darko-display's M2 productivity sub-ops (extras blueprint §1.2): Mac Auto-Unlock (0x20–0x22), the All Screens
-// overview (0x30–0x32) and per-window Aa (0x40–0x42). Fixed-size little-endian layouts, written and read with
-// `DarkoByteWriter` / `DarkoByteReader`; `DarkoExtMessage` (DarkoWire.swift) dispatches to them. As for the M1
-// sub-ops, bytes after the known fields are ignored, and a short payload, an out-of-range enum value or a boolean
-// other than 0/1 is malformed.
+// `DARKO_EXT` sub-ops for Mac Auto-Unlock (0x20–0x22), the All Screens overview (0x30–0x32) and per-window Aa
+// (0x40–0x42).
 import Foundation
 
 // MARK: - 0x20 LOCK_STATE
 
 /// `LOCK_STATE.state`.
-public enum LockScreenState: UInt8, Sendable, Codable, CaseIterable {
+public enum LockScreenState: UInt8, Sendable, CaseIterable, DarkoWireField {
     case unlocked = 0
     case locked = 1
     /// Locked, and the lock screen's password field signal has held for the settle time.
@@ -21,7 +18,7 @@ public enum LockScreenState: UInt8, Sendable, Codable, CaseIterable {
 }
 
 /// `LOCK_STATE.reason`: why `canUnlock` is false.
-public enum UnlockUnavailableReason: UInt8, Sendable, Codable, CaseIterable {
+public enum UnlockUnavailableReason: UInt8, Sendable, CaseIterable, DarkoWireField {
     case none = 0
     case disabledOnHost = 1
     case noAccessibility = 2
@@ -33,8 +30,8 @@ public enum UnlockUnavailableReason: UInt8, Sendable, Codable, CaseIterable {
 
 /// `0x20 LOCK_STATE` (Host → Viewer): `epoch u16 · state u8 · canUnlock u8 (bool) · reason u8 · retryAfterSec u16`,
 /// 7 bytes. `epoch` counts locks, so a Viewer sends at most one `UNLOCK_REQUEST` per lock.
-public struct DarkoLockState: Equatable, Sendable {
-    public static let payloadLength = 7
+public struct DarkoLockState: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x20
 
     public var epoch: UInt16
     public var state: LockScreenState
@@ -51,21 +48,11 @@ public struct DarkoLockState: Equatable, Sendable {
         self.retryAfterSec = retryAfterSec
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(epoch)
-        w.u8(state.rawValue)
-        w.u8(canUnlock ? 1 : 0)
-        w.u8(reason.rawValue)
-        w.u16(retryAfterSec)
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(epoch: r(), state: r(), canUnlock: r(), reason: r(), retryAfterSec: r())
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoLockState? {
-        guard let epoch = r.u16(), let s = r.u8(), let state = LockScreenState(rawValue: s), let can = r.bool(),
-              let re = r.u8(), let reason = UnlockUnavailableReason(rawValue: re), let retry = r.u16() else {
-            return nil
-        }
-        return DarkoLockState(epoch: epoch, state: state, canUnlock: can, reason: reason, retryAfterSec: retry)
-    }
+    func put(into w: inout DarkoByteWriter) { w(epoch, state, canUnlock, reason, retryAfterSec) }
 }
 
 // MARK: - 0x21 UNLOCK_REQUEST
@@ -76,11 +63,10 @@ public struct DarkoLockState: Equatable, Sendable {
 ///
 /// Every printed form (`String(describing:)`, `debugDescription`, `dump`, and the enclosing `DarkoExtMessage`) is
 /// `<redacted>`. Call `zeroize()` as soon as the request is sent or typed; Swift cannot reach copies made before that
-/// (copy-on-write), so this is best effort, as the blueprint says.
-public struct DarkoUnlockRequest: Equatable, Sendable {
+/// (copy-on-write), so this is best effort.
+public struct DarkoUnlockRequest: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x21
     public static let maxPasswordBytes = 256
-    /// requestID + epoch + pwLen + the padded field.
-    public static let payloadLength = 6 + maxPasswordBytes
 
     public var requestID: UInt16
     public var epoch: UInt16
@@ -101,20 +87,18 @@ public struct DarkoUnlockRequest: Equatable, Sendable {
         DarkoSecret.wipe(&password)
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        let n = min(password.count, Self.maxPasswordBytes)
-        w.u16(requestID)
-        w.u16(epoch)
-        w.u16(UInt16(n))
-        w.bytes(password.prefix(n))
-        w.bytes(repeatElement(0, count: Self.maxPasswordBytes - n))
+    init(wire r: inout DarkoByteReader) throws {
+        let requestID: UInt16 = try r(), epoch: UInt16 = try r()
+        let length = Int(try r(in: 1 ... UInt16(Self.maxPasswordBytes)))
+        let field = try r.take(Self.maxPasswordBytes)
+        guard field.dropFirst(length).allSatisfy({ $0 == 0 }) else { throw DarkoWireMalformed() }
+        self = try Self(requestID: requestID, epoch: epoch, password: Array(field.prefix(length))).orMalformed()
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoUnlockRequest? {
-        guard let id = r.u16(), let epoch = r.u16(), let len = r.u16(),
-              (1 ... UInt16(maxPasswordBytes)).contains(len), let field = r.take(maxPasswordBytes),
-              field.dropFirst(Int(len)).allSatisfy({ $0 == 0 }) else { return nil }
-        return DarkoUnlockRequest(requestID: id, epoch: epoch, password: Array(field.prefix(Int(len))))
+    func put(into w: inout DarkoByteWriter) {
+        w(requestID, epoch, UInt16(password.count))
+        w.bytes(password)
+        w.bytes(repeatElement(0, count: Self.maxPasswordBytes - password.count))
     }
 }
 
@@ -160,10 +144,9 @@ public enum UnlockPasswordRules {
 // MARK: - 0x22 UNLOCK_RESULT
 
 /// `UNLOCK_RESULT.result`.
-public enum UnlockResultCode: UInt8, Sendable, Codable, CaseIterable {
+public enum UnlockResultCode: UInt8, Sendable, CaseIterable, DarkoWireField {
     case unlocked = 0
-    /// Typed once, still locked after the Host's check (12 s since Fable review §2; 6 s before). The only code that
-    /// counts as a miss.
+    /// Typed once, still locked after the Host's 12 s check. The only code that counts as a miss.
     case wrongPassword = 1
     case rateLimited = 2
     case notLocked = 3
@@ -182,13 +165,11 @@ public enum UnlockResultCode: UInt8, Sendable, Codable, CaseIterable {
     public var countsAsMiss: Bool { self == .wrongPassword }
     /// The Host typed something for this request.
     public var somethingWasTyped: Bool { self == .unlocked || self == .wrongPassword || self == .typed }
-    /// More is coming for this request (`typed` is followed by `unlocked` or `wrongPassword`).
-    public var isInterim: Bool { self == .typed }
 }
 
 /// `0x22 UNLOCK_RESULT` (Host → Viewer): `requestID u16 · epoch u16 · result u8 · retryAfterSec u16`, 7 bytes.
-public struct DarkoUnlockResult: Equatable, Sendable {
-    public static let payloadLength = 7
+public struct DarkoUnlockResult: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x22
 
     public var requestID: UInt16
     public var epoch: UInt16
@@ -202,24 +183,17 @@ public struct DarkoUnlockResult: Equatable, Sendable {
         self.retryAfterSec = retryAfterSec
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(requestID)
-        w.u16(epoch)
-        w.u8(result.rawValue)
-        w.u16(retryAfterSec)
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(requestID: r(), epoch: r(), result: r(), retryAfterSec: r())
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoUnlockResult? {
-        guard let id = r.u16(), let epoch = r.u16(), let c = r.u8(), let code = UnlockResultCode(rawValue: c),
-              let retry = r.u16() else { return nil }
-        return DarkoUnlockResult(requestID: id, epoch: epoch, result: code, retryAfterSec: retry)
-    }
+    func put(into w: inout DarkoByteWriter) { w(requestID, epoch, result, retryAfterSec) }
 }
 
 // MARK: - 0x30 OVERVIEW_REQUEST
 
 /// The still-image format of an overview snapshot.
-public enum OverviewImageFormat: UInt8, Sendable, Codable, CaseIterable {
+public enum OverviewImageFormat: UInt8, Sendable, CaseIterable, DarkoWireField {
     case jpeg = 1
     case heic = 2
 }
@@ -227,8 +201,8 @@ public enum OverviewImageFormat: UInt8, Sendable, Codable, CaseIterable {
 /// `0x30 OVERVIEW_REQUEST` (Viewer → Host): `seq u16 · displayID u32 (0 = all) · maxSide u16 (64…960) ·
 /// quality u8 (1…100) · format u8 (1 jpeg, 2 heic)`, 10 bytes. The initializer clamps; the decoder refuses values out
 /// of range.
-public struct DarkoOverviewRequest: Equatable, Sendable {
-    public static let payloadLength = 10
+public struct DarkoOverviewRequest: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x30
     public static let allDisplays: UInt32 = 0
     public static let maxSideRange: ClosedRange<UInt16> = 64 ... 960
     public static let qualityRange: ClosedRange<UInt8> = 1 ... 100
@@ -251,26 +225,18 @@ public struct DarkoOverviewRequest: Equatable, Sendable {
         self.format = format
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(seq)
-        w.u32(displayID)
-        w.u16(maxSide)
-        w.u8(quality)
-        w.u8(format.rawValue)
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(seq: r(), displayID: r(), maxSide: r(in: Self.maxSideRange), quality: r(in: Self.qualityRange),
+                      format: r())
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoOverviewRequest? {
-        guard let seq = r.u16(), let id = r.u32(), let side = r.u16(), maxSideRange.contains(side),
-              let q = r.u8(), qualityRange.contains(q), let f = r.u8(),
-              let format = OverviewImageFormat(rawValue: f) else { return nil }
-        return DarkoOverviewRequest(seq: seq, displayID: id, maxSide: side, quality: q, format: format)
-    }
+    func put(into w: inout DarkoByteWriter) { w(seq, displayID, maxSide, quality, format) }
 }
 
 // MARK: - 0x31 OVERVIEW_STATE
 
 /// `OVERVIEW_STATE.status`.
-public enum OverviewStatus: UInt8, Sendable, Codable, CaseIterable {
+public enum OverviewStatus: UInt8, Sendable, CaseIterable, DarkoWireField {
     /// Chunks follow on the bulk stream (`0xDB`, `OVERVIEW_THUMB`).
     case sending = 0
     case locked = 1
@@ -282,8 +248,8 @@ public enum OverviewStatus: UInt8, Sendable, Codable, CaseIterable {
 }
 
 /// `0x31 OVERVIEW_STATE` (Host → Viewer): `seq u16 · displayID u32 · status u8 · totalBytes u32`, 11 bytes.
-public struct DarkoOverviewState: Equatable, Sendable {
-    public static let payloadLength = 11
+public struct DarkoOverviewState: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x31
 
     public var seq: UInt16
     public var displayID: UInt32
@@ -297,46 +263,34 @@ public struct DarkoOverviewState: Equatable, Sendable {
         self.totalBytes = totalBytes
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(seq)
-        w.u32(displayID)
-        w.u8(status.rawValue)
-        w.u32(totalBytes)
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(seq: r(), displayID: r(), status: r(), totalBytes: r())
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoOverviewState? {
-        guard let seq = r.u16(), let id = r.u32(), let s = r.u8(), let status = OverviewStatus(rawValue: s),
-              let total = r.u32() else { return nil }
-        return DarkoOverviewState(seq: seq, displayID: id, status: status, totalBytes: total)
-    }
+    func put(into w: inout DarkoByteWriter) { w(seq, displayID, status, totalBytes) }
 }
 
 // MARK: - 0x32 OVERVIEW_CANCEL
 
 /// `0x32 OVERVIEW_CANCEL` (Viewer → Host): `seq u16` (0 = every request), 2 bytes.
-public struct DarkoOverviewCancel: Equatable, Sendable {
-    public static let payloadLength = 2
+public struct DarkoOverviewCancel: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x32
     public static let all: UInt16 = 0
 
     public var seq: UInt16
 
     public init(seq: UInt16 = DarkoOverviewCancel.all) { self.seq = seq }
 
-    public var cancelsAll: Bool { seq == Self.all }
-
-    func encode(into w: inout DarkoByteWriter) { w.u16(seq) }
-
-    static func decode(_ r: inout DarkoByteReader) -> DarkoOverviewCancel? {
-        r.u16().map { DarkoOverviewCancel(seq: $0) }
-    }
+    init(wire r: inout DarkoByteReader) throws { try self.init(seq: r()) }
+    func put(into w: inout DarkoByteWriter) { w(seq) }
 }
 
 // MARK: - 0x40 WINDOW_AA_SET
 
 /// `0x40 WINDOW_AA_SET` (Viewer → Host): `seq u16 · windowID u32 · enabled u8 · aaX100 u16 ∈ {50,75,100,125,150} ·
 /// paneW u16 · paneH u16` (device points), 13 bytes. `enabled = 0` is Aa Off (the window goes back to its own size).
-public struct DarkoWindowAaSet: Equatable, Sendable {
-    public static let payloadLength = 13
+public struct DarkoWindowAaSet: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x40
     /// `AaScale.detents` × 100.
     public static let allowedAaX100: [UInt16] = [50, 75, 100, 125, 150]
 
@@ -371,26 +325,19 @@ public struct DarkoWindowAaSet: Equatable, Sendable {
         allowedAaX100.min(by: { abs(Int($0) - Int(v)) < abs(Int($1) - Int(v)) }) ?? 100
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(seq)
-        w.u32(windowID)
-        w.u8(enabled ? 1 : 0)
-        w.u16(aaX100)
-        w.u16(paneWidth)
-        w.u16(paneHeight)
+    init(wire r: inout DarkoByteReader) throws {
+        let seq: UInt16 = try r(), windowID: UInt32 = try r(), enabled: Bool = try r(), aaX100: UInt16 = try r()
+        guard Self.allowedAaX100.contains(aaX100) else { throw DarkoWireMalformed() }
+        try self.init(seq: seq, windowID: windowID, enabled: enabled, aaX100: aaX100, paneWidth: r(), paneHeight: r())
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoWindowAaSet? {
-        guard let seq = r.u16(), let id = r.u32(), let enabled = r.bool(), let aa = r.u16(),
-              allowedAaX100.contains(aa), let w = r.u16(), let h = r.u16() else { return nil }
-        return DarkoWindowAaSet(seq: seq, windowID: id, enabled: enabled, aaX100: aa, paneWidth: w, paneHeight: h)
-    }
+    func put(into w: inout DarkoByteWriter) { w(seq, windowID, enabled, aaX100, paneWidth, paneHeight) }
 }
 
 // MARK: - 0x41 WINDOW_AA_STATE
 
 /// `WINDOW_AA_STATE.status`.
-public enum WindowAaStatus: UInt8, Sendable, Codable, CaseIterable {
+public enum WindowAaStatus: UInt8, Sendable, CaseIterable, DarkoWireField {
     /// Off, or restored to the window's own size.
     case off = 0
     case applied = 1
@@ -405,7 +352,7 @@ public enum WindowAaStatus: UInt8, Sendable, Codable, CaseIterable {
 }
 
 /// `WINDOW_AA_STATE.flags`. Unknown bits are ignored on decode.
-public struct WindowAaFlags: OptionSet, Sendable, Hashable {
+public struct WindowAaFlags: OptionSet, Sendable, Hashable, DarkoWireField {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     /// The app enforced a minimum size: the window is larger than asked.
@@ -422,8 +369,8 @@ public struct WindowAaFlags: OptionSet, Sendable, Hashable {
 /// `0x41 WINDOW_AA_STATE` (Host → Viewer): `seq u16 · windowID u32 · status u8 · flags u8 · appliedAaX100 u16 ·
 /// actualW u16 · actualH u16`, 14 bytes. `appliedAaX100` is the scale actually in effect, `round(100·paneW/actualW)`,
 /// so a window stopped at its minimum size reports its real scale (any value, not just a detent).
-public struct DarkoWindowAaState: Equatable, Sendable {
-    public static let payloadLength = 14
+public struct DarkoWindowAaState: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x41
 
     public var seq: UInt16
     public var windowID: UInt32
@@ -444,34 +391,20 @@ public struct DarkoWindowAaState: Equatable, Sendable {
         self.actualHeight = actualHeight
     }
 
-    /// `round(100 · paneWidth ÷ actualWidth)`, 0 when the width is unknown, at most `UInt16.max`.
-    public static func appliedAaX100(paneWidth: UInt16, actualWidth: UInt16) -> UInt16 {
-        guard actualWidth > 0 else { return 0 }
-        return UInt16(min(Double(UInt16.max), (100 * Double(paneWidth) / Double(actualWidth)).rounded()))
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(seq: r(), windowID: r(), status: r(), flags: r(), appliedAaX100: r(), actualWidth: r(),
+                      actualHeight: r())
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(seq)
-        w.u32(windowID)
-        w.u8(status.rawValue)
-        w.u8(flags.rawValue)
-        w.u16(appliedAaX100)
-        w.u16(actualWidth)
-        w.u16(actualHeight)
-    }
-
-    static func decode(_ r: inout DarkoByteReader) -> DarkoWindowAaState? {
-        guard let seq = r.u16(), let id = r.u32(), let s = r.u8(), let status = WindowAaStatus(rawValue: s),
-              let f = r.u8(), let applied = r.u16(), let w = r.u16(), let h = r.u16() else { return nil }
-        return DarkoWindowAaState(seq: seq, windowID: id, status: status, flags: WindowAaFlags(rawValue: f),
-                                  appliedAaX100: applied, actualWidth: w, actualHeight: h)
+    func put(into w: inout DarkoByteWriter) {
+        w(seq, windowID, status, flags, appliedAaX100, actualWidth, actualHeight)
     }
 }
 
 // MARK: - 0x42 WINDOW_AA_CAPS
 
 /// `WINDOW_AA_CAPS.flags`. Unknown bits are ignored on decode.
-public struct WindowAaCapsFlags: OptionSet, Sendable, Hashable {
+public struct WindowAaCapsFlags: OptionSet, Sendable, Hashable, DarkoWireField {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     /// The Host has Accessibility (it can resize windows at all).
@@ -485,8 +418,8 @@ public struct WindowAaCapsFlags: OptionSet, Sendable, Hashable {
 
 /// `0x42 WINDOW_AA_CAPS` (Host → Viewer): `flags u8 · stageDisplayID u32`, 5 bytes. The Viewer hides the stage
 /// display from All Screens.
-public struct DarkoWindowAaCaps: Equatable, Sendable {
-    public static let payloadLength = 5
+public struct DarkoWindowAaCaps: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x42
 
     public var flags: WindowAaCapsFlags
     /// 0 when there is no stage display.
@@ -497,15 +430,8 @@ public struct DarkoWindowAaCaps: Equatable, Sendable {
         self.stageDisplayID = stageDisplayID
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u8(flags.rawValue)
-        w.u32(stageDisplayID)
-    }
-
-    static func decode(_ r: inout DarkoByteReader) -> DarkoWindowAaCaps? {
-        guard let f = r.u8(), let stage = r.u32() else { return nil }
-        return DarkoWindowAaCaps(flags: WindowAaCapsFlags(rawValue: f), stageDisplayID: stage)
-    }
+    init(wire r: inout DarkoByteReader) throws { try self.init(flags: r(), stageDisplayID: r()) }
+    func put(into w: inout DarkoByteWriter) { w(flags, stageDisplayID) }
 }
 
 // MARK: - Secrets

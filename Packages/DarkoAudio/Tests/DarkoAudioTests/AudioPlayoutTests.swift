@@ -2,27 +2,10 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Tests/checks/audio-playout/main.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 //
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Swift Testing: the hand checks and each scenario are a @Test (they run in parallel); the random runs
-//   are split into parameterized chunks of one fixed sequence of worlds; `check` is an expectation with
-//   Sill's wording.
-// - The Host's stamps are its mach-uptime seconds (`captureUS` ÷ 10⁶) from a base of a few days of uptime,
-//   instead of the Mac's wall clock. The clock still drifts and steps: mach uptime does not count a
-//   sleep of the Mac, so after a wake it is behind by the sleep, as a stepped clock is.
-// - Sill's numbers are checked with `PictureLead.arrival` (Sill's frames were timed at arrival). New
-//   checks cover the default `PictureLead.presented` (frames timed when Glass Act presented them: half a
-//   refresh), by hand and on the simulated clock with presented frame times.
-// - Rule 3's window is trusted from 5 frames, followed at once from 30, and its lag held within 0–600 ms
-//   (AudioPlayout's header): the hand check's late frames are 30, the lead's live model takes 5 frames,
-//   a picture a second late is followed to the 600 ms bound (one half a second late is followed all the
-//   way), and the clock stepped back a second drops the second in one jump or two.
-// - The Host's silence suppression (`World.dtx`): the Mac's blocks go through DarkoAudioHost's
-//   `AudioSilenceGate`, which sends what it sends, the seq counting packets sent. Its scenarios and 1,000
-//   random runs (Sill's worlds with silences) check the Viewer under it.
-//
-// The original's summary: a Host makes the sound's packets (stamps on its own clock, which can drift and
+// A Host makes the sound's packets (stamps on its own clock, which can drift and
 // step; pauses that start a new segment; packets it skips; a new epoch) and the picture's frames; a link
 // carries them (steady, keyframe bursts, a stall, away from home, a move's two connections); the Viewer's
 // decoder and player node are stood in for (the decoder's state after a reset, the player's timeline on an
@@ -72,7 +55,6 @@ private struct World {
     var outputLatency = 0.010
     var io = 0.005
     var refresh = 1.0 / 60
-    var streamFPS = 60.0
     /// The picture's frames a second; 0: a still window (none).
     var videoFPS = 60.0
     var away = false
@@ -95,7 +77,7 @@ private struct World {
     /// Packets delivered twice (a move's two connections): seqs from…to of the first epoch, the copy
     /// `extra` seconds after the first delivery (negative: the copy comes first).
     var duplicate: (from: Int, to: Int, extra: Double)? = nil
-    /// A move (docs/audio-plan.md §7.2, rule 7): the new connection registers at `register` and is sent
+    /// A move (rule 7): the new connection registers at `register` and is sent
     /// every packet from then on over `newTransit`; what its probe read waits until the hand-over, and
     /// is handled then; the old connection's packets (`oldTransit`) count until the hand-over.
     var move: (register: Double, handOver: Double, oldTransit: Double, newTransit: Double)? = nil
@@ -121,18 +103,13 @@ private struct World {
     /// A decode fails at these seqs of the first epoch.
     var decodeFails: Set<Int> = []
     var label = ""
-    /// Rule 3's lead: Sill's numbers are for frames timed at arrival.
-    var pictureLead: AudioPlayout.PictureLead = .arrival
-    /// A frame is timed this long after it arrives: decode and the wait for the next vsync, for frames
-    /// timed when they were presented (`.presented`); 0 for frames timed at arrival.
+    /// A frame is presented this long after it arrives: decode and the wait for the next vsync.
     var videoPresent = 0.0
     /// The Mac's sound is digital silence over these spans (of the content's time), and the Host suppresses
     /// it: each block goes through DarkoAudioHost's `AudioSilenceGate` (one an epoch, `keepalive` its
     /// interval), and what the gate sends goes, the seq counting packets sent. Empty: every block goes.
     var dtx: [(from: Double, to: Double)] = []
     var keepalive = AudioSilenceGate.keepaliveInterval
-    /// The Viewer holds its cover through keepalives (AudioPlayout rule 2's hold); off, as before it.
-    var holdsCover = true
 
     func host(_ t: Double) -> Double {
         hostBase + t * (1 + hostDrift) + hostSteps.filter { $0.at <= t }.reduce(0) { $0 + $1.by }
@@ -163,7 +140,7 @@ private struct Played {
 
 private final class Run {
     let w: World
-    var model: AudioPlayout
+    var model = AudioPlayout()
     var played: [Played] = []
     /// One per packet: its first part; and the tails.
     var packets: [Played] { played.filter(\.first) }
@@ -199,8 +176,6 @@ private final class Run {
 
     init(_ w: World, seed: UInt64 = 7) {
         self.w = w
-        model = AudioPlayout(pictureLead: w.pictureLead)
-        model.holdsCover = w.holdsCover
         outputLatency = w.outputLatency
         io = w.io
         rng = RNG(seed)
@@ -310,12 +285,13 @@ private final class Run {
         var n = 0
         var bi = 0
         let firstSeq = w.joinAt ?? 0
-        // DTX: the Host's gate, one an epoch, and a block of silence and one of sound for it.
+        // DTX: the Host's gate, one an epoch, and a block of silence and one of sound for it (short: the gate
+        // only looks for a sample that is not silent).
         func newGate() -> AudioSilenceGate? {
             w.dtx.isEmpty ? nil : AudioSilenceGate(framesPerPacket: w.F, sampleRate: rate, keepaliveInterval: w.keepalive)
         }
         var gate = newGate()
-        let silence = [Float](repeating: 0, count: 2 * w.F), sound = [Float](repeating: 0.1, count: 2 * w.F)
+        let silence: [Float] = [0, 0], sound: [Float] = [0.1, 0.1]
         add(0, .format(epoch: epoch))
         while true {
             let produce = segStart + (Double(n + 1) * segF) - Double(w.P) / rate + 0.010
@@ -394,7 +370,7 @@ private final class Run {
         while s < w.seconds + 1 { add(s, .rttTick); add(s + 0.0005, .second); s += 1 }
         events.sort { $0.t != $1.t ? $0.t < $1.t : $0.order < $1.order }
 
-        model.latency(output: outputLatency, io: io, refresh: w.refresh, streamFPS: w.streamFPS)
+        model.latency(output: outputLatency, io: io, refresh: w.refresh)
         model.away(w.away)
         model.rtt(median: w.rtt)
         var engineAt: Double?
@@ -435,7 +411,7 @@ private final class Run {
                 // A copy of what this session was already handed is a duplicate: it must count nowhere.
                 let dup = !delivered.insert(Int64(ep) << 32 | Int64(sq)).inserted
                 if dup { duplicatesSent += 1 }
-                let before = (model.floor, model.cover(now: t), model.need(now: t))
+                let before = dup ? (model.floor, model.cover(now: t), model.need(now: t)) : (nil, 0, 0)
                 if engineAt == nil, !muted { engineAt = t + w.engineStart }
                 feedReading(t)
                 let plan = model.packet(epoch: ep, seq: sq, stamp: stamp, segmentStart: start, now: t)
@@ -452,14 +428,14 @@ private final class Run {
                 engineAt = m ? nil : t + w.engineStart
             case .route(let ol):
                 outputLatency = ol
-                model.latency(output: ol, io: io, refresh: w.refresh, streamFPS: w.streamFPS)
+                model.latency(output: ol, io: io, refresh: w.refresh)
                 apply(model.reset(.jump), t)
             case .drift(let ol):
                 outputLatency = ol
-                model.latency(output: ol, io: io, refresh: w.refresh, streamFPS: w.streamFPS)
+                model.latency(output: ol, io: io, refresh: w.refresh)
             case .io(let x):
                 io = x
-                model.latency(output: outputLatency, io: x, refresh: w.refresh, streamFPS: w.streamFPS)
+                model.latency(output: outputLatency, io: x, refresh: w.refresh)
             case .home:
                 model.away(false)
             case .rttTick:
@@ -522,7 +498,7 @@ private final class Run {
         let fadeRequired = decNoise == 1 && good && !plan.resetFirst
         if good && !plan.resetFirst && decNoise > 0 { decNoise = 0 }
         if epoch == 1, w.decodeFails.contains(Int(seq)), plan.id != nil {
-            model.decodeFailed()
+            model.forgetDecoder()
             good = true         // silence in its place: never noise
             decBroken = true    // and the decoder's state is gone until it is reset
         }
@@ -583,12 +559,12 @@ private func errorFalls(_ r: Run, from t0: Double) -> (ok: Bool, worst: Double, 
 struct AudioPlayoutHandTests {
     @Test("the need, the floor, the cover, the picture's lag")
     func hand505() {
-        var m = AudioPlayout(pictureLead: .arrival)
+        var m = AudioPlayout()
         check(m.format(epoch: 3, framesPerPacket: 480, primingFrames: 240, cookie: Data([9])), "a format: a new epoch")
         check(!m.format(epoch: 3, framesPerPacket: 480, primingFrames: 240, cookie: Data([9])), "the same epoch and cookie again (a move's connection): ignored")
         check(m.format(epoch: 3, framesPerPacket: 480, primingFrames: 240, cookie: Data([8])), "the same epoch, another cookie: a new decoder")
         check(m.format(epoch: 4, framesPerPacket: 512, primingFrames: 256, cookie: Data([8])), "another epoch: a new decoder")
-        m.latency(output: 0.011, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        m.latency(output: 0.011, io: 0.005, refresh: 1.0 / 60)
         check(m.floor == nil && abs(m.cover(now: 0) - 0.040) < 1e-12, "no packet yet: no floor, the cover's start 40 ms at home")
         m.away(true)
         check(abs(m.cover(now: 0) - 0.150) < 1e-12, "away: the cover's start 150 ms")
@@ -608,7 +584,7 @@ struct AudioPlayoutHandTests {
         _ = m.packet(epoch: 4, seq: 3, stamp: 102.4 - 0.0051, segmentStart: false, now: 102.4)
         check(abs(m.cover(now: 102.4) - 0.030) < 1e-9, "the largest of the window stays")
         // A packet 1 ms over the floor alone: the lower bound, 20 ms.
-        var lone = AudioPlayout(pictureLead: .arrival)
+        var lone = AudioPlayout()
         _ = lone.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         _ = lone.packet(epoch: 1, seq: 0, stamp: 9.990, segmentStart: true, now: 10)
         _ = lone.packet(epoch: 1, seq: 1, stamp: 12.5 - 0.011, segmentStart: false, now: 12.5)
@@ -619,9 +595,9 @@ struct AudioPlayoutHandTests {
         check(abs(lone.cover(now: 12.6) - 0.300) < 1e-9, "the same away: 300 ms (away's bounds 60–600)")
         _ = lone.packet(epoch: 1, seq: 3, stamp: 12.7 - 0.910, segmentStart: false, now: 12.7)
         check(abs(lone.cover(now: 12.7) - 0.600) < 1e-9, "900 ms over away: held at 600 ms")
-        // Rule 6: a packet taken 80 ms after it came, behind Sill's own engine starting, gives when it came:
+        // Rule 6: a packet taken 80 ms after it came, behind the Viewer's own engine starting, gives when it came:
         // the floor and the cover take that (taken when the playout took it, the cover would be 81 ms).
-        var waited = AudioPlayout(pictureLead: .arrival)
+        var waited = AudioPlayout()
         _ = waited.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         _ = waited.packet(epoch: 1, seq: 0, stamp: 9.990, segmentStart: true, now: 10)
         _ = waited.packet(epoch: 1, seq: 1, stamp: 12.5 - 0.011, segmentStart: false, now: 12.5)
@@ -629,7 +605,7 @@ struct AudioPlayoutHandTests {
         check(abs(waited.cover(now: 12.68) - 0.020) < 1e-9 && abs((waited.floor ?? 0) - 0.010) < 1e-9,
               "a packet that waited 80 ms behind the engine starting: the cover and the floor take when it came: \(ms(waited.cover(now: 12.68)))")
         // The floor window: 10 s of 1 s buckets, and kept when nothing comes.
-        var fl = AudioPlayout(pictureLead: .arrival)
+        var fl = AudioPlayout()
         _ = fl.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         _ = fl.packet(epoch: 1, seq: 0, stamp: 0.990, segmentStart: true, now: 1)       // 10 ms
         for k in 1...9 { _ = fl.packet(epoch: 1, seq: UInt32(k), stamp: Double(k) + 1.5 - 0.015, segmentStart: false, now: Double(k) + 1.5) }
@@ -637,25 +613,25 @@ struct AudioPlayoutHandTests {
         _ = fl.packet(epoch: 1, seq: 10, stamp: 11.5 - 0.015, segmentStart: false, now: 11.5)
         check(abs((fl.floor ?? 0) - 0.015) < 1e-9, "10 s on, the smallest has left the window: \(ms(fl.floor ?? 0))")
         check(abs((fl.floor ?? 0) - 0.015) < 1e-9, "with no packet since, it keeps its last value (read at any time)")
-        // The picture's lag: the median of 2 s of frames, over the floor, + 1.5 refreshes + 4 ms.
-        var pic = AudioPlayout(pictureLead: .arrival)
+        // The picture's lag: the median of 2 s of frames, over the floor, + half a refresh.
+        var pic = AudioPlayout()
         _ = pic.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-        pic.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        pic.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60)
         _ = pic.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)       // floor 20 ms
         for (k, raw) in [0.030, 0.010, 0.050, 0.012, 0.040].enumerated() {
             let a = 10.0 + Double(k) * 0.1
             pic.frame(stamp: a - raw, arrival: a)
         }
         let lag = pic.pictureLag(now: 10.5) ?? .nan
-        check(abs(lag - (0.030 - 0.020 + 1.5 / 60 + 0.004)) < 1e-9, "the picture's lag: median 30 − floor 20 + 25 + 4 = \(ms(lag))")
+        check(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "the picture's lag: median 30 − floor 20 + half a refresh 8.3 = \(ms(lag))")
         check(abs(pic.delay(now: 10.5, lag: lag) - pic.need(now: 10.5)) < 1e-12, "the need decides while it is the larger")
         for k in 0..<AudioPlayout.pictureDense { let a = 12.1 + Double(k) * 0.4 / Double(AudioPlayout.pictureDense - 1); pic.frame(stamp: a - 0.300, arrival: a) }
         let late = pic.pictureLag(now: 12.5) ?? .nan
-        check(abs(late - (0.300 - 0.020 + 1.5 / 60 + 0.004)) < 1e-9, "a full window of frames 300 ms late: the median follows them at once: \(ms(late))")
+        check(abs(late - (0.300 - 0.020 + 0.5 / 60)) < 1e-9, "a full window of frames 300 ms late: the median follows them at once: \(ms(late))")
         check(abs(pic.delay(now: 12.5, lag: late) - (late + 1.0 / 60)) < 1e-12, "the guard decides: the picture's lag + one frame")
         let still = pic.pictureLag(now: 20.0) ?? .nan
         check(abs(still - late) < 1e-9, "no frame for 9 s (a still window): the lag keeps its last value")
-        let never = AudioPlayout(pictureLead: .arrival).pictureLag(now: 0)
+        let never = AudioPlayout().pictureLag(now: 0)
         check(never == nil, "no frame and no floor: no lag")
     }
 
@@ -663,9 +639,9 @@ struct AudioPlayoutHandTests {
     // faded first, and the packet is placed by time with rule 6's test, never after a tail too late to render.
     @Test("rule 10: a packet past the hand's deadline, before its timer ran")
     func hand587() {
-        var m = AudioPlayout(pictureLead: .arrival)
+        var m = AudioPlayout()
         _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 0, cookie: Data())
-        m.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        m.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60)
         _ = m.played(sample: 0, at: 100.0, now: 100.0)
         var t = 100.0
         for k in 0..<50 {
@@ -750,7 +726,7 @@ struct AudioPlayoutScenarioTests {
         noViolations(r, "steady, 512 frames a packet")
         check(r.lateAfter(2) == 0 && r.playedAfter(3).count >= 2000, "steady, 512: nothing late, everything played")
         var w2 = World()
-        w2.streamFPS = 120; w2.videoFPS = 120; w2.refresh = 1.0 / 120
+        w2.videoFPS = 120; w2.refresh = 1.0 / 120
         let r2 = simulate(w2)
         noViolations(r2, "steady, a 120 fps stream on a 120 Hz panel")
         check(r2.lateAfter(2) == 0, "…nothing late")
@@ -781,22 +757,21 @@ struct AudioPlayoutScenarioTests {
         check(cover.allSatisfy { $0 >= 0.030 && $0 <= 0.046 }, "…the cover holds the burst: \(cover.map(ms).prefix(3))")
     }
 
-    @Test("±100 ppm between the clocks, for an hour: no drift, no jump after the first minute.")
-    func scenario705() {
-        for (host, out) in [(100e-6, 0.0), (-100e-6, 0.0), (0.0, 100e-6), (100e-6, -100e-6)] {
-            var w = World()
-            w.seconds = 3600
-            w.hostDrift = host
-            w.outDrift = out
-            w.videoFPS = 5     // a sparse picture keeps the hour quick; the guard is not what this is about
-            let r = simulate(w)
-            noViolations(r, "an hour, the Mac's clock \(host * 1e6) ppm, the output's \(out * 1e6) ppm")
-            let errs = r.errors.filter { $0.t > 60 }.map { abs($0.e) }
-            check((errs.max() ?? 1) < 0.005, "…its error within ±5 ms after the first minute (worst \(ms(errs.max() ?? 1)))")
-            check(r.jumps(after: 60) == 0 && r.lateAfter(60) == 0, "…no jump and nothing late after the first minute")
-            let adds = r.seconds.reduce(0) { $0 + $1.s.framesAdded }, drops = r.seconds.reduce(0) { $0 + $1.s.framesDropped }
-            check(adds + drops < 3600 * 100 / 10, "…frames added \(adds), dropped \(drops): a trickle")
-        }
+    @Test("±100 ppm between the clocks, for an hour: no drift, no jump after the first minute.",
+          arguments: [(host: 100e-6, out: 0.0), (-100e-6, 0.0), (0.0, 100e-6), (100e-6, -100e-6)])
+    func scenario705(drift: (host: Double, out: Double)) {
+        var w = World()
+        w.seconds = 3600
+        w.hostDrift = drift.host
+        w.outDrift = drift.out
+        w.videoFPS = 5     // a sparse picture keeps the hour quick; the guard is not what this is about
+        let r = simulate(w)
+        noViolations(r, "an hour, the Mac's clock \(drift.host * 1e6) ppm, the output's \(drift.out * 1e6) ppm")
+        let errs = r.errors.filter { $0.t > 60 }.map { abs($0.e) }
+        check((errs.max() ?? 1) < 0.005, "…its error within ±5 ms after the first minute (worst \(ms(errs.max() ?? 1)))")
+        check(r.jumps(after: 60) == 0 && r.lateAfter(60) == 0, "…no jump and nothing late after the first minute")
+        let adds = r.seconds.reduce(0) { $0 + $1.s.framesAdded }, drops = r.seconds.reduce(0) { $0 + $1.s.framesDropped }
+        check(adds + drops < 3600 * 100 / 10, "…frames added \(adds), dropped \(drops): a trickle")
     }
 
     @Test("the Host's clock steps a second either way (a Mac's sleep, which mach uptime does not count): one jump, and back to normal")
@@ -814,7 +789,7 @@ struct AudioPlayoutScenarioTests {
             check(tail < 0.005, "…the error back under 5 ms (\(ms(tail)))")
             let behind = r.seconds.filter { $0.t > 18 }.compactMap(\.s.behindMs)
             check(!behind.isEmpty && behind.allSatisfy { $0 > 0 && $0 < 100 }, "…the sound still trails the picture a little (\(behind.prefix(3)))")
-            // The console's "audio: jump …" lines (§7.8): each jump once, with its size and cause.
+            // The console's "audio: jump …" lines: each jump once, with its size and cause.
             let reported = r.jumpsMade.map { "\(ms($0.by)) (\($0.cause.rawValue))" }
             check(r.jumpsMade.count == r.jumps(between: 11, 16), "…each jump reported once: \(reported)")
             if by > 0 {
@@ -886,7 +861,7 @@ struct AudioPlayoutScenarioTests {
     }
 
     // 75 ms faster, both carrying the stream for a moment.
-    @Test("The move home as it happens (PR #39): a hand-over, away on the old connection and home on the new one,")
+    @Test("The move home as it happens: a hand-over, away on the old connection and home on the new one,")
     func scenario799() {
         var w = World()
         w.seconds = 30
@@ -1160,7 +1135,7 @@ struct AudioPlayoutScenarioTests {
 
     @Test("A session reset: a reconnect starts afresh.")
     func scenario1066() {
-        var m = AudioPlayout(pictureLead: .arrival)
+        var m = AudioPlayout()
         _ = m.format(epoch: 5, framesPerPacket: 480, primingFrames: 240, cookie: Data([1]))
         _ = m.packet(epoch: 5, seq: 0, stamp: 0.99, segmentStart: true, now: 1)
         _ = m.reset(.session)
@@ -1168,7 +1143,7 @@ struct AudioPlayoutScenarioTests {
         check(m.format(epoch: 5, framesPerPacket: 480, primingFrames: 240, cookie: Data([1])), "…so the same epoch's format is a new decoder")
         let p = m.packet(epoch: 5, seq: 0, stamp: 0.99, segmentStart: true, now: 1.5)
         check(p.decode && p.id != nil, "…and a packet it saw before is no duplicate now")
-        var d = AudioPlayout(pictureLead: .arrival)
+        var d = AudioPlayout()
         _ = d.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         _ = d.packet(epoch: 1, seq: 0, stamp: 0.99, segmentStart: true, now: 1)
         for k in 1...300 { _ = d.packet(epoch: 1, seq: UInt32(k), stamp: Double(k) * 0.01 + 0.99, segmentStart: false, now: 1 + Double(k) * 0.01) }
@@ -1176,7 +1151,7 @@ struct AudioPlayoutScenarioTests {
         check(old.decode, "a seq older than the last 256 is no longer a duplicate")
         let recent = d.packet(epoch: 1, seq: 299, stamp: 3.98, segmentStart: false, now: 5)
         check(!recent.decode, "one among them is")
-        var wrap = AudioPlayout(pictureLead: .arrival)
+        var wrap = AudioPlayout()
         _ = wrap.format(epoch: 65535, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         let a = wrap.packet(epoch: 65535, seq: UInt32.max, stamp: 0.99, segmentStart: true, now: 1)
         let b = wrap.packet(epoch: 65535, seq: 0, stamp: 1.0, segmentStart: false, now: 1.01)
@@ -1187,7 +1162,7 @@ struct AudioPlayoutScenarioTests {
 
     @Test("Muted: each packet still counts for the floor, and nothing is decoded.")
     func scenario1093() {
-        var m = AudioPlayout(pictureLead: .arrival)
+        var m = AudioPlayout()
         _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
         m.mute(true)
         let p = m.packet(epoch: 1, seq: 0, stamp: 0.99, segmentStart: true, now: 1)
@@ -1198,8 +1173,8 @@ struct AudioPlayoutScenarioTests {
 
 // MARK: - 5,000 random runs
 
-/// Random world `k` of one fixed sequence (`RNG(20260927)`), drawn as Sill's loop draws them, and whether
-/// it is a steady link (no event, little jitter, no join, no late picture).
+/// Random world `k` of one fixed sequence (`RNG(20260927)`), and whether it is a steady link (no event, little
+/// jitter, no join, no late picture).
 private func randomWorld(_ k: Int, _ rng: inout RNG) -> (world: World, seed: UInt64, steady: Bool) {
     var w = World()
     w.label = "random \(k)"
@@ -1211,7 +1186,6 @@ private func randomWorld(_ k: Int, _ rng: inout RNG) -> (world: World, seed: UIn
     w.hostDrift = rng.range(-200e-6, 200e-6)
     w.outDrift = rng.range(-200e-6, 200e-6)
     w.videoFPS = rng.chance(0.2) ? 0 : (rng.chance(0.3) ? 120 : 60)
-    w.streamFPS = w.videoFPS == 120 ? 120 : 60
     w.refresh = rng.chance(0.5) ? 1.0 / 60 : 1.0 / 120
     w.readingJitter = rng.chance(0.3) ? rng.range(0, 0.0005) : 0
     w.engineStart = rng.chance(0.3) ? rng.range(0, 0.2) : 0
@@ -1254,7 +1228,7 @@ private func randomWorld(_ k: Int, _ rng: inout RNG) -> (world: World, seed: UIn
 
 @Suite("Playout: random runs")
 struct AudioPlayoutRandomTests {
-    /// Sill's 5,000 runs, in 10 chunks of one sequence that run in parallel.
+    /// In 10 chunks of one sequence that run in parallel.
     static let total = 5_000
     static let chunks = 10
 
@@ -1286,69 +1260,22 @@ struct AudioPlayoutRandomTests {
     }
 }
 
-// MARK: - The picture's lead (darko-display)
+// MARK: - The presented picture
 
-@Suite("Playout: the picture's lead")
-struct AudioPlayoutLeadTests {
-    @Test("the leads, and the default")
-    func leads() {
-        check(AudioPlayout.PictureLead.presented == AudioPlayout.PictureLead(refreshes: 0.5, extra: 0), "presented: half a refresh")
-        check(AudioPlayout.PictureLead.arrival == AudioPlayout.PictureLead(refreshes: 1.5, extra: 0.004), "arrival: Sill's 1.5 refreshes and 4 ms")
-        check(AudioPlayout.init().pictureLead == .presented, "the default is presented (Glass Act's presented times)")
-    }
-
-    @Test("the picture's lag by hand, for each lead")
-    func lagByHand() {
-        func lag(_ lead: AudioPlayout.PictureLead, refresh: Double) -> Double {
-            var pic = AudioPlayout(pictureLead: lead)
-            _ = pic.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-            pic.latency(output: 0.010, io: 0.005, refresh: refresh, streamFPS: 1 / refresh)
-            _ = pic.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)       // floor 20 ms
-            for (k, raw) in [0.030, 0.010, 0.050, 0.012, 0.040].enumerated() {
-                let a = 10.0 + Double(k) * 0.1
-                pic.frame(stamp: a - raw, arrival: a)
-            }
-            return pic.pictureLag(now: 10.5) ?? .nan
+@Suite("Playout: the picture's lag")
+struct AudioPlayoutLagTests {
+    @Test("the lag by hand: the median, half a refresh past when it was presented", arguments: [1.0 / 60, 1.0 / 120])
+    func lagByHand(refresh: Double) {
+        var pic = AudioPlayout()
+        _ = pic.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
+        pic.latency(output: 0.010, io: 0.005, refresh: refresh)
+        _ = pic.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)       // floor 20 ms
+        for (k, raw) in [0.030, 0.010, 0.050, 0.012, 0.040].enumerated() {
+            let a = 10.0 + Double(k) * 0.1
+            pic.frame(stamp: a - raw, arrival: a)
         }
-        let presented = lag(.presented, refresh: 1.0 / 60)
-        check(abs(presented - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "presented: median 30 − floor 20 + half a refresh 8.3 = \(ms(presented))")
-        let fast = lag(.presented, refresh: 1.0 / 120)
-        check(abs(fast - (0.030 - 0.020 + 0.5 / 120)) < 1e-9, "presented at 120 Hz: + 4.2 ms = \(ms(fast))")
-        let arrival = lag(.arrival, refresh: 1.0 / 60)
-        check(abs(arrival - (0.030 - 0.020 + 1.5 / 60 + 0.004)) < 1e-9, "arrival: + 25 + 4 = \(ms(arrival))")
-        let custom = lag(AudioPlayout.PictureLead(refreshes: 1, extra: 0.001), refresh: 1.0 / 60)
-        check(abs(custom - (0.030 - 0.020 + 1.0 / 60 + 0.001)) < 1e-9, "a lead of one refresh and 1 ms = \(ms(custom))")
-        // The lead is a setting of a live model: changing it moves the lag at once, nothing reset.
-        var live = AudioPlayout.init()   // the default lead, presented
-        _ = live.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-        live.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
-        _ = live.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)
-        for k in 0..<AudioPlayout.pictureMinFrames { let a = 10.0 + Double(k) * 0.01; live.frame(stamp: a - 0.030, arrival: a) }
-        let before = live.pictureLag(now: 10.1) ?? .nan
-        live.pictureLead = .arrival
-        let after = live.pictureLag(now: 10.1) ?? .nan
-        check(abs((after - before) - (1.0 / 60 + 0.004)) < 1e-9 && live.floor != nil, "the lead changed: the lag moves by the difference (\(ms(after - before)))")
-    }
-
-    @Test("frames timed when presented, with the presented lead, are frames timed at arrival with Sill's")
-    func sameGlass() {
-        // A frame presented 4 ms + one refresh after it arrives, plus half a refresh of scan-out, is on glass
-        // when Sill's arrival lead says (1.5 refreshes + 4 ms): the two models see the same picture.
-        for transit in [0.004, 1.0] {
-            var a = World()
-            a.seconds = 12
-            a.videoTransit = { _ in transit }
-            var p = a
-            p.pictureLead = .presented
-            p.videoPresent = 0.004 + 1.0 / 60
-            let ra = simulate(a), rp = simulate(p)
-            noViolations(ra, "frames at arrival, \(ms(transit)) late")
-            noViolations(rp, "frames presented, \(ms(transit)) late")
-            let lags = zip(ra.seconds, rp.seconds).filter { $0.0.t > 3 }.map { (($0.0.s.lag ?? .nan), ($0.1.s.lag ?? .nan)) }
-            check(!lags.isEmpty && lags.allSatisfy { abs($0.0 - $0.1) < 1e-6 }, "the picture's lag the same either way (\(lags.prefix(2).map { "\(ms($0.0)) / \(ms($0.1))" }))")
-            let delays = zip(ra.seconds, rp.seconds).filter { $0.0.t > 3 }.map { abs($0.0.s.delay - $0.1.s.delay) }
-            check(delays.allSatisfy { $0 < 1e-6 }, "…and so the delay (\(ms(delays.max() ?? 1)) apart at most)")
-        }
+        let lag = pic.pictureLag(now: 10.5) ?? .nan
+        check(abs(lag - (0.030 - 0.020 + 0.5 * refresh)) < 1e-9, "median 30 − floor 20 + half a refresh = \(ms(lag))")
     }
 
     @Test("presented frames on the simulated clock: the invariants, nothing late, the sound behind the picture")
@@ -1356,8 +1283,7 @@ struct AudioPlayoutLeadTests {
         for (fps, refresh) in [(60.0, 1.0 / 60), (120.0, 1.0 / 120)] {
             var w = World()
             w.seconds = 20
-            w.pictureLead = .presented
-            w.streamFPS = fps; w.videoFPS = fps; w.refresh = refresh
+            w.videoFPS = fps; w.refresh = refresh
             w.videoPresent = 0.004 + refresh   // decoded, then up to a refresh to the next vsync
             w.transit = { t in 0.003 + 0.0005 * sin(t * 7.3) }
             let r = simulate(w)
@@ -1368,7 +1294,6 @@ struct AudioPlayoutLeadTests {
         }
         // A picture a second late: the guard decides, and the sound stays a frame behind the presented picture.
         var w = World()
-        w.pictureLead = .presented
         w.videoPresent = 0.004 + 1.0 / 60
         w.videoTransit = { _ in 1.0 }
         let r = simulate(w)
@@ -1380,102 +1305,7 @@ struct AudioPlayoutLeadTests {
     }
 }
 
-// MARK: - One presented picture, one frame (darko-display)
-
-@Suite("Playout: a presented picture is one frame, however many tiles it repainted")
-struct AudioPlayoutPresentedPictureTests {
-    /// A model at home, as a Viewer has it 10 s in: the presented lead, 480-frame packets, a 5 ms IO buffer, no
-    /// output latency, and a floor of 20 ms. Its need is the cover's start 40 + a packet 10 + IO 5 + 2 = 57 ms.
-    private static func model() -> AudioPlayout {
-        var m = AudioPlayout()
-        _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-        m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
-        _ = m.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)
-        return m
-    }
-
-    /// What `AudioOutput.picturePresented` does with Glass Act's report of one flip.
-    private static func present(_ m: inout AudioPlayout, captureTimestampsUS: [UInt64], presentedUS: UInt64) {
-        guard let f = AudioPlayout.presentedFrame(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS)
-        else { return }
-        m.frame(stamp: f.stamp, arrival: f.arrival)
-    }
-
-    /// 60 ordinary pictures (presented 30 ms after their capture, one tile each), then one slow repaint: 240 tiles
-    /// of one capture, presented 180 ms after it.
-    private static func feed(_ m: inout AudioPlayout, slowRepaintStamps: [UInt64]) {
-        for k in 0..<60 {
-            let presented = UInt64(10_000_000 + k * 16_667)
-            present(&m, captureTimestampsUS: [presented - 30_000], presentedUS: presented)
-        }
-        present(&m, captureTimestampsUS: slowRepaintStamps, presentedUS: 11_000_000)
-    }
-
-    @Test("Astra #5: a 240-tile repaint counts as one picture: the delay stays at the need (57 ms), not 185 ms")
-    func repaintOfManyTiles() {
-        let now = 11.0
-        let slow = [UInt64](repeating: 11_000_000 - 180_000, count: 240)
-
-        var tiles = Self.model()
-        Self.feed(&tiles, slowRepaintStamps: slow)
-        var once = Self.model()
-        Self.feed(&once, slowRepaintStamps: [11_000_000 - 180_000])
-        let delay = tiles.delay(now: now, lag: tiles.pictureLag(now: now))
-        let delayOnce = once.delay(now: now, lag: once.pictureLag(now: now))
-        check(abs(delay - delayOnce) < 1e-12, "240 tiles = the repaint reported once: \(ms(delay)) vs \(ms(delayOnce))")
-        check(abs(delay - 0.057) < 1e-9, "the need decides: 40 + 10 + 5 + 2 = 57 ms (\(ms(delay)))")
-        let lag = tiles.pictureLag(now: now) ?? .nan
-        check(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "the picture's lag is the ordinary pictures' median (\(ms(lag)))")
-
-        // Each tile counted as a picture (what AudioOutput did): 240 of 300 frames outvote the rest.
-        var perTile = Self.model()
-        for k in 0..<60 {
-            let presented = UInt64(10_000_000 + k * 16_667)
-            perTile.frame(stamp: Double(presented - 30_000) / 1_000_000, arrival: Double(presented) / 1_000_000)
-        }
-        for us in slow { perTile.frame(stamp: Double(us) / 1_000_000, arrival: 11.0) }
-        let jumped = perTile.delay(now: now, lag: perTile.pictureLag(now: now))
-        check(abs(jumped - (0.180 - 0.020 + 0.5 / 60 + 1.0 / 60)) < 1e-9 && abs(jumped - 0.185) < 1e-3,
-              "per tile, the delay would jump to the repaint's lag + a frame: \(ms(jumped))")
-    }
-
-    @Test("a picture's stamp: the newest of its tiles, none for no stamp")
-    func pictureStamp() {
-        let f = AudioPlayout.presentedFrame(captureTimestampsUS: [10_900_000, 10_970_000, 0, 10_950_000],
-                                            presentedUS: 11_000_000)
-        check(f.map { abs($0.stamp - 10.970) < 1e-12 && abs($0.arrival - 11.0) < 1e-12 } == true,
-              "the newest capture (a late repair tile in the same flip adds nothing)")
-        check(AudioPlayout.presentedFrame(captureTimestampsUS: [], presentedUS: 11_000_000) == nil, "no tiles: no frame")
-        check(AudioPlayout.presentedFrame(captureTimestampsUS: [0, 0], presentedUS: 11_000_000) == nil, "no stamps: no frame")
-
-        // A flip of mixed captures is one frame at the newest: the window holds one more frame, at 30 ms.
-        var m = Self.model()
-        Self.feed(&m, slowRepaintStamps: [11_000_000 - 30_000] + [UInt64](repeating: 11_000_000 - 400_000, count: 200))
-        let lag = m.pictureLag(now: 11.0) ?? .nan
-        check(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "late tiles in the flip leave the lag alone (\(ms(lag)))")
-    }
-}
-
-// MARK: - The Host's silence suppression (darko-display)
-
-private func fingerprint(_ r: Run) -> UInt64 {
-    var h: UInt64 = 0xcbf2_9ce4_8422_2325
-    func mix(_ v: UInt64) { h = (h ^ v) &* 0x100_0000_01b3 }
-    func d(_ x: Double) { mix(x.bitPattern) }
-    for p in r.played {
-        mix(UInt64(p.id)); mix(p.part == .tail ? 1 : 0); mix(p.first ? 1 : 0); mix(UInt64(p.seq)); mix(UInt64(p.epoch))
-        d(p.start); mix(UInt64(bitPattern: Int64(p.frames))); d(p.stamp); d(p.scheduledAt); mix(p.fadeIn ? 1 : 0); mix(p.fadeOut ? 1 : 0)
-        mix(UInt64(bitPattern: Int64(p.change))); d(p.decision.due); d(p.decision.ear); d(p.decision.picture)
-    }
-    for id in r.discarded.sorted() { mix(UInt64(id)) }
-    for (t, s) in r.seconds {
-        d(t); mix(UInt64(bitPattern: Int64(s.behindMs ?? -999))); mix(UInt64(s.placed)); mix(UInt64(s.late)); mix(UInt64(s.jumps))
-        mix(UInt64(s.joins)); mix(UInt64(s.jumpDrops)); mix(UInt64(s.framesAdded)); mix(UInt64(s.framesDropped))
-        d(s.need); d(s.cover); d(s.delay); d(s.lag ?? -1); d(s.error ?? -1)
-    }
-    for j in r.jumpsMade { d(j.t); d(j.by) }
-    return h
-}
+// MARK: - The Host's silence suppression
 
 /// A link `base` long with a fixed pseudo-random excess of up to `jitter` for each millisecond of sending
 /// time (`seed`), and a burst every `burstEvery` seconds that holds what is sent in it back to its end
@@ -1584,52 +1414,47 @@ struct AudioPlayoutSilenceTests {
         }
     }
 
-    @Test("Rule 2's hold: after 15 s silences the sound comes back with the cover the continuous stream had: no gap where the keepalives alone made one", arguments: Link.allCases)
+    @Test("Rule 2's hold: after 15 s silences the sound comes back with the cover the continuous stream had: no gap", arguments: Link.allCases)
     func holdAfterSilences(link: Link) {
         let spans = silences(first: 8, silence: 15, sound: 5, seconds: 200)
-        var gaps = (continuous: 0, before: 0, held: 0), resumes = 0, need = (continuous: 0.0, held: 0.0), needs = 0
+        var gaps = (continuous: 0, held: 0), resumes = 0, need = (continuous: 0.0, held: 0.0), needs = 0
         var clean = true
         for seed in 1...3 as ClosedRange<UInt64> {
-            for (dtx, hold) in [(false, true), (true, false), (true, true)] {
+            for dtx in [false, true] {
                 var w = link.world(seed: seed)
                 if dtx { w.dtx = spans }
-                w.holdsCover = hold
                 let r = simulate(w, seed: seed)
-                noViolations(r, "\(link.rawValue), seed \(seed)\(dtx ? (hold ? ", suppressed" : ", suppressed, no hold") : ", continuous")")
+                noViolations(r, "\(link.rawValue), seed \(seed), \(dtx ? "suppressed" : "continuous")")
                 // A continuous run's "resumes" are the same moments.
                 if !dtx { r.resumes = spans.map { (nil, 0, 1, $0.to) } }
                 let a = afterResumes(r)
                 let g = a.gaps.reduce(0, +)
                 let n = r.resumes.reduce(0.0) { sum, res in sum + r.seconds.filter { $0.t > res.at && $0.t <= res.at + 3 }.reduce(0) { $0 + $1.s.need } }
-                switch (dtx, hold) {
-                case (false, _): gaps.continuous += g; need.continuous += n
-                case (true, false): gaps.before += g
-                case (true, true):
+                if dtx {
                     gaps.held += g; need.held += n; resumes += r.resumes.count
                     needs += r.resumes.count * 3
                     if a.steps + a.jumps + a.late > 0 { clean = false }
+                } else {
+                    gaps.continuous += g; need.continuous += n
                 }
             }
         }
-        let perResume = { (g: Int) in String(format: "%.2f", Double(g) / Double(max(1, resumes))) }
         let extra = (need.held - need.continuous) / Double(max(1, needs))
-        print("Rule 2's hold, \(link.rawValue), 15 s silences: gaps a resume \(perResume(gaps.before)) before, \(perResume(gaps.held)) held, \(perResume(gaps.continuous)) continuous (\(resumes) resumes); need after a resume \(String(format: "%+.1f", extra * 1000)) ms against the continuous stream's")
         let allowed = link == .jitterAway ? 1 : 0     // jitter that wide: the sound before the first silence showed less of it
-        check(gaps.held <= allowed && gaps.held < gaps.before && clean,
-              "\(link.rawValue): \(gaps.held) gaps after \(resumes) resumes held (\(gaps.before) before, \(gaps.continuous) continuous), no step, no jump, nothing late")
+        check(gaps.held <= allowed && clean,
+              "\(link.rawValue): \(gaps.held) gaps after \(resumes) resumes (\(gaps.continuous) continuous), no step, no jump, nothing late")
         // The window it holds has the pre-rolls in it, each sent a block (10 ms) late with its sound.
         check(extra < 480 / rate + 0.002, "…the need at most a block over the continuous stream's (\(String(format: "%+.1f", extra * 1000)) ms)")
     }
 
-    @Test("Rule 2's hold by hand: keepalives keep the sound's largest, which goes 10 s after the sound is back; a pause (every Host before suppression) holds nothing")
+    @Test("Rule 2's hold by hand: keepalives keep the sound's largest, which goes 10 s after the sound is back; a pause with no keepalives holds nothing")
     func holdByHand() {
         // Sound from 0 to 5 s (3 ms after its stamp, one packet at 3 s 83 ms), then keepalives a second apart
         // (or nothing: a pause), then from 25 s sound again (a pre-roll and its sound, or the sound's first).
-        func run(hold: Bool, keepalives: Bool) -> [Double] {
-            var m = AudioPlayout(pictureLead: .arrival)
-            m.holdsCover = hold
+        func run(keepalives: Bool) -> [Double] {
+            var m = AudioPlayout()
             _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-            m.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+            m.latency(output: 0.010, io: 0.005, refresh: 1.0 / 60)
             var packets: [(stamp: Double, start: Bool, raw: Double)] = []
             for k in 0..<500 { packets.append((Double(k) * 0.01, k == 0, k == 300 ? 0.083 : 0.003)) }
             if keepalives { for t in 6...24 { packets.append((Double(t), true, 0.003)) } }
@@ -1645,40 +1470,15 @@ struct AudioPlayoutSilenceTests {
             for t in probes { covers.append(m.cover(now: t)) }
             return covers
         }
-        let held = run(hold: true, keepalives: true), before = run(hold: false, keepalives: true)
+        let held = run(keepalives: true)
         check(zip(held, [0.080, 0.080, 0.080, 0.020]).allSatisfy { near($0, $1, 1e-9) },
               "keepalives: the cover 80 ms in the sound, held through 20 s of keepalives and 10 s past the sound's return, then the window's 20 ms (\(held.map(ms)))")
-        check(zip(before, [0.080, 0.020, 0.020, 0.020]).allSatisfy { near($0, $1, 1e-9) },
-              "…without the hold, the window had only the keepalives by the sound's return (\(before.map(ms)))")
-        let pause = run(hold: true, keepalives: false), pauseBefore = run(hold: false, keepalives: false)
-        check(pause == pauseBefore, "a pause, no keepalives: the same covers with the hold as without (\(pause.map(ms)))")
+        let pause = run(keepalives: false)
+        check(zip(pause, [0.080, 0.080, 0.020, 0.020]).allSatisfy { near($0, $1, 1e-9) },
+              "a pause, no keepalives: the window's last value until the sound is back, then the window's (\(pause.map(ms)))")
     }
 
-    @Test("Every Host before suppression is played as before: random worlds and pauses, the hold on and off, decision for decision", arguments: 0..<4)
-    func continuousUnchanged(chunk: Int) {
-        var rng = RNG(20260927)
-        var worlds: [(World, UInt64)] = []
-        for k in 0..<((chunk + 1) * 125) {
-            let (w, seed, _) = randomWorld(k, &rng)
-            if k >= chunk * 125 { worlds.append((w, seed)) }
-        }
-        // And a Host that pauses often, for 0.5 to 2 s: each pause's next packet a segment apart, but never two.
-        var paused = World()
-        paused.seconds = 40
-        paused.pauses = (1...12).map { (at: Double($0) * 3 + Double(chunk) * 0.1, pause: 0.5 + Double(($0 + chunk) % 4) * 0.5) }
-        worlds.append((paused, 7))
-        var differ: [String] = []
-        for (w, seed) in worlds {
-            var on = w, off = w
-            on.holdsCover = true
-            off.holdsCover = false
-            if fingerprint(simulate(on, seed: seed)) != fingerprint(simulate(off, seed: seed)) { differ.append(w.label.isEmpty ? "pauses" : w.label) }
-        }
-        check(differ.isEmpty, "\(worlds.count) worlds, every packet's placement, every second's numbers and every jump the same with the hold as without: \(differ.prefix(5))")
-    }
-
-    /// The random runs' worlds, each with the Mac's sound silent for one or two spans (a fixed sequence of
-    /// its own, so Sill's worlds are drawn as before).
+    /// The random runs' worlds, each with the Mac's sound silent for a few spans (a fixed sequence of its own).
     @Test("1,000 random runs with silences suppressed, against the invariants", arguments: 0..<4)
     func randomRuns(chunk: Int) {
         let per = 250

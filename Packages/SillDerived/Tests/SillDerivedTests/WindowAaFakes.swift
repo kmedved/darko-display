@@ -9,6 +9,7 @@
 
 #if os(macOS)
 import CoreGraphics
+import DarkoCore
 import Foundation
 import SillWindowResize
 
@@ -262,9 +263,8 @@ final class FakeStageProvider: StageDisplayProviding {
     func removeStageDisplay(_ display: any StageDisplay) {
         guard let gone = mac.displays.removeValue(forKey: display.displayID) else { return }
         removed.append(display.displayID)
-        // The window server moves a window it still lists on a display that goes to the main display, and
-        // an app that filled its screen fills the main one (Sill's Chrome, 2026-11-12); its own late
-        // commit is lost.
+        // The window server moves a window it still lists on a display that goes to the main display; the app's
+        // own late commit is lost.
         for id in mac.wins.keys.sorted() {
             guard let listed = mac.listedWindow(id), listed.bounds.intersects(gone.bounds) else { continue }
             mac.wins[id]?.frame = dumpFrame ?? CGRect(origin: CGPoint(x: 0, y: 25), size: listed.bounds.size)
@@ -279,5 +279,47 @@ final class FakeStageProvider: StageDisplayProviding {
 func temporaryLedger(clock: @escaping () -> Date = { Date(timeIntervalSince1970: 1_800_000_000) }) -> WindowLedgerStore {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("darko-window-ledger-\(UUID().uuidString)", isDirectory: true)
     return WindowLedgerStore(url: dir.appendingPathComponent("Host", isDirectory: true).appendingPathComponent(WindowLedgerStore.fileName), now: clock)
+}
+
+/// Window 7 as the person has it.
+let home = R(100, 100, 1200, 800)
+
+/// A Mac with window 7 at `home`, shared by Glass Act; no stage.
+@MainActor
+func shared(store: WindowLedgerStore = temporaryLedger(), _ configure: (FakeMac) -> Void = { _ in })
+    async -> (FakeMac, WindowAaResizer<FakeMac>) {
+    let mac = FakeMac()
+    mac.add(7, home)
+    configure(mac)
+    let resizer = WindowAaResizer(system: mac, store: store)
+    await resizer.captureTargetChanged(windowID: 7)
+    return (mac, resizer)
+}
+
+/// The same with a stage to put it on.
+@MainActor
+func staging(store: WindowLedgerStore = temporaryLedger(), preferStage: Bool = true,
+             _ configure: (FakeMac, FakeStageProvider) -> Void = { _, _ in })
+    async -> (FakeMac, FakeStageProvider, WindowAaResizer<FakeMac>) {
+    let mac = FakeMac()
+    mac.add(7, home)
+    let provider = FakeStageProvider(mac: mac)
+    configure(mac, provider)
+    let resizer = WindowAaResizer(system: mac, store: store, stageProvider: provider, preferStage: preferStage)
+    await resizer.captureTargetChanged(windowID: 7)
+    return (mac, provider, resizer)
+}
+
+func aa(_ aa: UInt16, _ w: UInt16 = 1200, _ h: UInt16 = 750, seq: UInt16 = 1, window: CGWindowID = 7) -> DarkoWindowAaSet {
+    DarkoWindowAaSet(seq: seq, windowID: window, enabled: true, aaX100: aa, paneWidth: w, paneHeight: h)
+}
+
+func off(_ window: CGWindowID = 7, seq: UInt16 = 2) -> DarkoWindowAaSet {
+    DarkoWindowAaSet(seq: seq, windowID: window, enabled: false, aaX100: 100, paneWidth: 1200, paneHeight: 750)
+}
+
+extension DarkoWindowAaState {
+    var staged: Bool { flags.contains(.staged) }
+    var restorePending: Bool { flags.contains(.restorePending) }
 }
 #endif

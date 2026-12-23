@@ -1,12 +1,7 @@
 // Adapted from Duo Desktop app/DuoDesktop/OuterScreen.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes: only `OuterSessionView`'s chrome, `OuterStrip` and `OuterGlassButton` (plus a keyboard
-// guide reader like the one it uses), backed by `DuoDerived.CoverWindow` / `CoverStripLayout` /
-// `CoverStripMetrics` / `CoverMode` (Packages/DarkoKit). The picture is the caller's view (the session's canvas with
-// `PresentationMode.coverDialog`), and what Duo's view computed in place (the display, the touchable area, the
-// keyboard's top, the strip's side) is handed to it and to `geometryChanged` as a `CoverGeometry`, so the session's
-// presentation model does the `CoverWindow` dialog-spot math (G17-safe) and never this view. Mode and keyboard are the
-// caller's bindings; "Macs" is "Hosts"; identifiers `darko.coverStrip`, `darko.cover.*`. Duo's held-picture overlay,
-// unlock banner, Mac list sheet and hidden typing field stay with the session (they need GlassActSession).
+// darko-display changes: only the chrome (`OuterSessionView`'s, `OuterStrip`, `OuterGlassButton`), over DuoDerived's
+// strip layout. The picture is the caller's view, and what the chrome measures goes to `geometryChanged`, so the
+// session's presentation model does the dialog-spot math, never this view.
 import DuoDerived
 import SwiftUI
 import UIKit
@@ -22,16 +17,13 @@ struct CoverGeometry: Equatable, Sendable {
     var keyboardTop: CGFloat?
     /// The strip's side: the right upright, the left sideways (whichever side has the larger inset).
     var stripOnRight: Bool
-    /// The screen's scale (device pixels per point), for whole-pixel picture frames.
-    var screenScale: CGFloat
 
-    static let zero = CoverGeometry(display: .zero, touchable: .zero, keyboardTop: nil, stripOnRight: true,
-                                    screenScale: 1)
+    static let zero = CoverGeometry(display: .zero, touchable: .zero, keyboardTop: nil, stripOnRight: true)
 }
 
 /// iPhone Duo folded: the Mac's picture fills the whole cover display, one Mac point per phone point (the caller
 /// draws it); the strip under the time and Wi-Fi holds the view's two choices (Vertical, Free), the keyboard and the
-/// host list. The session is kept and the geometry frozen meanwhile (UI blueprint §8): this view never asks the Mac for
+/// host list. The session is kept and the geometry frozen meanwhile: this view never asks the Mac for
 /// a new size.
 struct CoverSessionView<Picture: View>: View {
     @Binding var mode: CoverMode
@@ -56,7 +48,6 @@ struct CoverSessionView<Picture: View>: View {
     @State private var occlusion: [CGRect] = []
     @GestureState private var stripTouched = false
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.displayScale) private var displayScale
 
     init(mode: Binding<CoverMode>, typing: Binding<Bool>, onHome: @escaping () -> Void = {},
          showHosts: @escaping () -> Void, geometryChanged: @escaping (CoverGeometry) -> Void = { _ in },
@@ -76,21 +67,19 @@ struct CoverSessionView<Picture: View>: View {
     }
 
     /// The geometry from a safe-area reader's size and insets.
-    static func geometry(size: CGSize, insets: EdgeInsets, keyboardTop: CGFloat?, typing: Bool,
-                         screenScale: CGFloat) -> CoverGeometry {
+    static func geometry(size: CGSize, insets: EdgeInsets, keyboardTop: CGFloat?,
+                         typing: Bool) -> CoverGeometry {
         CoverGeometry(display: CGSize(width: size.width + insets.leading + insets.trailing,
                                       height: size.height + insets.top + insets.bottom),
                       touchable: CGRect(x: insets.leading, y: insets.top, width: size.width, height: size.height),
                       keyboardTop: typing ? keyboardTop : nil,
-                      stripOnRight: insets.trailing >= insets.leading,
-                      screenScale: max(1, screenScale))
+                      stripOnRight: insets.trailing >= insets.leading)
     }
 
     var body: some View {
         GeometryReader { proxy in
             let insets = proxy.safeAreaInsets
-            let g = Self.geometry(size: proxy.size, insets: insets, keyboardTop: keyboardTop, typing: typing,
-                                  screenScale: displayScale)
+            let g = Self.geometry(size: proxy.size, insets: insets, keyboardTop: keyboardTop, typing: typing)
             picture(g)
                 .background(Color.black)
                 // The picture spans the whole display, edge to edge, the strip and the bottom inset included.

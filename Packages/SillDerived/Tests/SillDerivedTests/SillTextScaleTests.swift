@@ -99,30 +99,12 @@ struct TextScaleLabelTests {
 
 @Suite("Aa gating")
 struct TextScaleGatingTests {
-    @Test("Off is not offered on the virtual display, where no scale is 1×")
-    func offersOff() {
-        #expect(!TextScale.offersOff(virtualDisplay: true))
-        #expect(TextScale.offersOff(virtualDisplay: false))
-        #expect(TextScale.offersOff(virtualDisplay: nil))      // before the Mac says
-    }
-
-    @Test("while a window streams, where it streams decides")
-    func offersOffForAWindow() {
-        // Virtual Display on, but the window streams in place: Off is back.
-        #expect(TextScale.offersOff(virtualDisplay: true, streamingWindow: true, onVirtualDisplay: false))
-        // Staged on the virtual display after the setting went off: still 1×.
-        #expect(!TextScale.offersOff(virtualDisplay: false, streamingWindow: true, onVirtualDisplay: true))
-        // The Mac has not said where: the setting decides.
-        #expect(!TextScale.offersOff(virtualDisplay: true, streamingWindow: true, onVirtualDisplay: nil))
-        // Nothing or the Desktop streams: the running stream's word counts for nothing.
-        #expect(!TextScale.offersOff(virtualDisplay: true, streamingWindow: false, onVirtualDisplay: false))
-    }
-
-    @Test("Aa can be used only while what streams is sized by it")
-    func selectable() {
-        #expect(TextScale.selectable(sized: true))
-        #expect(!TextScale.selectable(sized: false))
-        #expect(TextScale.unavailableHint == "Available for a window.")
+    @Test("Off is offered but on the virtual display: where the window streams, else the setting", arguments: [
+        (true, true, false), (true, false, false), (false, true, true), (false, false, true),
+        (nil, true, false), (nil, false, true), (nil, nil, true),
+    ] as [(Bool?, Bool?, Bool)])
+    func offersOff(staged: Bool?, stageEnabled: Bool?, offered: Bool) {
+        #expect(TextScale.offersOff(staged: staged, stageEnabled: stageEnabled) == offered)
     }
 
     @Test("a release sets the scale only when Aa can be used and the value moved")

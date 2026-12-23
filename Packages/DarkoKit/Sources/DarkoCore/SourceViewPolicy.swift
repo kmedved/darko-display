@@ -1,4 +1,4 @@
-// Source × View (UI blueprint §7, §9, §10). Source decides what is asked of the Host over the wire (geometry,
+// Source × View. Source decides what is asked of the Host over the wire (geometry,
 // display, window); View is purely local. `GeometryPolicy` is the only producer of `setRequestedGeometry` /
 // `requestResize` arguments.
 import CoreGraphics
@@ -56,12 +56,12 @@ public enum ViewMode: String, Sendable, Codable, CaseIterable {
 /// The resolved presentation. Derived from View and layout; never persisted.
 public enum PresentationMode: Equatable, Sendable {
     case fit(zoom: CGFloat, pan: CGPoint)
-    /// Zoomed on the pointer (`PictureFit.centredZoom`).
+    /// Zoomed on the pointer.
     case follow(zoom: CGFloat)
     /// The Duo cover: one Mac point per phone point, opened at the dialog spot.
     case coverDialog(origin: CGPoint, vertical: Bool)
 
-    /// Follow Pointer's zoom: half the Mac screen's width and height in the frame (Duo's `PictureFit.centredZoom`).
+    /// Follow Pointer's zoom: half the Mac screen's width and height in the frame.
     public static let followZoom: CGFloat = 2
 
     /// The presentation a View gets in a layout. The cover ignores View: it always opens on the dialog spot.
@@ -78,7 +78,6 @@ public enum PresentationMode: Equatable, Sendable {
 public struct GeometryRequest: Equatable, Sendable, Hashable {
     /// Glass Act's `GeometryMode` values (HELLO_OK geoMode), without a GlassActWire import.
     public enum Mode {
-        public static let none: UInt8 = 0
         public static let clientResolution: UInt8 = 1
         public static let scale: UInt8 = 2
         public static let native: UInt8 = 3
@@ -89,13 +88,6 @@ public struct GeometryRequest: Equatable, Sendable, Hashable {
     public var w: Int
     public var h: Int
     public var scale: Int
-
-    public init(mode: UInt8, w: Int, h: Int, scale: Int) {
-        self.mode = mode
-        self.w = w
-        self.h = h
-        self.scale = scale
-    }
 
     /// RESIZE (0x0D) carries Client Resolution, Scale and Virtual Display only; Native rides HELLO_OK alone, so a
     /// switch to Native mid-session needs a reconnect.
@@ -109,7 +101,7 @@ public struct GeometryRequest: Equatable, Sendable, Hashable {
     public static let native = GeometryRequest(mode: Mode.native, w: 1920, h: 1080, scale: 1)
 }
 
-/// The Aa stepper's values (UI blueprint §10): device points per Mac point. No "Off" detent: off is 1×.
+/// The Aa stepper's values: device points per Mac point. No "Off" detent: off is 1×.
 public enum AaScale {
     public static let detents: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5]
     public static let padDefault = 1.0
@@ -123,19 +115,13 @@ public enum AaScale {
         return detents.min(by: { abs($0 - aa) < abs($1 - aa) }) ?? 1.0
     }
 
-    /// One step up (+1) or down (−1) from `aa`, stopping at the ends.
-    public static func step(from aa: Double, by delta: Int) -> Double {
-        let i = detents.firstIndex(of: snapped(aa)) ?? 2
-        return detents[min(detents.count - 1, max(0, i + delta))]
-    }
-
     /// The default for a layout: 0.75 on the Duo's inner screen, 1 elsewhere.
     public static func defaultValue(for layout: ClientLayout) -> Double {
         layout.isDuoInner || layout.isCover ? duoInnerDefault : padDefault
     }
 }
 
-/// Which Source × View pairs are allowed, the defaults, and how one choice moves the other (UI blueprint §7.2).
+/// Which Source × View pairs are allowed, the defaults, and how one choice moves the other.
 public enum SourceViewRules {
     /// Follow Pointer on `.fitted` is not allowed: the virtual display already fits the pane.
     public static func isAllowed(source: SourceSelection, view: ViewMode) -> Bool {
@@ -169,7 +155,7 @@ public enum SourceViewRules {
         source.isFitted && hostSupportsVirtualDisplay
     }
 
-    /// Aa with per-window Aa (extras blueprint §4.6): Fit to Screen on a Host that can make a virtual display, or a
+    /// Aa with per-window Aa: Fit to Screen on a Host that can make a virtual display, or a
     /// picked window (`.window(id: some)`) on a Host whose `EXT_HELLO` has `.windowAa` and whose `WINDOW_AA_CAPS` has
     /// `.accessibility` (`hostSupportsWindowAa` is both together). A window still being picked has nothing to size.
     public static func aaEnabled(source: SourceSelection, hostSupportsVirtualDisplay: Bool,
@@ -179,7 +165,7 @@ public enum SourceViewRules {
         return false
     }
 
-    /// Trackpad edge-crossing to another of the Mac's screens (extras blueprint §3.2): only while one physical
+    /// Trackpad edge-crossing to another of the Mac's screens: only while one physical
     /// display is shown (a virtual display mirrors them all; a window has no neighbours), and never on the Duo's
     /// cover screen, whose picture is a fixed spot of the Mac's screen.
     public static func edgeCrossingAvailable(source: SourceSelection, layout: ClientLayout) -> Bool {
@@ -206,7 +192,7 @@ public enum GeometryPolicy {
     public static let virtualScale = 2
 
     /// Every geometry mode the Viewer may send. Client Resolution is never sent (it switches the physical display's
-    /// own mode). In Strict Lossless, Scale is out too (a deliberate downscale, engine blueprint §4c).
+    /// own mode). In Strict Lossless, Scale is out too (a deliberate downscale).
     public static func allowedModes(strictLossless: Bool) -> Set<UInt8> {
         strictLossless
             ? [GeometryRequest.Mode.native, GeometryRequest.Mode.virtualDisplay]

@@ -2,38 +2,24 @@
 // Duo's touch mapping is itself adapted from Glass Act Apps/iPad/CanvasView.swift at 486f115 (MIT, Copyright (c)
 // 2026 Brian Lopez).
 // darko-display changes: `@MainActor` for Swift 6; public API; the three-finger shortcuts go to a `TouchShortcutSink`
-// (the app's keyboard engine) instead of Duo's `MacKeyboardEngine`, with the shortcuts defined here. Wave 13B: scrolls
-// carry their gesture's phases (INPUT kind 8, `sendsScrollPhases`), the fingers' and the glide's each closed.
+// (the app's keyboard engine) instead of Duo's `MacKeyboardEngine`, with the shortcuts defined here; scrolls carry
+// their gesture's phases (`ScrollSender`).
 import CoreGraphics
 import DarkoCore
 import Foundation
 
 /// A Mac keyboard shortcut a touch gesture sends.
 public struct TouchShortcut: Equatable, Sendable {
-    public let id: String
-    public let title: String
     public let code: UInt16
     public let modifiers: MacModifier
     /// The key's own event flags (an arrow carries fn and numeric pad).
     public let keyFlags: UInt32
 
-    public init(id: String, title: String, code: UInt16, modifiers: MacModifier, keyFlags: UInt32 = 0) {
-        self.id = id
-        self.title = title
-        self.code = code
-        self.modifiers = modifiers
-        self.keyFlags = keyFlags
-    }
-
     /// The Mac's default Mission Control shortcuts (⌃ + arrow).
-    public static let missionControl = TouchShortcut(id: "missioncontrol", title: "Mission Control", code: 126,
-                                                     modifiers: .control, keyFlags: MacKeyFlags.arrow)
-    public static let appExpose = TouchShortcut(id: "appexpose", title: "App Exposé", code: 125,
-                                                modifiers: .control, keyFlags: MacKeyFlags.arrow)
-    public static let spaceRight = TouchShortcut(id: "spaceright", title: "Space to the right", code: 124,
-                                                 modifiers: .control, keyFlags: MacKeyFlags.arrow)
-    public static let spaceLeft = TouchShortcut(id: "spaceleft", title: "Space to the left", code: 123,
-                                                modifiers: .control, keyFlags: MacKeyFlags.arrow)
+    static let missionControl = TouchShortcut(code: 126, modifiers: .control, keyFlags: MacKeyFlags.arrow)
+    static let appExpose = TouchShortcut(code: 125, modifiers: .control, keyFlags: MacKeyFlags.arrow)
+    static let spaceRight = TouchShortcut(code: 124, modifiers: .control, keyFlags: MacKeyFlags.arrow)
+    static let spaceLeft = TouchShortcut(code: 123, modifiers: .control, keyFlags: MacKeyFlags.arrow)
 }
 
 /// Sends a shortcut with the keyboard's latched modifiers (the app's keyboard engine).
@@ -49,8 +35,7 @@ public protocol TouchShortcutSink: AnyObject {
 /// shortcuts; a swipe in from the picture's top or bottom edge = the pointer to that edge (shows a hidden menu bar or
 /// Dock). Positions are canvas pixels, from the negotiated canvas (`setCanvas`).
 @MainActor
-public final class DirectTouchEngine {
-    public let sink: any InputSink
+public final class DirectTouchEngine: ScrollSender {
     /// The pointer moved here (canvas px): drawn at once, ahead of the Host's report.
     public var onPointer: ((Int, Int) -> Void)?
     /// Held modifiers around a click (Command-click), as the trackpad's click; set by the session.
@@ -63,16 +48,12 @@ public final class DirectTouchEngine {
     public private(set) var dragging = false
     private var last: (Int, Int)?
     private var clicks = ClickCounter()
-    /// Scrolls go out with their gesture's phases (INPUT kind 8, `PhasedScroll`): the session's Host takes them
-    /// (Glass Act's `ViewerController.sendsScrollPhases`). Otherwise kind 7, and a gesture's ends send nothing.
-    public var sendsScrollPhases = false
-    private var scrollOut = ScrollOutput()
     /// Where the current scroll started (the pointer is put there, so the Mac scrolls what is under the finger).
     private var scrollAt: (Int, Int)?
     /// A touch held still long enough: where it touched. Moving then drags; lifting then is a right click.
     public private(set) var holdAt: (Int, Int)?
 
-    public init(sink: any InputSink) { self.sink = sink }
+    public override init(sink: any InputSink) { super.init(sink: sink) }
 
     /// The session's full picture width (before any shrink on a slow link): scrolls are sent in full-size pixels,
     /// so a finger moves the Mac's content the same distance whatever size is being sent.
@@ -195,49 +176,9 @@ public final class DirectTouchEngine {
         send(InputKind.move, p)
     }
 
-    /// The content moves by (dx, dy) picture pixels, following the finger. The Host posts scroll amounts as Mac
-    /// points, unscaled (kinds 7 and 8), so they are first put in full-size pixels: at half size each pixel is two.
-    public func scroll(dx: CGFloat, dy: CGFloat) { scrollBy(dx: dx, dy: dy, momentum: false) }
-
-    /// The finger lifted: with phases, the gesture's end (`ended`, no delta). Fractions left go.
-    public func endScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: false)) }
-
-    /// The system took the touch: with phases, the gesture's `cancelled`.
-    public func cancelScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: true)) }
-
-    /// One frame of the glide after a flick, (dx, dy) picture pixels: with phases, the momentum's (`began` on the
-    /// first, `changed` after); without, a scroll like the finger's.
-    public func glide(dx: CGFloat, dy: CGFloat) { scrollBy(dx: dx, dy: dy, momentum: true) }
-
-    /// The glide slowed to a stop: with phases, the momentum's `ended`.
-    public func endGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: false)) }
-
-    /// The glide was cut short (a new touch, a release): with phases, the momentum's `cancelled`.
-    public func cancelGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: true)) }
-
-    public func resetScroll() { scrollOut.resetRemainder() }
-
-    private func scrollBy(dx: CGFloat, dy: CGFloat, momentum: Bool) {
-        let k = CGFloat(fullWidth) / CGFloat(max(1, canvasWidth))
-        for out in scrollOut.move(dx: dx * k, dy: dy * k, momentum: momentum, phased: sendsScrollPhases) {
-            switch out {
-            case let .points(sx, sy):
-                let p = scrollAt ?? last ?? (0, 0)
-                sink.sendInput(kind: InputKind.scrollPoints, x: p.0, y: p.1, a: sx, b: sy)
-            case let .phased(scroll):
-                sendScroll(scroll)
-            }
-        }
-    }
-
-    private func sendScroll(_ scroll: PhasedScroll?) {
-        guard let scroll else { return }
-        let p = scrollAt ?? last ?? (0, 0)
-        sink.sendInput(kind: PhasedScroll.kind, x: p.0, y: p.1, a: scroll.a, b: scroll.b)
-    }
-
-    /// Whatever scroll gesture is open ends (the fingers' cancelled, the glide ended), as the Host ends one.
-    private func closeScroll() { for scroll in scrollOut.close() { sendScroll(scroll) } }
+    override var scrollPoint: (Int, Int) { scrollAt ?? last ?? (0, 0) }
+    /// The view scrolls in the shown picture's pixels: at half size each is two of the full-size pixels sent.
+    override var scrollScale: CGFloat { CGFloat(fullWidth) / CGFloat(max(1, canvasWidth)) }
 
     // MARK: Edge swipes
 

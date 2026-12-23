@@ -1,18 +1,9 @@
-// Darko Host: per-window Aa (extras blueprint §4), the app's glue (MIT). SillDerived's orchestrator
-// (`SillWindowResize.MacWindowAaResizer`, Apache-2.0) sizes the shared window; DarkoEngine's `DarkoHostSession` carries
-// `WINDOW_AA_SET` / `WINDOW_AA_STATE` / `WINDOW_AA_CAPS` and never links SillDerived. This file is the only place
-// both sets of types meet, so every name both modules define (`WindowAaStatus`, `WindowAaFlags`) is module-qualified.
+// Darko Host: per-window Aa, the app's glue (MIT). SillDerived's orchestrator (`SillWindowResize.MacWindowAaResizer`,
+// Apache-2.0) sizes the shared window; DarkoEngine's `DarkoHostSession` carries the `WINDOW_AA_*` messages and never
+// links SillDerived.
 //
-// Crash safety: the ledger's stranded windows go back first thing at launch (`recoverAtLaunch`), the app's Quit puts
-// every window back (`WindowAaShutdown.releaseForQuit`, from `NSApplication.willTerminateNotification`), and SIGINT,
-// SIGTERM and SIGHUP do the same before exiting (`WindowAaShutdown.install`). Both lift the Privacy Curtain first
-// (`recoverAndArmShutdown(beforeRestore:)`).
-//
-// View Only: a view-only key makes no window changes (Glass Act's `AgentAccess`), so its `WINDOW_AA_SET` is refused
-// (`mayResize`), and a peer demoted mid-session has every window put back (`peerDemotedToViewOnly`).
-//
-// Full screen: a window full screen when sharing stops stays pending (and in the ledger) until it leaves full screen;
-// leaving it is a Space change, after which every pending way back is tried again (`spaceChanged`).
+// A window is always put back: at launch what a crash left moved (the ledger), at Quit, and on SIGINT, SIGTERM and
+// SIGHUP. One that is full screen when sharing stops waits until it leaves full screen, which is a Space change.
 
 import AppKit
 import CoreGraphics
@@ -110,15 +101,14 @@ final class HostWindowAa {
     func apply(_ set: DarkoWindowAaSet) async -> DarkoWindowAaState {
         // A View Only key changes no window (one demoted meanwhile is put back by `peerDemotedToViewOnly`).
         guard mayResize() else { return Self.answer(set, status: .refused) }
-        let request = Self.request(set)
         applying += 1
-        let result = await serially { [resizer] in await resizer.apply(request) }
+        let state = await serially { [resizer] in await resizer.apply(set) }
         applying -= 1
         controls?.sharedWindowGeometryChanged()
         refreshCaps()
         // Demoted while it was sized: `peerDemotedToViewOnly` puts it back behind this; never reported applied.
         guard mayResize() else { return Self.answer(set, status: .refused) }
-        return Self.state(result)
+        return state
     }
 
     // MARK: Events
@@ -179,7 +169,7 @@ final class HostWindowAa {
 
     /// `WINDOW_AA_CAPS` now; the session sends it only when it changed (and after each `EXT_HELLO`).
     func refreshCaps() {
-        darko?.sendWindowAaCaps(Self.caps(resizer.caps))
+        darko?.sendWindowAaCaps(resizer.caps)
     }
 
     /// A Space change (a window leaving full screen, say): once the animation is over, every pending way back is tried
@@ -205,10 +195,9 @@ final class HostWindowAa {
 
     /// States the device did not ask for (a window going back): each to the Viewer, and the Host re-reads the shared
     /// window if it was one of them.
-    private func report(_ results: [WindowAaResult]) {
-        guard !results.isEmpty else { return }
-        for result in results { darko?.sendWindowAaState(Self.state(result)) }
-        if let shared = resizer.sharedWindowID, results.contains(where: { $0.windowID == shared }) {
+    private func report(_ states: [DarkoWindowAaState]) {
+        for state in states { darko?.sendWindowAaState(state) }
+        if let shared = resizer.sharedWindowID, states.contains(where: { $0.windowID == shared }) {
             controls?.sharedWindowGeometryChanged()
         }
     }
@@ -245,51 +234,19 @@ final class HostWindowAa {
         return nil
     }
 
-    private static func detail(_ state: WindowAaResult?, pending: Int) -> String {
+    private static func detail(_ state: DarkoWindowAaState?, pending: Int) -> String {
         var parts: [String] = []
         if let state, state.appliedAaX100 > 0 {
             parts.append("Aa \(state.appliedAaX100)% · \(state.actualWidth)×\(state.actualHeight) pt")
-            if state.minClamped { parts.append("at the app’s minimum size") }
-            if state.maxClamped { parts.append("at the largest size that fits") }
+            if state.flags.contains(.minClamped) { parts.append("at the app’s minimum size") }
+            if state.flags.contains(.maxClamped) { parts.append("at the largest size that fits") }
         }
         if pending > 0 { parts.append("\(pending) to put back") }
         return parts.isEmpty ? "The shared window is sized for the viewer" : parts.joined(separator: " · ")
     }
 
-    // MARK: DarkoCore ⇄ SillWindowResize
-
-    static func request(_ set: DarkoWindowAaSet) -> WindowAaRequest {
-        WindowAaRequest(seq: set.seq, windowID: CGWindowID(set.windowID), enabled: set.enabled, aaX100: set.aaX100,
-                        paneWidth: set.paneWidth, paneHeight: set.paneHeight)
-    }
-
-    static func state(_ result: WindowAaResult) -> DarkoWindowAaState {
-        DarkoWindowAaState(seq: result.seq, windowID: UInt32(result.windowID), status: wireStatus(result.status),
-                           flags: DarkoCore.WindowAaFlags(rawValue: result.flags.rawValue),
-                           appliedAaX100: result.appliedAaX100, actualWidth: result.actualWidth,
-                           actualHeight: result.actualHeight)
-    }
-
-    static func wireStatus(_ status: SillWindowResize.WindowAaStatus) -> DarkoCore.WindowAaStatus {
-        switch status {
-        case .off: .off
-        case .applied: .applied
-        case .refused: .refused
-        case .fullScreen: .fullScreen
-        case .noAccessibility: .noAccessibility
-        case .notShared: .notShared
-        case .locked: .locked
-        case .timedOut: .timedOut
-        case .pending: .pending
-        }
-    }
-
-    static func caps(_ caps: WindowAaCaps) -> DarkoWindowAaCaps {
-        DarkoWindowAaCaps(flags: WindowAaCapsFlags(rawValue: caps.flags), stageDisplayID: UInt32(caps.stageDisplayID))
-    }
-
     /// An answer without asking the resizer.
-    static func answer(_ set: DarkoWindowAaSet, status: DarkoCore.WindowAaStatus) -> DarkoWindowAaState {
+    static func answer(_ set: DarkoWindowAaSet, status: WindowAaStatus) -> DarkoWindowAaState {
         DarkoWindowAaState(seq: set.seq, windowID: set.windowID, status: status, appliedAaX100: 0, actualWidth: 0,
                            actualHeight: 0)
     }

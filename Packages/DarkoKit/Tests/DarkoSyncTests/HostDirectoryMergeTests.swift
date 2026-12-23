@@ -1,8 +1,8 @@
-import DarkoSync
+@testable import DarkoSync
 import Foundation
 import Testing
 
-/// The per-field directory merge (M3 review F): `HostFieldStamps`, sticky removals, address union.
+/// The per-field directory merge: `HostFieldStamps`, sticky removals, address union.
 @Suite("Host directory per-field merge")
 struct HostDirectoryMergeTests {
     static let fp = String(repeating: "ab", count: 32)
@@ -33,9 +33,9 @@ struct HostDirectoryMergeTests {
         #expect(a.held.isIdentical(to: b.held), "the two devices didn't converge")
     }
 
-    /// Fable's `review_F_staleDeviceRevertsCurtainAndSkewedClockUndoesRemoval`, adapted: each device sends the record
-    /// its directory holds (as `CloudHostDirectory.ckRecord` does), not the value it passed to `upsert`.
-    @Test func review_F_staleDeviceKeepsTheCurtainAndASkewedClockCantUndoARemoval() throws {
+    /// Each device sends the record its directory holds (as `CloudHostDirectory.ckRecord` does), not the value it
+    /// passed to `upsert`.
+    @Test func staleDeviceKeepsTheCurtainAndASkewedClockCantUndoARemoval() throws {
         let fp = Self.fp, base = Self.base
         var mac = HostDirectorySnapshot(records: [base])
         var phone = HostDirectorySnapshot(records: [base])
@@ -176,12 +176,12 @@ struct HostDirectoryMergeTests {
             }
         }
         // Every order of meeting ends with the same directory.
-        let all = HostDirectoryRules.merge(variants, [])
-        let reversed = HostDirectoryRules.merge(variants.reversed(), [])
+        let all = HostDirectorySnapshot(records: variants).all
+        let reversed = HostDirectorySnapshot(records: variants.reversed()).all
         #expect(all.count == 1 && reversed.count == 1 && all[0].isIdentical(to: reversed[0]))
     }
 
-    @Test func stampsTravelInJSONAndOlderBuildsIgnoreThem() throws {
+    @Test func stampsTravelInJSON() throws {
         var d = Device(Self.base)
         d.edit(at: 60) { $0.curtainOnConnect = true }
         let held = d.held
@@ -190,10 +190,7 @@ struct HostDirectoryMergeTests {
         #expect(text.contains(#""stamps":{"#) && text.contains(#""curtain":"2026-12-03T12:01:00.000Z""#))
         let back = try HostRecordV1.decode(json: json)
         #expect(back.isIdentical(to: held) && back.stamps == held.stamps)
-        // An M1 reader takes the record and drops the key, which reads as "everything as of editedAt".
-        let m1 = try HostRecordV1.makeDecoder().decode(M1HostRecord.self, from: json)
-        #expect(m1.editedAt == t0 + 60 && m1.name == "Studio")
-        // A record never edited since it was added writes no stamps (an M3 record, byte for byte).
+        // A record never edited since it was added writes no stamps.
         #expect(!String(decoding: try Self.base.jsonData(), as: UTF8.self).contains("stamps"))
     }
 
@@ -201,7 +198,7 @@ struct HostDirectoryMergeTests {
         var ahead = Self.base
         ahead.editedAt = t0 + 86_400 // a fast clock's edit
         let t = HostDirectoryRules.tombstone(ahead, at: t0)
-        #expect(t.editedAt == t0 + 86_400 && t.effectiveStamps.removed == t0 + 86_400)
+        #expect(t.editedAt == t0 + 86_400 && t.resolvedStamps.removed == t0 + 86_400)
         #expect(!HostDirectoryRules.isGarbageCollectable(t, now: t0 + 30 * 86_400))
         #expect(HostDirectoryRules.isGarbageCollectable(t, now: t0 + 31 * 86_400))
     }

@@ -3,9 +3,7 @@
 package session
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -15,9 +13,6 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/stun/v4"
 )
-
-// PionICEVersion is the github.com/pion/ice/v4 version go.mod pins (TestPionVersionPinned checks it).
-const PionICEVersion = "v4.4.10"
 
 // Roles, matching DARKO_ICE_CONTROLLING and DARKO_ICE_CONTROLLED. The viewer (QUIC client) is
 // controlling and dials; the host (QUIC server) is controlled and accepts.
@@ -34,13 +29,14 @@ const (
 	FlagInsecureTURNTLS uint32 = 8 // tests only: skip turns:/DTLS certificate verification
 )
 
-// Defaults applied when a Config field is zero.
+// DefaultMaxPacket is used when Config.MaxPacket is zero.
+const DefaultMaxPacket = 1200
+
 const (
-	DefaultMaxPacket           = 1200
-	DefaultCheckInterval       = 200 * time.Millisecond
-	DefaultKeepaliveInterval   = 2 * time.Second
-	DefaultDisconnectedTimeout = 5 * time.Second
-	DefaultFailedTimeout       = 15 * time.Second
+	checkInterval       = 200 * time.Millisecond
+	keepaliveInterval   = 2 * time.Second
+	disconnectedTimeout = 5 * time.Second
+	failedTimeout       = 15 * time.Second
 )
 
 // How long the controlling agent holds a valid pair of each candidate type before nominating it
@@ -58,18 +54,12 @@ const (
 
 // Config is one agent's configuration (darko_ice_config_t).
 type Config struct {
-	// ICEServersJSON is the Worker's [{"urls":[...],"username":"...","credential":"..."}]; an
-	// {"iceServers":[...]} wrapper and a single server object are accepted too. Empty means no
-	// STUN/TURN servers (host candidates only).
+	// ICEServersJSON is the Worker's [{"urls":[...],"username":"...","credential":"..."}]. Empty
+	// means no STUN/TURN servers (host candidates only).
 	ICEServersJSON string
 	Role           uint32 // RoleControlling or RoleControlled
 	MaxPacket      int    // 0 means DefaultMaxPacket; at most RxSlotSize
 	Flags          uint32
-
-	CheckInterval       time.Duration
-	DisconnectedTimeout time.Duration
-	FailedTimeout       time.Duration
-	KeepaliveInterval   time.Duration
 }
 
 func (c Config) has(flag uint32) bool { return c.Flags&flag != 0 }
@@ -84,46 +74,25 @@ func (c Config) AcceptanceMinWaits() (srflx, prflx, relay time.Duration) {
 	return SrflxAcceptanceMinWait, PrflxAcceptanceMinWait, RelayAcceptanceMinWait
 }
 
-func orDefault(v, def time.Duration) time.Duration {
-	if v <= 0 {
-		return def
-	}
-	return v
-}
-
-type iceServer struct {
-	URLs       json.RawMessage `json:"urls"`
-	URL        json.RawMessage `json:"url"` // pre-standard spelling
-	Username   string          `json:"username"`
-	Credential string          `json:"credential"`
-}
-
 // ParseICEServers turns the Worker's RTCIceServer JSON into pion STUN/TURN URIs, with the username
 // and credential set on every turn:/turns: URI. URLs that don't parse are skipped, so a future
 // scheme the Worker passes through can't break the session. Malformed JSON is an error.
 func ParseICEServers(raw string) ([]*stun.URI, error) {
-	data := bytes.TrimSpace([]byte(raw))
-	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+	if raw == "" {
 		return nil, nil
 	}
-
-	servers, err := decodeServers(data)
-	if err != nil {
+	var servers []struct {
+		URLs                 []string
+		Username, Credential string
+	}
+	if err := json.Unmarshal([]byte(raw), &servers); err != nil {
 		return nil, fmt.Errorf("ice_servers_json: %w", err)
 	}
 
 	var uris []*stun.URI
 	for _, server := range servers {
-		urls, err := decodeURLs(server.URLs)
-		if err != nil {
-			return nil, fmt.Errorf("ice_servers_json: urls: %w", err)
-		}
-		legacy, err := decodeURLs(server.URL)
-		if err != nil {
-			return nil, fmt.Errorf("ice_servers_json: url: %w", err)
-		}
-		for _, text := range append(urls, legacy...) {
-			uri, err := stun.ParseURI(strings.TrimSpace(text))
+		for _, text := range server.URLs {
+			uri, err := stun.ParseURI(text)
 			if err != nil {
 				continue
 			}
@@ -135,48 +104,6 @@ func ParseICEServers(raw string) ([]*stun.URI, error) {
 		}
 	}
 	return uris, nil
-}
-
-func decodeServers(data []byte) ([]iceServer, error) {
-	switch data[0] {
-	case '[':
-		var servers []iceServer
-		err := json.Unmarshal(data, &servers)
-		return servers, err
-	case '{':
-		var wrapper struct {
-			ICEServers json.RawMessage `json:"iceServers"`
-		}
-		if err := json.Unmarshal(data, &wrapper); err != nil {
-			return nil, err
-		}
-		if inner := bytes.TrimSpace(wrapper.ICEServers); len(inner) > 0 {
-			if inner[0] == '[' || inner[0] == '{' {
-				return decodeServers(inner)
-			}
-			return nil, errors.New("iceServers is neither an array nor an object")
-		}
-		var server iceServer
-		err := json.Unmarshal(data, &server)
-		return []iceServer{server}, err
-	default:
-		return nil, errors.New("expected a JSON array or object")
-	}
-}
-
-func decodeURLs(raw json.RawMessage) ([]string, error) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return nil, nil
-	}
-	if raw[0] == '"' {
-		var one string
-		err := json.Unmarshal(raw, &one)
-		return []string{one}, err
-	}
-	var many []string
-	err := json.Unmarshal(raw, &many)
-	return many, err
 }
 
 // droppedInterfacePrefixes never carry a usable ICE path: VPN tunnels (utun, ipsec), Apple
@@ -222,7 +149,7 @@ func IPAllowed(ip net.IP, loopback, noIPv6 bool) bool {
 	}
 }
 
-// agentOptions builds the pion options for cfg (M2 blueprint §3.1).
+// agentOptions builds the pion options for cfg.
 func agentOptions(cfg Config, urls []*stun.URI) []ice.AgentOption {
 	loopback, noIPv6 := cfg.has(FlagLoopback), cfg.has(FlagNoIPv6)
 
@@ -249,10 +176,10 @@ func agentOptions(cfg Config, urls []*stun.URI) []ice.AgentOption {
 		ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
 		ice.WithInterfaceFilter(func(name string) bool { return InterfaceAllowed(name, loopback) }),
 		ice.WithIPFilter(func(ip net.IP) bool { return IPAllowed(ip, loopback, noIPv6) }),
-		ice.WithCheckInterval(orDefault(cfg.CheckInterval, DefaultCheckInterval)),
-		ice.WithKeepaliveInterval(orDefault(cfg.KeepaliveInterval, DefaultKeepaliveInterval)),
-		ice.WithDisconnectedTimeout(orDefault(cfg.DisconnectedTimeout, DefaultDisconnectedTimeout)),
-		ice.WithFailedTimeout(orDefault(cfg.FailedTimeout, DefaultFailedTimeout)),
+		ice.WithCheckInterval(checkInterval),
+		ice.WithKeepaliveInterval(keepaliveInterval),
+		ice.WithDisconnectedTimeout(disconnectedTimeout),
+		ice.WithFailedTimeout(failedTimeout),
 		ice.WithSrflxAcceptanceMinWait(srflxWait),
 		ice.WithPrflxAcceptanceMinWait(prflxWait),
 		ice.WithRelayAcceptanceMinWait(relayWait),

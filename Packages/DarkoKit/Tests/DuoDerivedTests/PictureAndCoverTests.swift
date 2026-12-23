@@ -27,7 +27,7 @@ struct PictureFitTests {
     }
 
     @Test func panIsClampedToTheEdges() {
-        let zoom = PictureFit.centredZoom
+        let zoom = PresentationMode.followZoom
         let far = PictureFit.zoomed(canvasWidth: 1600, canvasHeight: 900, in: bounds, screenScale: 2, zoom: zoom,
                                     pan: CGPoint(x: 10_000, y: 10_000))
         #expect(far.pan == CGPoint(x: 200, y: 25))
@@ -63,20 +63,6 @@ struct PictureFitTests {
                                zoom: 2) == .zero)
     }
 
-    @Test func viewportAndPoint() {
-        let picture = CGRect(x: -200, y: -25, width: 800, height: 450)
-        #expect(PictureFit.viewport(picture: picture, canvasWidth: 1600, in: bounds)
-                == CGRect(x: 400, y: 50, width: 800, height: 800))
-        #expect(PictureFit.viewport(picture: .zero, canvasWidth: 1600, in: bounds) == .zero)
-        let p = PictureFit.point(canvasX: 800, canvasY: 450, canvasWidth: 1600, canvasHeight: 900, in: bounds,
-                                 screenScale: 1)
-        #expect(p == CGPoint(x: 200, y: 200.5)) // the fit's top rounds 87.5 to a whole pixel, 88
-    }
-
-    @Test func followZoomMatchesDarkoCore() {
-        #expect(PictureFit.centredZoom == PresentationMode.followZoom)
-    }
-
     @Test func presentedScale() {
         #expect(PictureFit.presentedScalePct(picture: CGRect(x: 0, y: 0, width: 960, height: 540), screenScale: 2,
                                              canvasWidth: 1920) == 100)
@@ -90,7 +76,7 @@ private func close(_ a: CGPoint, _ b: CGPoint, within e: CGFloat = 1e-9) -> Bool
     abs(a.x - b.x) <= e && abs(a.y - b.y) <= e
 }
 
-@Suite("CoverWindow (G17)")
+@Suite("CoverWindow")
 struct CoverWindowTests {
     let display = CGSize(width: 466, height: 678)
     let touchable = CGRect(x: 0, y: 59, width: 466, height: 585) // midY 351.5
@@ -111,26 +97,15 @@ struct CoverWindowTests {
     }
 
     /// A 2× virtual display (3840 × 2160 canvas pixels for 1920 × 1080 Mac points) opens on the same spot and shows
-    /// at 1:1: one Mac point per phone point. Without the fix it would show at twice the size.
+    /// at 1:1: one Mac point per phone point.
     @Test func dialogSpotAtTwoXMatchesOneX() {
-        let k = CoverWindow.canvasPxPerMacPt(virtualDisplay: true)
-        let spot2x = CoverWindow.dialogSpot(gridWidth: 3840, gridHeight: 2160, fullWidth: nil, canvasPxPerMacPt: k,
-                                            display: display, touchable: touchable)
-        let spot1x = CoverWindow.dialogSpot(gridWidth: 1920, gridHeight: 1080, fullWidth: nil, canvasPxPerMacPt: 1,
-                                            display: display, touchable: touchable)
-        #expect(spot2x == spot1x)
+        let mac2x = CoverWindow.macSize(gridWidth: 3840, gridHeight: 2160, fullWidth: nil,
+                                        canvasPxPerMacPt: CoverWindow.canvasPxPerMacPt(virtualDisplay: true))
+        let spot2x = CoverWindow.dialogSpot(mac: mac2x, display: display, touchable: touchable)
         #expect(close(spot2x, CGPoint(x: 727, y: 48.5)))
-
-        let mac2x = CoverWindow.macSize(gridWidth: 3840, gridHeight: 2160, fullWidth: nil, canvasPxPerMacPt: k)
         let frame = CoverWindow.pictureFrame(mac: mac2x, origin: spot2x, screenScale: 3)
         #expect(frame.size == CGSize(width: 1920, height: 1080))
         #expect(close(frame.origin, CGPoint(x: -727, y: -48.5), within: 1.0 / 3)) // on a device pixel at 3×
-
-        // The unfixed math (pixels taken as points) puts the dialog elsewhere and doubles it.
-        let unfixed = CoverWindow.dialogSpot(gridWidth: 3840, gridHeight: 2160, fullWidth: nil, canvasPxPerMacPt: 1,
-                                             display: display, touchable: touchable)
-        #expect(close(unfixed, CGPoint(x: 1687, y: 448.5)))
-        #expect(unfixed != spot2x)
     }
 
     @Test func slowLinkShrinkUsesTheFullWidth() {
@@ -157,8 +132,6 @@ struct CoverWindowTests {
         #expect(k.y == 680)
         #expect(CoverWindow.keepVisible(CGPoint(x: 0, y: 0), tapY: 500, keyboardTop: 400) == CGPoint(x: 0, y: 144))
         #expect(CoverWindow.keepVisible(CGPoint(x: 0, y: 0), tapY: 100, keyboardTop: 400) == .zero)
-        let shown = CoverWindow.shown(picture: CGRect(x: -727, y: -48.5, width: 1920, height: 1080), display: display)
-        #expect(shown == CGRect(x: 727, y: 48.5, width: 466, height: 678))
     }
 
     @Test func stripPlacement() {
@@ -175,26 +148,5 @@ struct CoverWindowTests {
         #expect(CoverStripLayout.systemEnd(regions: [], display: display, stripOnRight: true) == 190)
         #expect(CoverStripLayout.bottomRegionTop(regions: [CGRect(x: 400, y: 600, width: 50, height: 50)],
                                                  display: display, stripOnRight: true) == 600)
-    }
-}
-
-@Suite("PhoneDeckLayout")
-struct PhoneDeckLayoutTests {
-    @Test func drawingAt402() {
-        let l = PhoneDeckLayout(size: CGSize(width: 402, height: 874 - 62 - 34),
-                                keyboardInset: PhoneDeckLayout.ownKeyboardHeight, keyboardGap: 0)
-        #expect(PhoneDeckLayout.ownKeyboardHeight == 190)
-        #expect(l.pictureIsSquare && l.picture.height == 402)
-        #expect(l.clickWidth == 80 && l.columnWidth == 50)
-        #expect(l.deck.height >= PhoneDeckLayout.minDeck)
-        #expect(l.cellTouchHeight >= 44)
-        #expect(l.trackpad.minX == l.column.maxX + PhoneDeckLayout.split)
-    }
-
-    @Test func shortScreenShrinksThePictureNotTheDeck() {
-        let l = PhoneDeckLayout(size: CGSize(width: 402, height: 500), keyboardInset: 190)
-        #expect(!l.pictureIsSquare)
-        #expect(l.deck.height == PhoneDeckLayout.minDeck)
-        #expect(l.deck.maxY <= 500 - 190 - PhoneDeckLayout.pad + 0.001)
     }
 }

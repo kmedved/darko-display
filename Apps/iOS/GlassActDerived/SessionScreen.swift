@@ -1,26 +1,6 @@
 // Adapted from Glass Act Apps/iPad/SessionScreen.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
-// darko-display changes (UI blueprint §6–§11): the screen's layout moved to `SessionContainer` (one per posture), and
-// this file keeps upstream's glass controls capsule, now Source (with the Mac's monitors and Single Window), View, Aa,
-// Fidelity and Sound before upstream's Keyboard, Paste to Mac, Connection and Disconnect; the capsule can stand in a
-// row (scrolling when it doesn't fit), in a column (the phone sideways) or split in two (the book pose's two pages);
-// every target is at least 44 pt and carries a layout-test probe; where it is part of the layout (the Duo's pages, the
-// iPhone's rows) it stays up; where it floats over the picture (iPad, the Duo flat) it has Hide Controls and hides
-// itself after a few idle seconds (`ControlsAutoHide`, SessionContainer.swift); Actual Size became the canvas's own
-// reset; the Connection sheet adds the Source, the fidelity state and the sound; the Single Window picker is a sheet
-// on `RootRouter` (it opens before this screen exists); the window title and the Session menu's actions are unchanged.
-// M2: the Connection sheet shows the route (LAN, Tailscale or the Zero-VPN relay), the round trip and the processing
-// delay above the minimum path, and opens a saved Mac's settings (Auto-Unlock, the relay).
-// M3: the Mac's menus (`MacMenusControl`, a UIKit pull-down) after Fidelity when the Host offers `.menuBar`, and the
-// Privacy Curtain (`CurtainControl`) after Sound when it offers `.privacyCurtain`; the capsule's glass stays plain
-// `.regular` (never `.interactive()`) for both; the route badge names USB and Direct Wireless links.
-// Carbon Tiers 1, 3: Keyboard and Disconnect are pinned at the capsule's end, outside the part that scrolls, so an
-// iPhone (402 pt upright, 874 × 402 sideways) always shows them; when the rest doesn't fit it scrolls with its
-// indicator showing (flashed as it appears), so nothing is cut off unseen. The Connection popover (and the Mac's
-// settings from it) never shows over the app lock.
-// Fable review: the Connection popover is one container for VoiceOver and the UI tests (`darko.connectionInfo` with its
-// lines inside), and its Source line names the Source the Mac shows (Strict Lossless: Native, never Scale).
-// Wave 13B: while Aa's ruler is open in the controls that scroll, the bar doesn't scroll under its drag and the ruler
-// isn't cut to the capsule (`ScrollingBarClip`).
+// darko-display changes: each posture's layout is `SessionContainer`'s, and this file keeps the glass controls capsule
+// (a row, a column, or split in two for the book pose), the Connection popover and Paste to Mac.
 import DarkoCore
 import DarkoSync
 import DuoDerived
@@ -46,9 +26,8 @@ struct SessionControls: View {
     @Environment(\.appLocked) private var appLocked
 
     var body: some View {
-        let stack = axis == .horizontal
-            ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-        stack {
+        let ends = stack(spacing: 0)
+        ends {
             ViewThatFits(in: axis == .horizontal ? .horizontal : .vertical) {
                 bar
                 // What doesn't fit scrolls, its indicator showing (and flashed as it appears): never cut off unseen.
@@ -78,10 +57,14 @@ struct SessionControls: View {
         // The Single Window picker is `RootRouter`'s: it must show before this screen exists.
     }
 
+    /// A row or a column, along the capsule.
+    private func stack(spacing: CGFloat) -> AnyLayout {
+        axis == .horizontal ? AnyLayout(HStackLayout(spacing: spacing)) : AnyLayout(VStackLayout(spacing: spacing))
+    }
+
     @ViewBuilder private var bar: some View {
-        let layout = axis == .horizontal
-            ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 4))
-        layout {
+        let controls = stack(spacing: 4)
+        controls {
             if part != .session { pictureControls }
             if part == .all {
                 Divider().frame(width: axis == .horizontal ? nil : 24, height: axis == .horizontal ? 24 : nil)
@@ -95,10 +78,9 @@ struct SessionControls: View {
     }
 
     /// Keyboard and Disconnect, outside the part that scrolls.
-    private var pinned: some View {
-        let layout = axis == .horizontal
-            ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 4))
-        return layout {
+    @ViewBuilder private var pinned: some View {
+        let controls = stack(spacing: 4)
+        controls {
             if let onHide {
                 Button("Hide Controls", systemImage: "chevron.up", action: onHide)
                     .target("hideControls")
@@ -233,9 +215,10 @@ struct ConnectionInfo: View {
             if let code = model.verificationCode {
                 Text("Code \(code)").font(.callout.monospaced()).foregroundStyle(.secondary)
             }
-            if let record = savedRecord {
+            if let record = model.savedRecord {
                 Button("Mac Settings…", systemImage: "gearshape") { settingsFor = record }
                     .disabled(appLocked)
+                    .darkoProbe("darko.macSettings")
                     .accessibilityIdentifier("darko.macSettings")
             }
             Button("Copy Diagnostics (for AI)…", systemImage: "stethoscope") { showingDiagnostics = true }
@@ -278,13 +261,6 @@ struct ConnectionInfo: View {
         case .link?: "wifi"
         case .direct?, nil: "network"
         }
-    }
-
-    /// This session's Mac in My Hosts (by the key it was dialled with), for its settings.
-    private var savedRecord: HostRecordV1? {
-        guard !model.dialPin.isEmpty else { return nil }
-        let fp = HostRecordV1.canonicalFingerprint(model.dialPin)
-        return model.directory.hosts.first { HostRecordV1.canonicalFingerprint($0.fp) == fp }
     }
 }
 

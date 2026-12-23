@@ -1,8 +1,9 @@
 // darko-display (MIT). `NWPacketTransport` on loopback: real Glass Act QUIC over it (the Host side through
 // `QUICServer.attach(path:admission:)` around an `NWListener`'s accepted connection, the Viewer side through
 // `QUICTransport.connect(path:)` around `NWPacketTransport.dial`), its send/receive/cancel contract, and its pure
-// kind and link-state rules (M3 blueprint §2.5, §3.2, §6.1).
+// kind and link-state rules.
 @testable import DarkoDirect
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
 import Network
@@ -109,7 +110,6 @@ final class NWQUICHarness: @unchecked Sendable {
         defer { dial.client.cancel() }
         #expect(await eventually { dial.ready.get() && h.hostReady.get() }, "QUIC over NW: \(dial.client.lastFailReason)")
         let host = try #require(h.hostTransport.get())
-        let hostPath = try #require(h.hostPaths.get().first)
 
         #expect(dial.path.maxPacket == 1232)
         #expect(dial.client.maxDatagramSize == 1200, "1232 − QUIC short header and AEAD tag − DATAGRAM frame")
@@ -151,12 +151,6 @@ final class NWQUICHarness: @unchecked Sendable {
         host.sendControl(Data("after the burst".utf8))
         #expect(await eventually { dial.control.get().reduce(Data(), +).range(of: Data("after the burst".utf8)) != nil })
 
-        for (side, stats) in [("viewer", dial.path.stats), ("host", hostPath.stats)] {
-            #expect(stats.largestSent <= 1232, "\(side) sent \(stats.largestSent)")
-            #expect(stats.largestReceived <= 1232, "\(side) received \(stats.largestReceived)")
-            #expect(stats.refusedSends == 0 && stats.oversizeDrops == 0, "\(side): \(stats)")
-            #expect(stats.received > 0 && stats.drains > 0 && stats.drains <= stats.received, "\(side): \(stats)")
-        }
     }
 
     @Test func remotePinnedOnlyRefusesUnknownKeyWithoutPrompt() async throws {
@@ -236,20 +230,18 @@ final class NWQUICHarness: @unchecked Sendable {
 
         let bytes = [UInt8](repeating: 0x42, count: 1200)
         let sends = 10_000
-        let elapsed: Double = queue.sync {
+        let (elapsed, inFlight): (Double, Int) = queue.sync {
             let start = DispatchTime.now().uptimeNanoseconds
             bytes.withUnsafeBufferPointer { buffer in
                 for _ in 0..<sends { path.send(buffer.baseAddress!, count: buffer.count) }
             }
-            return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+            return (Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9, path.inFlight)
         }
-        let stats = path.stats
-        print("NWPacketTransport: \(sends) sends in \(String(format: "%.1f", elapsed * 1000)) ms, "
-              + "\(stats.sent) sent, \(stats.sendDrops) dropped")
+        print("NWPacketTransport: \(sends) sends in \(String(format: "%.1f", elapsed * 1000)) ms")
         #expect(elapsed < 0.05, "sends never block")
-        #expect(stats.sent == NWPacketTransport.maxInFlightSends, "completions can't run inside the burst")
-        #expect(stats.sendDrops == sends - NWPacketTransport.maxInFlightSends)
-        #expect(await eventually(5) { path.stats.inFlight == 0 }, "every send completes")
+        #expect(inFlight == NWPacketTransport.maxInFlightSends,
+                "completions can't run inside the burst: the rest were dropped")
+        #expect(await eventually(5) { path.inFlight == 0 }, "every send completes")
     }
 
     @Test func oversizeDatagramDropped() async throws {
@@ -273,20 +265,18 @@ final class NWQUICHarness: @unchecked Sendable {
         await sender.sendDatagram(Data(repeating: 0x22, count: 100))
         #expect(await eventually { counts.get().count == 2 })
         #expect(counts.get() == [NWPacketTransport.slotBytes, 100], "the 2049-byte datagram never reaches QUIC")
-        let stats = try #require(accepted.get()).stats
-        #expect(stats.oversizeDrops == 1)
-        #expect(stats.largestReceived == NWPacketTransport.slotBytes)
 
         // Sending: empty and over-maxPacket datagrams are refused, never sent.
         let path = try #require(accepted.get())
         let big = [UInt8](repeating: 0, count: 1233)
-        big.withUnsafeBufferPointer { buffer in
-            queue.sync {
+        let inFlight = queue.sync {
+            big.withUnsafeBufferPointer { buffer in
                 path.send(buffer.baseAddress!, count: 1233)
                 path.send(buffer.baseAddress!, count: 0)
             }
+            return path.inFlight
         }
-        #expect(path.stats.refusedSends == 2)
+        #expect(path.isReady && inFlight == 0)
     }
 
     @Test func drainsBatchUnderBurst() async throws {

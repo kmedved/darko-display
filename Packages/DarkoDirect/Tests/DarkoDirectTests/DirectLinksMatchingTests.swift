@@ -1,6 +1,7 @@
-// darko-display (MIT). `DirectLinks`' matching rules over plain listings (M3 blueprint §2.4, §3.4), no live browse.
+// darko-display (MIT). `DirectLinks`' matching rules over plain listings, no live browse.
 @testable import DarkoDirect
 import DarkoSync
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
 import Network

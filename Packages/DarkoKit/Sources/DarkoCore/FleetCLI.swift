@@ -1,8 +1,8 @@
-// darko-display (MIT). The fleet command line's shared parts (DEC-05 / DEC-06): `Darko Host --fleet …` and
-// `Darko Viewer --fleet …`, which scripts/darko-fleet runs over SSH. Pure: the exit codes, the arguments, the JSON
-// result (always with its `exitCode`), the exit trailer a sandboxed Viewer prints for `open -W` (which drops the
-// app's exit status), the audit log, and the 0600 status files the running apps leave for it. The verbs are the
-// apps' own (Apps/MacHost/HostFleetCLI.swift, Apps/MacViewer/ViewerFleetCLI.swift).
+// darko-display (MIT). The fleet command line's shared parts: `Darko Host --fleet …` and `Darko Viewer --fleet …`,
+// which scripts/darko-fleet runs over SSH. Pure: the exit codes, the arguments, the JSON result (always with its
+// `exitCode`), the exit trailer a sandboxed Viewer prints for `open -W` (which drops the app's exit status), the audit
+// log, and the 0600 status files the running apps leave for it. The verbs are the apps' own
+// (Apps/MacHost/HostFleetCLI.swift, Apps/MacViewer/ViewerFleetCLI.swift).
 import Foundation
 
 /// The command line's exit codes, the same for both apps.
@@ -72,10 +72,8 @@ public struct FleetArguments: Equatable, Sendable {
         }
     }
 
-    public var json: Bool { flags.contains("json") }
     public var dryRun: Bool { flags.contains("dry-run") }
     public var yes: Bool { flags.contains("yes") }
-    public var emitExitTrailer: Bool { flags.contains("emit-exit-trailer") }
     /// A change goes ahead: `--yes`, and no `--dry-run`.
     public var confirmed: Bool { yes && !dryRun }
 
@@ -115,7 +113,6 @@ public enum FleetJSON: Codable, Equatable, Sendable, ExpressibleByStringLiteral,
     public init(_ value: String?) { self = value.map(FleetJSON.string) ?? .null }
     public init(_ value: Int?) { self = value.map(FleetJSON.int) ?? .null }
     public init(_ value: Bool?) { self = value.map(FleetJSON.bool) ?? .null }
-    public init(_ value: Double?) { self = value.map(FleetJSON.double) ?? .null }
     public init(_ value: Date?) { self = value.map { .string($0.formatted(.iso8601)) } ?? .null }
 
     /// An `Encodable` value as JSON (its dates ISO 8601), e.g. `RedactedDiagnostics`.
@@ -221,31 +218,14 @@ public enum FleetFiles {
     }
 
     public static func writeAtomically(_ data: Data, to url: URL) throws {
+        let files = FileManager.default
         let folder = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+        try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let temp = folder.appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
             .path(percentEncoded: false)
-        let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw posixError() }
-        var failure: Int32 = 0
-        data.withUnsafeBytes { buffer in
-            var offset = 0
-            while offset < buffer.count {
-                let n = write(fd, buffer.baseAddress! + offset, buffer.count - offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    failure = errno
-                    return
-                }
-                offset += n
-            }
-        }
-        if close(fd) != 0, failure == 0 { failure = errno }
-        if failure == 0, rename(temp, url.path(percentEncoded: false)) != 0 { failure = errno }
-        guard failure != 0 else { return }
-        unlink(temp)
-        throw posixError(failure)
+        defer { unlink(temp) } // renamed away on success
+        guard files.createFile(atPath: temp, contents: data, attributes: [.posixPermissions: 0o600]),
+              rename(temp, url.path(percentEncoded: false)) == 0 else { throw posixError() }
     }
 
     /// Appends one line (newline added) to the audit log at `url`, made 0600; `O_APPEND` keeps concurrent writers'

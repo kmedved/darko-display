@@ -3,6 +3,10 @@ import DarkoCore
 import DuoDerived
 import Testing
 
+struct InputEvent: Equatable {
+    var kind: UInt8, x: Int, y: Int, a: Int, b: Int
+}
+
 @MainActor
 final class RecordingSink: InputSink {
     var events: [InputEvent] = []
@@ -61,13 +65,13 @@ struct TrackpadEngineTests {
         #expect(pad.pixel.0 == 510)
     }
 
-    /// Carbon A.7: the Host's pointer is followed whenever the pad is idle, not only before its first touch, so the
+    /// The Host's pointer is followed whenever the pad is idle, not only before its first touch, so the
     /// Mac's own mouse doesn't leave the pad behind; echoes of the pad's own moves are still ignored.
     @Test func hostPointerFollowsWhileThePadIsIdle() {
         pad.hostPointer(x: 100, y: 200)
         #expect(pad.pixel == (100, 200))
         pad.move(dx: 10, dy: 0, dt: 10) // gain 2: the pad leads at (120, 200)
-        #expect(pad.touchedYet && pad.localCursorActive)
+        #expect(pad.localCursorActive)
         pad.hostPointer(x: 110, y: 200) // a stale echo of an older place
         #expect(pad.pixel == (120, 200))
         clock.advance(TrackpadEngine.hostEchoWindow / 2)
@@ -115,7 +119,7 @@ struct TrackpadEngineTests {
         #expect(pad.pixel == (800, 800))
     }
 
-    /// Carbon A.7: a touch or pointer on the picture moves the pad's pointer even after the pad was used, without
+    /// A touch or pointer on the picture moves the pad's pointer even after the pad was used, without
     /// sending anything or carrying a pad gesture across the jump.
     @Test func adoptMovesThePadsPointerAfterUse() {
         pad.hostPointer(x: 100, y: 100)
@@ -443,25 +447,22 @@ struct TrackpadEngineTests {
     }
 }
 
-@Suite("Input gate and relay") @MainActor
+@Suite("Input gate") @MainActor
 struct InputGateTests {
     @Test func gateDropsWhileClosed() {
         let sink = RecordingSink()
         let gate = InputGate()
-        var sent: [UInt8] = []
-        gate.onSent = { sent.append($0) }
         gate.sendInput(kind: 1, x: 0, y: 0, a: 0, b: 0)
         #expect(sink.events.isEmpty && !gate.isOpen)
         gate.open(to: sink)
         gate.sendInput(kind: 2, x: 1, y: 2, a: 1, b: 0)
         gate.close()
         gate.sendInput(kind: 3, x: 1, y: 2, a: 1, b: 0)
-        #expect(sink.kinds == [2] && sent == [2])
+        #expect(sink.kinds == [2])
     }
 
-    /// darko-display Wave 11: each input the shut gate drops is counted and told (kind, button), none it lets
-    /// through.
-    @Test func gateCountsAndTellsWhatItDrops() {
+    /// Each input the shut gate drops is told (kind, button), none it lets through.
+    @Test func gateTellsWhatItDrops() {
         let sink = RecordingSink()
         let gate = InputGate()
         var dropped: [String] = []
@@ -470,19 +471,7 @@ struct InputGateTests {
         gate.sendInput(kind: 1, x: 1, y: 2, a: 0, b: 0)
         gate.open(to: sink)
         gate.sendInput(kind: 3, x: 1, y: 2, a: 1, b: 1)
-        #expect(gate.droppedWhileClosed == 2 && dropped == ["k2 b1", "k1 b0"] && sink.kinds == [3])
-    }
-
-    @Test func relayHoldsWeakly() {
-        let relay = InputRelay()
-        do {
-            let sink = RecordingSink()
-            relay.target = sink
-            relay.sendInput(kind: 1, x: 0, y: 0, a: 0, b: 0)
-            #expect(sink.events.count == 1)
-        }
-        #expect(relay.target == nil)
-        relay.sendInput(kind: 1, x: 0, y: 0, a: 0, b: 0) // no crash, nowhere to go
+        #expect(dropped == ["k2 b1", "k1 b0"] && sink.kinds == [3])
     }
 
     @Test func connectReleaseLiftsEveryModifier() {

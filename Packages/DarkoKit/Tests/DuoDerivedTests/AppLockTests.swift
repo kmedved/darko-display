@@ -60,6 +60,20 @@ final class TestClock {
     func setWallClock(by s: TimeInterval) { now += s }
 }
 
+extension AppLock {
+    enum State: Equatable {
+        case disabled
+        case locked(LockReason?)
+        case unlocking(LockReason?)
+        case unlocked
+    }
+
+    var state: State {
+        guard locked else { return required ? .unlocked : .disabled }
+        return busy ? .unlocking(lockReason) : .locked(lockReason)
+    }
+}
+
 @Suite("AppLock state machine") @MainActor
 struct AppLockTests {
     let defaults: UserDefaults
@@ -73,10 +87,10 @@ struct AppLockTests {
         UnlockMethod.forced = .touchID // no LocalAuthentication reads in tests
     }
 
-    func makeLock(bypass: Bool = false, passedForPicture: Bool = false) -> AppLock {
+    func makeLock(bypass: Bool = false) -> AppLock {
         let clock = clock
         return AppLock(defaults: defaults, authenticator: auth, now: { clock.now }, uptime: { clock.uptime },
-                       bypass: bypass, passedForPicture: passedForPicture)
+                       bypass: bypass)
     }
 
     func unlocked() async -> AppLock {
@@ -106,7 +120,7 @@ struct AppLockTests {
         #expect(lock.takeAutoAsk(sceneActive: true))
     }
 
-    /// Carbon B.1: a device with no passcode must never be locked. `unlock()` could only fail (`passcodeNotSet`)
+    /// A device with no passcode must never be locked. `unlock()` could only fail (`passcodeNotSet`)
     /// and `setRequired(false)` refuses while locked, so the owner would be shut out for good.
     @Test func passcodeLessDeviceLaunchesUnlockedAndUsable() async {
         auth.hasPasscode = false
@@ -133,10 +147,6 @@ struct AppLockTests {
         await lock.setRequired(true)
         #expect(lock.required && lock.state == .unlocked && lock.message == nil)
         #expect(defaults.object(forKey: AppLock.settingKey) as? Bool == true)
-
-        // Screenshots still show the lock on and passed.
-        auth.hasPasscode = false
-        #expect(makeLock(passedForPicture: true).state == .unlocked)
     }
 
     @Test func passcodeRemovedWhileAwayNeverRelocks() async {
@@ -418,11 +428,9 @@ struct AppLockTests {
         #expect(!AppLock.isOn(in: defaults))
     }
 
-    @Test func bypassAndPicture() {
+    @Test func bypassIsOff() {
         let bypass = makeLock(bypass: true)
         #expect(bypass.state == .disabled && !bypass.takeAutoAsk(sceneActive: true))
-        let picture = makeLock(passedForPicture: true)
-        #expect(picture.state == .unlocked && picture.authContext == nil)
     }
 
     @Test func accessFollowsTheLock() async {
@@ -453,12 +461,11 @@ struct AppLockTests {
     }
 }
 
-// MARK: - Fable review §2: the relock on a monotonic clock
+// MARK: - The relock on a monotonic clock
 
 extension AppLockTests {
     /// The device's clock set back while Darko is in the background: two hours away with a 1-minute relock still
-    /// locks, and the lock's context (what saved Mac passwords are read with) goes (ported from the review's
-    /// `review_B_clockSetBackSkipsTheRelock`).
+    /// locks, and the lock's context (what saved Mac passwords are read with) goes.
     @Test func clockSetBackStillRelocks() async {
         let lock = await unlocked()
         #expect(lock.relockAfter == .oneMinute)

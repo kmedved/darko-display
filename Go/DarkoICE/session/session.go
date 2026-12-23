@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/pion/ice/v4"
 )
@@ -36,8 +35,7 @@ const (
 	TxSlots = 128
 )
 
-// Send results, matching darko_ice_send. (-1, formerly "ring full", is no longer returned: a full
-// ring drops its oldest datagram and queues the new one.)
+// Send results, matching darko_ice_send.
 const (
 	SendOK        = 0
 	SendBadLength = -2 // zero length or longer than MaxPacket
@@ -57,17 +55,6 @@ const (
 	StateClosed
 )
 
-// Route mirrors DARKO_ICE_ROUTE_*.
-type Route uint32
-
-const (
-	RouteUnknown Route = iota
-	RouteHost
-	RouteSrflx
-	RoutePrflx
-	RouteRelay
-)
-
 // RelayProtocol mirrors DARKO_ICE_RELAY_*.
 type RelayProtocol uint32
 
@@ -81,11 +68,8 @@ const (
 
 // Path describes the selected candidate pair (darko_ice_path_t).
 type Path struct {
-	Route         Route
+	Relayed       bool // either end is a relay candidate
 	RelayProtocol RelayProtocol
-	LocalIsIPv6   bool
-	RTT           time.Duration
-	LocalAddr     string
 	RemoteAddr    string
 }
 
@@ -121,11 +105,11 @@ type Session struct {
 	closeMu  sync.Mutex // held for the whole of Close, so a concurrent Close also waits
 	finished bool
 
-	connMu   sync.Mutex
-	conn     *ice.Conn
-	ioClosed bool
-	ioWG     sync.WaitGroup
-	done     chan struct{}
+	connMu     sync.Mutex
+	connecting bool
+	ioClosed   bool
+	ioWG       sync.WaitGroup
+	done       chan struct{}
 
 	// Receive ring. The reader goroutine owns slot (rxHead+rxCount) % RxSlots while it reads into
 	// it; RecvBatch only reads published slots, [rxHead, rxHead+rxCount).
@@ -136,35 +120,24 @@ type Session struct {
 	rxHead     int
 	rxCount    int
 	rxNotified bool
-	rxDropped  atomic.Uint64
 
 	// Transmit ring, [txHead, txHead+txCount). Send fills slot (txHead+txCount) % TxSlots, first
 	// evicting the head when the ring is full. The writer copies the head into txOut and frees its
 	// slot under txMu, so no slot is ever read outside the lock and eviction is always safe.
-	txMu      sync.Mutex
-	txBuf     []byte
-	txLens    [TxSlots]uint16
-	txHead    int
-	txCount   int
-	txOut     []byte // the writer's own copy of the datagram it is sending
-	txWake    chan struct{}
-	txDropped atomic.Uint64
+	txMu    sync.Mutex
+	txBuf   []byte
+	txLens  [TxSlots]uint16
+	txHead  int
+	txCount int
+	txOut   []byte // the writer's own copy of the datagram it is sending
+	txWake  chan struct{}
 }
 
 // New creates an agent. No callback runs before New returns.
 func New(cfg Config, cb Callbacks) (*Session, error) {
-	if cb == nil {
-		return nil, errors.New("darko_ice: nil callbacks")
-	}
-	if cfg.Role != RoleControlling && cfg.Role != RoleControlled {
-		return nil, fmt.Errorf("darko_ice: role %d is neither CONTROLLING (1) nor CONTROLLED (2)", cfg.Role)
-	}
 	maxPacket := cfg.MaxPacket
 	if maxPacket == 0 {
 		maxPacket = DefaultMaxPacket
-	}
-	if maxPacket < 0 || maxPacket > RxSlotSize {
-		return nil, fmt.Errorf("darko_ice: max_packet %d is outside 1...%d", maxPacket, RxSlotSize)
 	}
 	urls, err := ParseICEServers(cfg.ICEServersJSON)
 	if err != nil {
@@ -196,10 +169,6 @@ func New(cfg Config, cb Callbacks) (*Session, error) {
 
 // MaxPacket is the largest datagram Send accepts.
 func (s *Session) MaxPacket() int { return s.maxPacket }
-
-// Dropped reports datagrams dropped so far: receive ring full or oversize, and the oldest queued
-// datagrams the transmit ring evicted to make room.
-func (s *Session) Dropped() (rx, tx uint64) { return s.rxDropped.Load(), s.txDropped.Load() }
 
 // LocalCredentials returns this agent's ICE ufrag and password.
 func (s *Session) LocalCredentials() (ufrag, pwd string, err error) {
@@ -233,15 +202,15 @@ func (s *Session) AddRemoteCandidate(candidate string) error {
 }
 
 // Connect starts connectivity checks and returns at once: Dial when controlling, Accept when
-// controlled. After Restart it only installs the peer's new credentials.
+// controlled. Once only.
 func (s *Session) Connect(remoteUfrag, remotePwd string) error {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	if s.ioClosed || s.closed.Load() {
 		return ErrClosed
 	}
-	if s.conn != nil {
-		return s.agent.SetRemoteCredentials(remoteUfrag, remotePwd)
+	if s.connecting {
+		return errors.New("darko_ice: already connecting")
 	}
 
 	var (
@@ -256,34 +225,15 @@ func (s *Session) Connect(remoteUfrag, remotePwd string) error {
 	if err != nil {
 		return err
 	}
-	s.conn = conn
+	s.connecting = true
 	s.ioWG.Add(2)
 	go s.readLoop(conn)
 	go s.writeLoop(conn)
 	return nil
 }
 
-// Restart performs an ICE restart in place: new local credentials, all candidates dropped. A
-// non-empty iceServersJSON replaces the STUN/TURN servers. Then call LocalCredentials, Gather, and
-// Connect with the peer's new credentials. The rings and the reader and writer survive.
-func (s *Session) Restart(iceServersJSON string) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	if iceServersJSON != "" {
-		urls, err := ParseICEServers(iceServersJSON)
-		if err != nil {
-			return err
-		}
-		if err := s.agent.UpdateOptions(ice.WithUrls(urls)); err != nil {
-			return err
-		}
-	}
-	return s.agent.Restart("", "")
-}
-
 // Send queues one datagram for the writer goroutine and returns SendOK. It never blocks. When the
-// ring is full it evicts the oldest queued datagram (counted in Dropped) to make room.
+// ring is full it evicts the oldest queued datagram to make room.
 func (s *Session) Send(pkt []byte) int {
 	n := len(pkt)
 	if n == 0 || n > s.maxPacket {
@@ -296,7 +246,6 @@ func (s *Session) Send(pkt []byte) int {
 	if s.txCount == TxSlots {
 		s.txHead = (s.txHead + 1) % TxSlots
 		s.txCount--
-		s.txDropped.Add(1)
 	}
 	slot := (s.txHead + s.txCount) % TxSlots
 	copy(s.txBuf[slot*s.maxPacket:], pkt)
@@ -322,12 +271,10 @@ func (s *Session) RecvBatch(buf []byte, lens []uint16) int {
 	off, k := 0, 0
 	for k < len(lens) && s.rxCount > 0 {
 		n := int(s.rxLens[s.rxHead])
-		if off+n > len(buf) {
-			if k > 0 {
-				break
-			}
-			s.rxDropped.Add(1) // larger than the caller's whole buffer
-		} else {
+		if off+n > len(buf) && k > 0 {
+			break
+		}
+		if off+n <= len(buf) { // else larger than the caller's whole buffer: dropped
 			base := s.rxHead * RxSlotSize
 			copy(buf[off:off+n], s.rxBuf[base:base+n])
 			lens[k] = uint16(n) //nolint:gosec // n <= RxSlotSize
@@ -352,7 +299,7 @@ func (s *Session) SelectedPath() (Path, bool) {
 	if err != nil || pair == nil {
 		return Path{}, false
 	}
-	return s.describe(pair.Local, pair.Remote), true
+	return describe(pair.Local, pair.Remote), true
 }
 
 // Close closes the agent and its sockets. It is idempotent and safe to call concurrently: every
@@ -416,15 +363,11 @@ func (s *Session) handleState(state ice.ConnectionState) {
 }
 
 func (s *Session) handleSelectedPair(local, remote ice.Candidate) {
-	if s.closed.Load() {
-		return
-	}
-	path := s.describe(local, remote)
 	if !s.enter() {
 		return
 	}
 	defer s.leave()
-	s.cb.OnSelectedPath(path)
+	s.cb.OnSelectedPath(describe(local, remote))
 }
 
 func (s *Session) fireReadable() {
@@ -450,7 +393,6 @@ func (s *Session) readLoop(conn *ice.Conn) {
 		n, err := conn.Read(dst)
 		if err != nil {
 			if errors.Is(err, io.ErrShortBuffer) { // larger than RxSlotSize: consumed and dropped
-				s.rxDropped.Add(1)
 				continue
 			}
 			return // the agent is closed
@@ -464,7 +406,6 @@ func (s *Session) readLoop(conn *ice.Conn) {
 		if full {
 			if s.rxCount == RxSlots {
 				s.rxMu.Unlock()
-				s.rxDropped.Add(1)
 				continue
 			}
 			slot = (s.rxHead + s.rxCount) % RxSlots
@@ -514,42 +455,11 @@ func (s *Session) writeLoop(conn *ice.Conn) {
 }
 
 // describe maps a candidate pair to a Path.
-func (s *Session) describe(local, remote ice.Candidate) Path {
-	path := Path{
-		Route:         routeFor(local.Type(), remote.Type()),
+func describe(local, remote ice.Candidate) Path {
+	return Path{
+		Relayed:       local.Type() == ice.CandidateTypeRelay || remote.Type() == ice.CandidateTypeRelay,
 		RelayProtocol: relayProtocolOf(local),
-		LocalIsIPv6:   local.NetworkType().IsIPv6(),
-		LocalAddr:     hostPort(local),
-		RemoteAddr:    hostPort(remote),
-	}
-	if stats, ok := s.agent.GetSelectedCandidatePairStats(); ok && stats.LocalCandidateID == local.ID() {
-		path.RTT = time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
-	}
-	return path
-}
-
-func routeFor(local, remote ice.CandidateType) Route {
-	if local == ice.CandidateTypeRelay || remote == ice.CandidateTypeRelay {
-		return RouteRelay
-	}
-	if local == ice.CandidateTypeHost {
-		switch remote {
-		case ice.CandidateTypeServerReflexive:
-			return RouteSrflx
-		case ice.CandidateTypePeerReflexive:
-			return RoutePrflx
-		default:
-		}
-	}
-	switch local {
-	case ice.CandidateTypeHost:
-		return RouteHost
-	case ice.CandidateTypeServerReflexive:
-		return RouteSrflx
-	case ice.CandidateTypePeerReflexive:
-		return RoutePrflx
-	default:
-		return RouteUnknown
+		RemoteAddr:    net.JoinHostPort(remote.Address(), strconv.Itoa(remote.Port())),
 	}
 }
 
@@ -558,12 +468,7 @@ func relayProtocolOf(local ice.Candidate) RelayProtocol {
 	if !ok {
 		return RelayNone
 	}
-	return ParseRelayProtocol(relay.RelayProtocol())
-}
-
-// ParseRelayProtocol maps pion's CandidateRelay.RelayProtocol() string.
-func ParseRelayProtocol(protocol string) RelayProtocol {
-	switch protocol {
+	switch relay.RelayProtocol() {
 	case "udp":
 		return RelayUDP
 	case "tcp":
@@ -596,8 +501,4 @@ func mapState(state ice.ConnectionState) (State, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func hostPort(c ice.Candidate) string {
-	return net.JoinHostPort(c.Address(), strconv.Itoa(c.Port()))
 }

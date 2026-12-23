@@ -1,14 +1,5 @@
-// darko-display (MIT). How the session is shown on this device right now (UI blueprint §6, §8): the layout the posture
-// gives, the picture's `PresentationMode`, the input deck's engines (DuoDerived's `TrackpadEngine` and
-// `DirectTouchEngine`, the app's `MacKeyboardEngine`, all sending through the session's `InputGate`; a pointer the
-// picture's touch puts down becomes the trackpad's too), and what a layout
-// change asks for (`LayoutTransition`): held input released, geometry frozen on the cover and the inner presentation
-// kept for the unfold, then a pane-sized request once the layout has settled for half a second.
-// M2: the trackpad's push past a screen's edge goes to `MultiScreenModel` (and the deck carries on from the Host's
-// answer); the input lease's pause lifts everything held here; the cover opens on a locked Mac's password field
-// (unless it is expected to unlock by itself) and keeps the place last tapped above the keyboard; the Mac's full
-// display width (HOST_DISPLAY) sizes the cover's Mac. Fable review: the floating capsule's auto-hide
-// (`controlsAutoHide`) and what covers it (`controlsCovered`: nothing hides it from under a presentation).
+// darko-display (MIT). How the session is shown on this device right now: the layout the posture gives, the picture's
+// `PresentationMode`, the input deck's engines (all sending through the session's `InputGate`), and the cover's place.
 import CoreGraphics
 import DarkoCore
 import DuoDerived
@@ -36,8 +27,6 @@ final class SessionPresentationModel {
     var typing = false
     /// The input deck (click column, trackpad, modifier band) is shown where the layout offers one.
     var deckWanted = true
-    /// The fitted presentation's local zoom kept while on the cover, for the unfold.
-    private(set) var savedPresentation: PresentationMode?
     /// The picture is behind the lock: the display link pauses.
     var pictureLocked = false
     /// The Connection sheet is up.
@@ -70,7 +59,7 @@ final class SessionPresentationModel {
         self.layout = layout ?? model.layout
         model.layout = self.layout
         model.geometryFrozen = self.layout.isCover
-        // Edge crossing (extras blueprint §3.3): the push asks the session, the Host's answer places the pointer.
+        // Edge crossing: the push asks the session, the Host's answer places the pointer.
         let multiScreen = model.multiScreen
         trackpad.onPushPastEdge = { [weak multiScreen] x, y, w, h in
             multiScreen?.pushPastEdge(x: x, y: y, width: w, height: h) ?? false
@@ -78,8 +67,9 @@ final class SessionPresentationModel {
         let pad = trackpad
         multiScreen.onSwitchEnded = { [weak pad] point in pad?.switchEnded(at: point) }
         multiScreen.onCrossingSlide = { [weak self] dx, dy in self?.canvas?.crossingSlide(dx: dx, dy: dy) }
-        // The input lease paused (a stalled link, or the Mac resyncing): nothing held here survives it.
-        model.darko.onInputLeasePaused = { [weak self] _ in self?.inputLeasePaused() }
+        // The input lease paused (a stalled link, or the Mac resyncing): nothing held here survives it or is replayed.
+        // The session lifts the Mac's side.
+        model.darko.onInputLeasePaused = { [weak self] _ in self?.releaseLocalInput() }
         model.onReleaseHeldInput = { [weak self] in self?.releaseLocalInput() }
         controlsAutoHide.mayHide = { [weak self] in self?.controlsMayHide ?? false }
     }
@@ -114,34 +104,22 @@ final class SessionPresentationModel {
 
     /// The posture or the window changed the layout.
     func layoutChanged(to new: ClientLayout) {
-        let old = layout
-        guard new != old else { return }
-        let t = LayoutTransition.between(old, new, source: model.source)
+        guard new != layout else { return }
+        let t = LayoutTransition.between(layout, new, source: model.source)
         if t.releasesHeldInput { releaseHeldInput() }
-        if t.savesPresentation { savedPresentation = PresentationMode.resolve(view: model.view, layout: old) }
         layout = new
         model.layout = new
-        if t.freezesGeometry || new.isCover {
-            model.geometryFrozen = true
+        model.geometryFrozen = new.isCover
+        if new.isCover {
             settleWork?.cancel()
             typing = false
         }
-        if t.restoresPresentation || !new.isCover {
-            model.geometryFrozen = false
-            savedPresentation = nil
+        if t.resendsGeometryAfterSettle {
+            // Once the layout has settled, the pane's size goes to the Mac (Fit to Screen).
+            settleWork?.cancel()
+            settleWork = after(LayoutTransition.settleDelay) { [model] in model.paneSettled(model.pane) }
         }
-        if t.resendsGeometryAfterSettle { scheduleSettle() }
         model.applyLayoutDefaultsIfUnchosen(for: new)
-    }
-
-    /// After `LayoutTransition.settleDelay` without another change, the pane's size goes to the Mac (Fit to Screen).
-    private func scheduleSettle() {
-        settleWork?.cancel()
-        settleWork = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(LayoutTransition.settleDelay))
-            guard !Task.isCancelled, let self, !self.layout.isCover else { return }
-            self.model.paneSettled(self.model.pane)
-        }
     }
 
     /// The picture pane settled at `size` (the canvas's own half-second debounce).
@@ -173,12 +151,6 @@ final class SessionPresentationModel {
         touch.releaseAll()
         keyboard.releaseAll()
         canvas?.releaseHeldInput()
-    }
-
-    /// The input lease paused (DarkoEngine: no fresh lease, or the Mac's generation changed): the deck, the band's
-    /// modifiers and the picture's gesture let go at once (the session lifts the Mac's side). Nothing is replayed.
-    func inputLeasePaused() {
-        releaseLocalInput()
     }
 
     // MARK: The cover
@@ -246,7 +218,7 @@ final class SessionPresentationModel {
     }
 
     /// The keyboard went down by itself (the KeyBar's Hide Keyboard, a hardware keyboard attached): the Keyboard
-    /// toggles follow (Carbon B.5).
+    /// toggles follow.
     func softwareKeyboardHidden() {
         if typing { typing = false }
     }

@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyWatchdog.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public; the clock, the wall clock, the hard exit, the relaunch, the record's place, the backup exit's delay, the log and its flush are injectable (Hooks), so tests run the watchdog's look (`check`) with a stand-in for `_exit` and `open`; the record is ~/Library/Application Support/Darko Host/curtain-watchdog; the decisions are CurtainPolicy's (watchdogFires, reopens, reopenCommand); Stats and HostLog are replaced by the injected log and flush; with "Lock This Mac When the Curtain Lifts" (`locksOnEnd`) the end locks this Mac first (the injected `lock`, bounded by `lockWait` and the backup exit), and CurtainScreenLock is that lock (login.framework's SACLockScreenImmediate, ⌃⌘Q as the fallback, the session's own reading awaited), which the glue's Quit uses too.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyWatchdog.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -7,8 +7,8 @@ import CoreGraphics
 import Darwin
 import os
 
-/// A hung Host must not leave this Mac's screens black. Sill's probe G0 saw a stopped process keep its
-/// black window for as long as it was stopped, and a killed one's go within 16 ms: only the end of the
+/// A hung Host must not leave this Mac's screens black. A stopped process keeps its black window for as
+/// long as it is stopped, and a killed one's goes within 16 ms (measured): only the end of the
 /// process lifts a hung Host's black. So while the curtain is up (`arm` … `disarm`) the main actor beats
 /// once a second (`beat`, every `CurtainPolicy.beat`), and a timer on this watchdog's own queue looks once
 /// a second (`check`). Beats stopped for `CurtainPolicy.hangLimit` (10 s, on CLOCK_UPTIME_RAW, which stops

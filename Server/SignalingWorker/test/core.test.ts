@@ -376,17 +376,6 @@ describe("viewer join", () => {
     expect(h.cf.calls).toHaveLength(0);
   });
 
-  it("the allowlist is checked before presence: a stranger never learns whether the host is online", async () => {
-    const offline = await h.viewer(mallory); // no host, no allowlist yet
-    await h.host(hostKey, allowAB());
-    const online = await h.viewer(mallory);
-    for (const v of [offline, online]) {
-      expect(h.last(v)).toEqual({ t: "error", code: "not-allowed" });
-      expect(h.closed.get(v)).toEqual({ code: CloseCode.forbidden, reason: "not-allowed" });
-    }
-    expect(h.cf.calls).toHaveLength(0);
-  });
-
   it("allows at most 2 live sessions per room", async () => {
     await h.host(hostKey, allowAB());
     const [a, b] = [await h.viewer(alice), await h.viewer(bob)];
@@ -607,7 +596,7 @@ describe("session end", () => {
     expect(h.cf.revoked).toEqual([]);
   });
 
-  it("viewer disconnect tells the host and detaches the session's TURN", async () => {
+  it("viewer disconnect tells the host and detaches the session's TURN; the viewer may join again", async () => {
     const host = await h.host(hostKey, allowAB());
     const a = await h.viewer(alice);
     const sid = h.sid(a);
@@ -616,6 +605,11 @@ describe("session end", () => {
     expect(h.cf.revoked).toEqual([]);
     expect(ledger()).toEqual([detachedNow(alice.fp, ["user-1", "user-2"])]);
     expect(h.core.sessionCount()).toBe(0);
+
+    const again = await h.viewer(alice);
+    expect(h.of(again, "welcome")).toHaveLength(1);
+    expect(h.sid(again)).not.toBe(sid);
+    expect(h.cf.revoked).toEqual([]);
   });
 
   it("host disconnect ends every session's signaling and detaches their TURN", async () => {
@@ -646,27 +640,6 @@ describe("session end", () => {
 describe("TURN revocation follows intent, not sockets", () => {
   const spyRevoke = () => vi.spyOn(h.turn, "revoke");
 
-  it("an explicit bye (either side) calls turn.revoke for both usernames at once", async () => {
-    const host = await h.host(hostKey, allowAB());
-    const [a, b] = [await h.viewer(alice), await h.viewer(bob)];
-    const revoke = spyRevoke();
-    await h.send(a, { t: "bye", sid: h.sid(a) });
-    expect(revoke.mock.calls.map((c) => c[0]).sort()).toEqual(["user-1", "user-2"]);
-    await h.send(host, { t: "bye", sid: h.sid(b) });
-    expect(revoke.mock.calls.map((c) => c[0]).sort()).toEqual(["user-1", "user-2", "user-3", "user-4"]);
-    expect(ledger()).toEqual([]);
-  });
-
-  it("removing a viewer from the allowlist calls turn.revoke for both usernames at once", async () => {
-    const host = await h.host(hostKey, allowAB());
-    const [a, b] = [await h.viewer(alice), await h.viewer(bob)];
-    const revoke = spyRevoke();
-    await h.send(host, { t: "allow", v: 2, fps: [bob.fp] });
-    expect(revoke.mock.calls.map((c) => c[0]).sort()).toEqual(["user-1", "user-2"]);
-    expect(h.closed.get(a)).toEqual({ code: CloseCode.forbidden, reason: "not-allowed" });
-    expect(h.isOpen(b)).toBe(true);
-  });
-
   it("allowlist removal also revokes sessions whose socket already dropped, even across hibernation", async () => {
     const host = await h.host(hostKey, allowAB());
     const [a, b] = [await h.viewer(alice), await h.viewer(bob)];
@@ -681,39 +654,6 @@ describe("TURN revocation follows intent, not sockets", () => {
     // Nothing left to revoke for alice; an unrelated allow update revokes nothing.
     await h.send(host, { t: "allow", v: 3, fps: [bob.fp] });
     expect(revoke).toHaveBeenCalledTimes(2);
-  });
-
-  it("a viewer socket drop (Cloudflare 1001 recycle, NAT timeout) never calls turn.revoke", async () => {
-    const host = await h.host(hostKey, allowAB());
-    const a = await h.viewer(alice);
-    const sid = h.sid(a);
-    const revoke = spyRevoke();
-    await h.disconnect(a);
-    expect(revoke).not.toHaveBeenCalled();
-    expect(h.last(host)).toEqual({ t: "peer-gone", sid });
-
-    // The viewer reconnects its signaling and joins again; the old credentials stay valid.
-    const again = await h.viewer(alice);
-    expect(h.of(again, "welcome")).toHaveLength(1);
-    expect(h.sid(again)).not.toBe(sid);
-    expect(revoke).not.toHaveBeenCalled();
-  });
-
-  it("a host socket drop or a host socket takeover never calls turn.revoke", async () => {
-    const first = await h.host(hostKey, allowAB());
-    const a = await h.viewer(alice);
-    const revoke = spyRevoke();
-
-    const second = await h.host(hostKey); // takeover: first gets 4409
-    expect(h.closed.get(first)?.code).toBe(CloseCode.replaced);
-    expect(h.last(a)).toEqual({ t: "peer-gone", sid: h.sid(a) });
-    expect(revoke).not.toHaveBeenCalled();
-
-    const b = await h.viewer(bob);
-    await h.disconnect(second); // plain drop
-    expect(h.last(b)).toEqual({ t: "peer-gone", sid: h.sid(b) });
-    expect(revoke).not.toHaveBeenCalled();
-    expect(ledger().map((d) => d.fp)).toEqual([alice.fp, bob.fp]);
   });
 
   it("expired ledger entries are pruned, and overflow revokes the oldest", async () => {

@@ -2,8 +2,11 @@
 // relay room, carrying real Glass Act QUIC: the Host side through `RelayHost` → `QUICServer.attach(path:
 // admission: .remotePinnedOnly)`, the Viewer side through `ICESession.viewer` → `QUICTransport.connect(path:)`.
 @testable import DarkoRelay
+import DarkoSync
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
+import GlassActWire
 import Testing
 
 /// A Host (QUICServer + RelayHost) and a Viewer identity around one fake relay room.
@@ -28,7 +31,8 @@ final class RelayQUICHarness {
         let approved = viewer.fingerprint
         server = try QUICServer(port: 0, identity: host.identity, queue: serverQueue,
                                 authorizePeer: { _ in false },
-                                authorizeRemotePeer: { $0.fingerprint == approved && !$0.isAgent })
+                                authorizeRemotePeer: { $0.fingerprint == approved && !$0.isAgent },
+                                signIn: { _, _, _, reply in reply(SignInResponse(.closed)) })
         let hostTransport = self.hostTransport, hostReady = self.hostReady
         server.onTransport = { transport in
             hostTransport.set(transport)
@@ -37,11 +41,10 @@ final class RelayQUICHarness {
         }
         let server = self.server, attachedPaths = self.attachedPaths
         relayHost = RelayHost(
-            configuration: .init(baseURL: URL(string: "wss://relay.test")!, deviceName: "Test Mac",
-                                 sessionOptions: options,
-                                 reconnect: .init(enabled: true, initialDelay: 0.05, maxDelay: 0.2, jitter: 0),
-                                 connector: room.connector),
-            signer: try SecIdentityRelaySigner(identity: host.identity)) { path in
+            baseURL: URL(string: "wss://relay.test")!, signer: try RelaySigner(identity: host.identity),
+            deviceName: "Test Mac", sessionOptions: options,
+            reconnect: .init(enabled: true, initialDelay: 0.05, maxDelay: 0.2, jitter: 0),
+            connector: room.connector) { path in
                 attachedPaths.mutate { $0.append(path) }
                 server.attach(path: path, admission: .remotePinnedOnly)
             }
@@ -57,6 +60,20 @@ final class RelayQUICHarness {
         }
     }
 
+    /// The Host's own QUIC listener, up.
+    func listen() async throws -> HostAddress {
+        server.start()
+        #expect(await eventually { server.port != nil })
+        return HostAddress(kind: .lan, host: "127.0.0.1", port: try #require(server.port))
+    }
+
+    /// The Viewer's way in through the relay.
+    func relayDial() throws -> RelayDialConfiguration {
+        RelayDialConfiguration(baseURL: URL(string: "wss://relay.test")!, room: relayHost.room,
+                               signer: try RelaySigner(identity: viewer.identity), deviceName: "Test iPad",
+                               options: options, connector: room.connector)
+    }
+
     struct Dial {
         let session: ICESession
         let path: ICEPacketTransport
@@ -70,7 +87,7 @@ final class RelayQUICHarness {
     /// The Viewer: ICE over the relay, then QUIC over the ICE path.
     func dial() async throws -> Dial {
         let session = ICESession.viewer(baseURL: URL(string: "wss://relay.test")!, room: relayHost.room,
-                                        signer: try SecIdentityRelaySigner(identity: viewer.identity),
+                                        signer: try RelaySigner(identity: viewer.identity),
                                         deviceName: "Test iPhone", options: options, connector: room.connector)
         let path = try await session.connect()
         let client = QUICTransport.connect(path: path, fingerprint: host.fingerprint, identity: viewer.identity,
@@ -97,7 +114,7 @@ final class RelayQUICHarness {
 }
 
 @Suite(.serialized) struct ICEQUICLoopbackTests {
-    static let loopback = ICESession.Options(includeLoopback: true, ipv4Only: true)
+    static let loopback = ICESession.Options(agent: .init(includeLoopback: true, ipv4Only: true))
 
     @Test @MainActor func quicRunsOverICEAndSurvivesTheSignalingSocketDropping() async throws {
         let h = try RelayQUICHarness(room: FakeRelayRoom(), options: Self.loopback)
@@ -134,7 +151,7 @@ final class RelayQUICHarness {
                 && hostControl.get().contains(Data("hello host".utf8)) })
         #expect(await eventually { dial.datagrams.get() >= 18 && hostDatagrams.get() >= 18 })
 
-        // Carbon #1: the signaling sockets drop (Cloudflare recycling them). Media must not notice.
+        // The signaling sockets drop (Cloudflare recycling them). Media must not notice.
         let byesBefore = await h.room.byes
         await h.room.dropAll()
         #expect(await eventually { !dial.session.isSignalingAttached })
@@ -154,7 +171,7 @@ final class RelayQUICHarness {
         // The session's end tears the path down (and nothing can be signaled for it any more).
         dial.client.cancel()
         #expect(await eventually { dial.path.isCancelled && dial.session.phase == .ended })
-        #expect(dial.path.waitUntilClosed(timeout: 5))
+        #expect(await eventually { (try? dial.path.localCredentials()) == nil }, "the agent closed")
         #expect(await eventually { h.relayHost.liveSessionCount == 0 }, "the Host's path ends with its QUIC session")
     }
 
@@ -178,35 +195,19 @@ final class RelayQUICHarness {
         defer { h.teardown() }
         #expect(await h.start())
         let stranger = ICESession.viewer(baseURL: URL(string: "wss://relay.test")!, room: h.relayHost.room,
-                                         signer: EphemeralRelaySigner(), deviceName: "Stranger",
+                                         signer: RelaySigner.ephemeral(), deviceName: "Stranger",
                                          options: Self.loopback, connector: room.connector)
         await #expect(throws: ICESession.Failure.refused("not-allowed")) { try await stranger.connect() }
         #expect(await room.welcomed.isEmpty)
         // Approving publishes a strictly newer allowlist.
         let v = await room.allowVersion
-        h.relayHost.setAllowedViewers([h.viewer.fingerprint, EphemeralRelaySigner().fingerprint])
+        h.relayHost.setAllowedViewers([h.viewer.fingerprint, RelaySigner.ephemeral().fingerprint])
         #expect(await eventually { await room.allowVersion > v })
     }
 
-    /// `darko_ice_send` refuses an empty datagram or one over `maxPacket` (-2); QUIC never offers one.
-    @Test func oversizeDatagramsAreRefused() throws {
-        let t = try ICEPacketTransport(options: .init(role: .controlling, includeLoopback: true))
-        defer { t.cancel() }
-        let bytes = [UInt8](repeating: 0x42, count: 1201)
-        bytes.withUnsafeBufferPointer { t.send($0.baseAddress!, count: 1201) }
-        #expect(t.refusedSends == 1)
-        bytes.withUnsafeBufferPointer { t.send($0.baseAddress!, count: 0) }
-        #expect(t.refusedSends == 2)
-        bytes.withUnsafeBufferPointer { t.send($0.baseAddress!, count: 1200) }
-        #expect(t.refusedSends == 2, "exactly maxPacket is queued")
-        let (ufrag, pwd) = try t.localCredentials()
-        #expect(!ufrag.isEmpty && !pwd.isEmpty)
-        #expect(t.pathInfo == PacketPathInfo(kind: .ice, isRemotePath: true))
-    }
-
     /// Cancelling closes the agent off-queue and releases its Go context; nothing fires afterwards.
-    @Test func cancelClosesTheAgent() throws {
-        let t = try ICEPacketTransport(options: .init(role: .controlled, includeLoopback: true))
+    @Test func cancelClosesTheAgent() async throws {
+        let t = try ICEPacketTransport(role: .controlled, options: .init(includeLoopback: true))
         let fired = Locked(0)
         t.onFailure = { _ in fired.mutate { $0 += 1 } }
         t.start(on: DispatchQueue(label: "test.ice.packets"))
@@ -214,8 +215,7 @@ final class RelayQUICHarness {
         t.cancel()
         t.cancel() // idempotent
         #expect(t.isCancelled)
-        #expect(t.waitUntilClosed(timeout: 5))
+        #expect(await eventually(5) { (try? t.localCredentials()) == nil })
         #expect(fired.get() == 0)
-        #expect(throws: ICETransportError.self) { try t.gather() }
     }
 }

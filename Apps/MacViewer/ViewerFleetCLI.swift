@@ -1,17 +1,14 @@
-// Darko Viewer's fleet command line (DEC-05 / DEC-06): `Darko Viewer --fleet <verb>`. The Viewer is sandboxed, so
-// scripts/darko-fleet starts it with `open -W -n -g -j … --args --fleet --emit-exit-trailer …` in the logged-in
-// session (its keychain and iCloud); `--emit-exit-trailer` carries the exit code `open -W` drops. It runs before AppKit
-// or any window (`handleViewerCLI`), never makes a key, and never kills or force-quits the running Viewer:
+// Darko Viewer's fleet command line: `Darko Viewer --fleet <verb>`. The Viewer is sandboxed, so scripts/darko-fleet
+// starts it with `open -W -n -g -j … --args --fleet --emit-exit-trailer …` in the logged-in session (its keychain and
+// iCloud); `--emit-exit-trailer` carries the exit code `open -W` drops. It runs before AppKit or any window
+// (`handleViewerCLI`), and never kills or force-quits the running Viewer:
 //
 // - Reads (`status`, `diag`, `hosts list`, `pins list`) read the files as they are; nothing syncs or hands over.
 // - Directory changes (`hosts enroll|remove|sync`) take `directory.lock` from the running Viewer through its
-//   `fleet-handoff` marker (`DirectoryHandoffCoordinator` pauses its sync and takes the lock back after), edit a fresh
-//   `CloudHostDirectory` (or `LocalHostDirectory`; `hosts enroll` fetches iCloud's changes into it before it checks
-//   for a conflict), flush it to iCloud, and let go. `viewer_busy` (30) when the
-//   Viewer doesn't hand over within 10 s.
+//   `fleet-handoff` marker (`DirectoryHandoffCoordinator`), edit a fresh backend, flush it to iCloud, and let go.
 // - Pins (`known_host_keys`) change under their `FileStoreLock`; the running Viewer reloads them when the file changes.
 //
-// A change is only described (exit 10) until `--yes`. Exit codes: `FleetExit`.
+// A change is only described (exit 10) until `--yes`.
 
 import CloudKit
 import DarkoCore
@@ -22,174 +19,102 @@ import GlassActTransport
 
 /// The fleet files in the Viewer's container (`Darko Display` in its Application Support).
 enum ViewerFleetFiles {
-    static let statusName = "viewer-status.json"
-    static let auditName = "fleet-audit.log"
-
-    static var folder: URL { AppPaths.dataDirectory }
-    static var statusURL: URL { folder.appending(path: statusName) }
-    static var auditURL: URL { folder.appending(path: auditName) }
-    static var knownHostsURL: URL { folder.appending(path: IdentityFiles.knownHosts) }
+    static var statusURL: URL { AppPaths.dataDirectory.appending(path: "viewer-status.json") }
+    static var knownHostsURL: URL { AppPaths.dataDirectory.appending(path: IdentityFiles.knownHosts) }
 
     /// `viewer-status.json`: what the running Viewer is doing, as allowlisted diagnostics.
-    struct Status: Codable, Sendable {
+    struct Status: FleetStatus {
         var pid: Int32
         var updatedAt: Date
         var build: String
         var session: RedactedDiagnostics.Session
         var directory: RedactedDiagnostics.Directory
     }
-
-    /// The running Viewer's status: nil when there's none, or its process is gone.
-    static func liveStatus() -> Status? {
-        guard let status = FleetFiles.readJSON(Status.self, from: statusURL), status.pid != getpid(),
-              FleetFiles.isAlive(pid: status.pid) else { return nil }
-        return status
-    }
-
-    static var buildStamp: String {
-        RedactedDiagnostics.sanitizedBuild(version: BuildInfo.version, build: BuildInfo.build, commit: BuildInfo.commit)
-    }
 }
 
 @MainActor
 enum ViewerFleetCLI {
-    static let usage = FleetCLIRunner.usageText(tool: "Darko Viewer", verbs: [
-        "doctor                     Is this Mac ready: console user, iCloud, key (test signature), directory lock",
-        "status                     Saved Macs, pins, sync state and the running Viewer (reads only)",
-        "diag                       Diagnostics for AI: allowlisted, no addresses, names or keys",
-        "identity                   This Viewer's key (ga1…), its 64-hex ID and where it's kept (never makes one)",
-        "hosts list [--include-removed]",
-        "hosts enroll --name <name> --fingerprint <key> --address <host[:port]> [--address …]",
-        "             [--expect-old-key <key>] [--yes]",
-        "hosts remove <key-or-name> [--yes]",
-        "hosts sync                 Send and fetch the saved Macs now (iCloud builds)",
-        "pins list                  This Mac's pinned Host keys",
-        "pins forget <host:port-or-key> [--yes]",
-        "",
+    static let cli = FleetCLI(tool: "Darko Viewer", verbs: [
+        FleetVerb(path: "doctor",
+                  help: "Is this Mac ready: console user, iCloud, key (test signature), directory lock") { _ in
+            await doctor()
+        },
+        FleetVerb(path: "status", help: "Saved Macs, pins, sync state and the running Viewer (reads only)") { _ in
+            try status()
+        },
+        FleetVerb(path: "diag", help: "Diagnostics for AI: allowlisted, no addresses, names or keys") { _ in
+            try diag()
+        },
+        FleetVerb(path: "identity",
+                  help: "This Viewer's key (ga1…), its 64-hex ID and where it's kept (never makes one)") { _ in
+            .identity(name: "viewer-identity")
+        },
+        FleetVerb(path: "hosts list", flags: ["include-removed"], syntax: "[--include-removed]") { args in
+            try listHosts(includeRemoved: args.flags.contains("include-removed"))
+        },
+        FleetVerb(path: "hosts enroll", options: ["name", "fingerprint", "address", "expect-old-key"],
+                  syntax: "--name <name> --fingerprint <key> --address <host[:port]> [--address …]\n"
+                      + "               [--expect-old-key <key>] [--yes]") { try await enroll($0) },
+        FleetVerb(path: "hosts remove", operands: 1, syntax: "<key-or-name> [--yes]") { try await remove($0) },
+        FleetVerb(path: "hosts sync", help: "Send and fetch the saved Macs now (iCloud builds)") { args in
+            try await sync(dryRun: args.dryRun)
+        },
+        FleetVerb(path: "pins list", help: "This Mac's pinned Host keys") { _ in listPins() },
+        FleetVerb(path: "pins forget", operands: 1, syntax: "<host:port-or-key> [--yes]") { forgetPins($0) },
+    ], notes: [
         "<key> is a ga1… key string or 64 hex digits; the port defaults to 4433. Changes need --yes.",
         "Exit: 0 ok · 1 error · 2 usage · 10 needs --yes · 20 not ready · 30 busy · 40 key mismatch",
-    ])
+    ], reads: "The saved Macs")
 
-    static let handoffTimeout: Duration = .seconds(10)
-    static let flushTimeout: Duration = .seconds(15)
+    private static let handoffTimeout: Duration = .seconds(10)
+    private static let flushTimeout: Duration = .seconds(15)
     /// `hosts enroll`'s fetch before it checks for a conflict (`CloudHostDirectory.fetchForCLI`).
-    static let fetchTimeout: Duration = .seconds(10)
+    private static let fetchTimeout: Duration = .seconds(10)
     /// The iCloud account check before anything is taken or written.
-    static let accountTimeout: Duration = .seconds(5)
-
-    static func run(_ args: [String]) -> Int32 {
-        FleetCLIRunner.run(args, valueOptions: ["name", "fingerprint", "address", "expect-old-key"],
-                           flags: ["include-removed"], usage: usage) { await dispatch($0) }
-    }
-
-    static func dispatch(_ args: FleetArguments) async -> FleetResult {
-        let p = args.positionals
-        do {
-            switch p.prefix(2).joined(separator: " ") {
-            case "doctor" where p.count == 1:
-                try args.requireOnly([])
-                return await doctor()
-            case "status" where p.count == 1:
-                try args.requireOnly([])
-                return try status()
-            case "diag" where p.count == 1:
-                try args.requireOnly([])
-                return try diag()
-            case "identity" where p.count == 1:
-                try args.requireOnly([])
-                return identity()
-            case "hosts list" where p.count == 2:
-                try args.requireOnly(["include-removed"])
-                return try listHosts(includeRemoved: args.flags.contains("include-removed"))
-            case "hosts enroll" where p.count == 2:
-                try args.requireOnly(["name", "fingerprint", "address", "expect-old-key"])
-                return await enroll(args)
-            case "hosts remove" where p.count == 3:
-                try args.requireOnly([])
-                return await remove(p[2], args: args)
-            case "hosts sync" where p.count == 2:
-                try args.requireOnly([])
-                return await sync(dryRun: args.dryRun)
-            case "pins list" where p.count == 2:
-                try args.requireOnly([])
-                return listPins()
-            case "pins forget" where p.count == 3:
-                try args.requireOnly([])
-                return forgetPins(p[2], args: args)
-            default:
-                return .failure(.usage, code: "usage", "Unknown verb “\(p.joined(separator: " "))”.\n\n\(usage)")
-            }
-        } catch let error as FleetUsageError {
-            return .failure(.usage, code: "usage", "\(error.message)\n\n\(usage)")
-        } catch {
-            return .failure(.error, code: "unreadable", "The saved Macs can't be read: \(error.localizedDescription)")
-        }
-    }
+    private static let accountTimeout: Duration = .seconds(5)
 
     // MARK: doctor
 
     private static func doctor() async -> FleetResult {
-        var checks: [(name: String, state: String, detail: String, code: String?)] = []
-        var hints: [RedactedDiagnostics.Hint] = []
-        let console = FleetConsole.check
-        checks.append(("console user", console.state, console.detail, console.code))
-        if FleetConsole.isOtherUser { hints.append(.noConsoleUser) }
-        switch await iCloudAccount() {
+        let iCloud = switch await iCloudAccount() {
         case .notInThisBuild:
-            checks.append(("icloud", "ok", "this build keeps saved Macs on this Mac (no iCloud)", nil))
+            FleetCheck(name: "icloud", state: .ok, detail: "this build keeps saved Macs on this Mac (no iCloud)")
         case .available:
-            checks.append(("icloud", "ok", "signed in; saved Macs sync", nil))
+            FleetCheck(name: "icloud", state: .ok, detail: "signed in; saved Macs sync")
         case .signedOut:
-            checks.append(("icloud", "fail", "not signed in to iCloud", "icloud_signed_out"))
-            hints.append(.signInToICloud)
+            FleetCheck(name: "icloud", state: .fail, detail: "not signed in to iCloud", code: "icloud_signed_out",
+                       hint: .signInToICloud)
         case .unavailable(let why):
-            checks.append(("icloud", "fail", why, "icloud_unavailable"))
-            hints.append(.iCloudPaused)
+            FleetCheck(name: "icloud", state: .fail, detail: why, code: "icloud_unavailable", hint: .iCloudPaused)
         }
-        switch FleetIdentity.check(name: "viewer-identity") {
-        case .success(let id):
-            checks.append(("identity", "ok", "\(FleetKey.short(id.fingerprint)) in the \(id.storage.rawValue) · "
-                + "test signature verified", nil))
-        case .failure(let failure):
-            checks.append(("identity", "fail", failure.message, failure.code))
-            if let hint = failure.hint { hints.append(hint) }
-        }
+        var checks: [FleetCheck] = [.console, iCloud, .identity(name: "viewer-identity")]
         if let store = try? store() {
             let probe = DirectoryOwnerLock(store: store)
-            if (try? probe.tryAcquire()) == true {
-                probe.release()
-                checks.append(("directory lock", "ok", "free: no Viewer is syncing the saved Macs", nil))
-            } else {
-                checks.append(("directory lock", "ok", "held by the running Viewer (it hands over on request)", nil))
-            }
+            let free = (try? probe.tryAcquire()) == true
+            probe.release()
+            checks.append(FleetCheck(name: "directory lock", state: .ok, detail: free
+                ? "free: no Viewer is syncing the saved Macs"
+                : "held by the running Viewer (it hands over on request)"))
         }
-        if let live = ViewerFleetFiles.liveStatus() {
-            checks.append(("viewer", "ok", "running (pid \(live.pid)) · "
-                + (live.session.connected ? "connected" : "not connected"), nil))
+        if let live = ViewerFleetFiles.Status.live(at: ViewerFleetFiles.statusURL) {
+            checks.append(FleetCheck(name: "viewer", state: .ok, detail: "running (pid \(live.pid)) · "
+                + (live.session.connected ? "connected" : "not connected")))
         } else {
-            checks.append(("viewer", "warn", "not running", "viewer_not_running"))
+            checks.append(FleetCheck(name: "viewer", state: .warn, detail: "not running", code: "viewer_not_running"))
         }
-        let failed = checks.contains { $0.state == "fail" }
-        let lines = ["Darko Viewer doctor"] + checks.map {
-            "  \($0.state.padding(toLength: 5, withPad: " ", startingAt: 0)) \($0.name): \($0.detail)"
-        } + hintLines(hints)
-        return FleetResult(failed ? .preflightFailed : .ok, text: lines.joined(separator: "\n"), json: [
-            "checks": .array(checks.map { ["name": .string($0.name), "state": .string($0.state),
-                                           "detail": .string($0.detail), "code": FleetJSON($0.code)] }),
-            "hints": hintCodes(hints),
-        ])
+        return .doctor("Darko Viewer doctor", checks)
     }
 
-    // MARK: status, diag, identity
+    // MARK: status and diag
 
     private static func status() throws -> FleetResult {
         let store = try store()
         let metadata = try DirectorySyncMetadata(store: store)
         let pins = knownHosts().all
-        let live = ViewerFleetFiles.liveStatus()
+        let live = ViewerFleetFiles.Status.live(at: ViewerFleetFiles.statusURL)
         let directory = live?.directory ?? RedactedDiagnostics.Directory(metadata: metadata, syncStatus: idleSyncStatus)
         let hints = statusHints(live: live, directory: directory)
-        var lines = ["Darko Viewer \(ViewerFleetFiles.buildStamp) · \(RedactedDiagnostics.currentOS) · "
+        var lines = ["Darko Viewer \(BuildInfo.fleetStamp) · \(RedactedDiagnostics.currentOS) · "
                          + RedactedDiagnostics.currentArch,
                      "Saved Macs: \(metadata.hostCount) · \(metadata.tombstoneCount) removed · "
                          + "\(metadata.unsentCount) unsent · zone \(metadata.zoneMade ? "made" : "not made") · "
@@ -206,24 +131,24 @@ enum ViewerFleetCLI {
         } else {
             lines.append("Viewer: not running")
         }
-        lines += hintLines(hints)
+        lines += hints.lines
         return FleetResult(text: lines.joined(separator: "\n"), json: [
-            "build": .string(ViewerFleetFiles.buildStamp), "os": .string(RedactedDiagnostics.currentOS),
+            "build": .string(BuildInfo.fleetStamp), "os": .string(RedactedDiagnostics.currentOS),
             "directory": ["hostCount": .int(metadata.hostCount), "tombstoneCount": .int(metadata.tombstoneCount),
                           "unsentCount": .int(metadata.unsentCount), "zoneMade": .bool(metadata.zoneMade),
                           "hasSyncState": .bool(metadata.hasSyncState), "icloud": .bool(syncsWithICloud),
                           "syncStatus": .string(directory.syncStatus.rawValue)],
-            "pinCount": .int(pins.count), "viewer": viewerJSON, "hints": hintCodes(hints),
+            "pinCount": .int(pins.count), "viewer": viewerJSON, "hints": hints.codes,
         ])
     }
 
     private static func diag() throws -> FleetResult {
-        let live = ViewerFleetFiles.liveStatus()
+        let live = ViewerFleetFiles.Status.live(at: ViewerFleetFiles.statusURL)
         let directory = try live?.directory
             ?? RedactedDiagnostics.Directory(metadata: DirectorySyncMetadata(store: store()),
                                              syncStatus: idleSyncStatus)
         let diagnostics = RedactedDiagnostics(
-            app: .macViewer, build: ViewerFleetFiles.buildStamp,
+            app: .macViewer, build: BuildInfo.fleetStamp,
             localKey: (try? FleetIdentity.check(name: "viewer-identity").get())?.keyString,
             session: live?.session ?? .idle, directory: directory, hints: statusHints(live: live, directory: directory))
         return FleetResult(text: diagnostics.formattedText(),
@@ -233,27 +158,10 @@ enum ViewerFleetCLI {
     private static func statusHints(live: ViewerFleetFiles.Status?,
                                     directory: RedactedDiagnostics.Directory) -> [RedactedDiagnostics.Hint] {
         var hints: [RedactedDiagnostics.Hint] = []
-        if FleetConsole.isOtherUser { hints.append(.noConsoleUser) }
+        if FleetConsole.state == .otherUser { hints.append(.noConsoleUser) }
         if live == nil { hints.append(.viewerNotRunning) }
         hints += directory.hints
-        if let s = live?.session, s.connected {
-            if s.routeClass == .relay { hints.append(.relayedPath) }
-            if (s.rttMs ?? 0) > 100 { hints.append(.slowLink) }
-            if (s.inputLease?.totalDropped ?? 0) > 0 { hints.append(.inputLeaseDrops) }
-        }
-        return hints
-    }
-
-    private static func identity() -> FleetResult {
-        switch FleetIdentity.check(name: "viewer-identity") {
-        case .success(let id):
-            return FleetResult(text: "\(id.keyString)\nfingerprint: \(id.fingerprint)\nstorage: \(id.storage.rawValue)",
-                               json: ["key": .string(id.keyString), "fingerprint": .string(id.fingerprint),
-                                      "storage": .string(id.storage.rawValue), "signatureVerified": true])
-        case .failure(let failure):
-            return .failure(.preflightFailed, code: failure.code, failure.message,
-                            json: ["hints": hintCodes(failure.hint.map { [$0] } ?? [])])
-        }
+        return hints + (live?.session.hints ?? [])
     }
 
     // MARK: hosts
@@ -276,12 +184,12 @@ enum ViewerFleetCLI {
          "curtainOnConnect": FleetJSON(r.curtainOnConnect), "relayEnabled": FleetJSON(r.relay?.enabled)]
     }
 
-    private static func enroll(_ args: FleetArguments) async -> FleetResult {
+    private static func enroll(_ args: FleetArguments) async throws -> FleetResult {
         guard let name = args.value("name")?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
-            return .failure(.usage, code: "usage", "--name is required.\n\n\(usage)")
+            return cli.misused("--name is required.")
         }
         guard let given = args.value("fingerprint") else {
-            return .failure(.usage, code: "usage", "--fingerprint is required.\n\n\(usage)")
+            return cli.misused("--fingerprint is required.")
         }
         guard let fp = FleetKey.fingerprint(given) else {
             return .failure(.usage, code: "invalid_key", "“\(given)” isn't a ga1… key string or 64 hex digits.")
@@ -293,7 +201,7 @@ enum ViewerFleetCLI {
             }
             if !addresses.contains(where: { $0.endpointKey == address.endpointKey }) { addresses.append(address) }
         }
-        guard !addresses.isEmpty else { return .failure(.usage, code: "usage", "--address is required.\n\n\(usage)") }
+        guard !addresses.isEmpty else { return cli.misused("--address is required.") }
         var expected: String?
         if let typed = args.value("expect-old-key") {
             guard let old = FleetKey.fingerprint(typed), old != fp else {
@@ -303,24 +211,14 @@ enum ViewerFleetCLI {
             expected = old
         }
 
-        let store: HostDirectoryStore
-        let plan: FleetEnrollPlan
-        do {
-            store = try self.store()
-            plan = try enrollPlan(fp, name: name, addresses: addresses, expected: expected, store: store)
-        } catch {
-            return .failure(.error, code: "unreadable", "The saved Macs can't be read: \(error.localizedDescription)")
-        }
+        let store = try store()
+        let plan = try enrollPlan(fp, name: name, addresses: addresses, expected: expected, store: store)
         var json: [String: FleetJSON] = ["action": "hosts.enroll", "key": .string(FleetKey.full(fp)),
                                          "name": .string(name), "new": .bool(plan.isNew)]
         if plan.refused { return keyMismatch(plan, json: json) }
         let description = describe(plan, name: name)
         json["plan"] = .array(description.map(FleetJSON.string))
-        guard args.confirmed else {
-            json["dryRun"] = true
-            return FleetResult(.needsConfirmation, text: (["Would:"] + description.map { "- \($0)" }
-                + ["Run again with --yes to apply."]).joined(separator: "\n"), json: json)
-        }
+        guard args.confirmed else { return .dryRun(list(description), json: json) }
         return await withDirectory(store: store, action: "hosts.enroll", json: json, fetchFirst: true) { backend in
             // Again under the lock, against the file as it is now (with what iCloud had, fetched into it first).
             let fresh = try enrollPlan(fp, name: name, addresses: addresses, expected: expected, store: store)
@@ -385,18 +283,11 @@ enum ViewerFleetCLI {
             json: json)
     }
 
-    private static func remove(_ query: String, args: FleetArguments) async -> FleetResult {
-        let store: HostDirectoryStore
-        let match: FleetHostMatch
-        do {
-            store = try self.store()
-            match = FleetHostMatch.resolve(query, fingerprint: FleetKey.fingerprint(query),
-                                           in: try store.load().records)
-        } catch {
-            return .failure(.error, code: "unreadable", "The saved Macs can't be read: \(error.localizedDescription)")
-        }
+    private static func remove(_ args: FleetArguments) async throws -> FleetResult {
+        let query = args.positionals[2]
+        let store = try store()
         let record: HostRecordV1
-        switch match {
+        switch FleetHostMatch.resolve(query, fingerprint: FleetKey.fingerprint(query), in: try store.load().records) {
         case .found(let found): record = found
         case .none: return .failure(.error, code: "not_found", "No saved Mac matches “\(query)”.")
         case .ambiguous(let all):
@@ -405,13 +296,9 @@ enum ViewerFleetCLI {
         }
         let plan = ["Remove “\(record.name)” (\(FleetKey.short(record.fp))) from the saved Macs on every device",
                     "Forget this Mac's pins for its addresses that hold that key"]
-        var json: [String: FleetJSON] = ["action": "hosts.remove", "key": .string(FleetKey.full(record.fp)),
+        let json: [String: FleetJSON] = ["action": "hosts.remove", "key": .string(FleetKey.full(record.fp)),
                                          "name": .string(record.name), "plan": .array(plan.map(FleetJSON.string))]
-        guard args.confirmed else {
-            json["dryRun"] = true
-            return FleetResult(.needsConfirmation, text: (["Would:"] + plan.map { "- \($0)" }
-                + ["Run again with --yes to apply."]).joined(separator: "\n"), json: json)
-        }
+        guard args.confirmed else { return .dryRun(list(plan), json: json) }
         return await withDirectory(store: store, action: "hosts.remove", json: json) { backend in
             guard let current = backend.record(fingerprint: record.fp) else {
                 AutoUnlockSetting.turnOff(fingerprint: record.fp, vault: MacPasswordVault.shared)
@@ -433,15 +320,9 @@ enum ViewerFleetCLI {
     }
 
     /// Needs no `--yes` (it sends only what this Mac already saved); `--dry-run` still only describes it.
-    private static func sync(dryRun: Bool) async -> FleetResult {
-        let store: HostDirectoryStore
-        let unsent: Int
-        do {
-            store = try self.store()
-            unsent = try DirectorySyncMetadata(store: store).unsentCount
-        } catch {
-            return .failure(.error, code: "unreadable", "The saved Macs can't be read: \(error.localizedDescription)")
-        }
+    private static func sync(dryRun: Bool) async throws -> FleetResult {
+        let store = try store()
+        let unsent = try DirectorySyncMetadata(store: store).unsentCount
         guard !dryRun else {
             return FleetResult(text: "Would: take the saved Macs from the running Viewer, send \(unsent) unsent and "
                                    + "fetch from iCloud, then hand them back.",
@@ -520,7 +401,7 @@ enum ViewerFleetCLI {
             return .failure(.error, code: "write_failed", "Nothing was changed.", json: json)
         }
 
-        var text = lines.isEmpty ? [] : ["Done:"] + lines.map { "- \($0)" }
+        var text = lines.isEmpty ? [] : ["Done:\(list(lines))"]
         var exit = FleetExit.ok
         var syncResult = "local"
         if let cloud = backend as? CloudHostDirectory {
@@ -553,7 +434,7 @@ enum ViewerFleetCLI {
             text.append("Saved on this Mac (\(backend.hosts.count) saved Macs; this build doesn't use iCloud).")
         }
         json["sync"] = .string(syncResult)
-        audit(action, fields + [("sync", syncResult)])
+        FleetCLI.audit(action, fields + [("sync", syncResult)])
         return FleetResult(exit, text: text.joined(separator: "\n"), json: json)
     }
 
@@ -569,7 +450,8 @@ enum ViewerFleetCLI {
         })])
     }
 
-    private static func forgetPins(_ target: String, args: FleetArguments) -> FleetResult {
+    private static func forgetPins(_ args: FleetArguments) -> FleetResult {
+        let target = args.positionals[2]
         let pins = knownHosts()
         let matching: [(key: String, fingerprint: String)]
         if let fp = FleetKey.fingerprint(target) {
@@ -592,19 +474,15 @@ enum ViewerFleetCLI {
             return FleetResult(text: "No pin matches “\(target)”.", json: json)
         }
         let plan = matching.map { "Forget \($0.key) → \(FleetKey.short($0.fingerprint))" }
-        guard args.confirmed else {
-            json["dryRun"] = true
-            return FleetResult(.needsConfirmation, text: (["Would:"] + plan.map { "- \($0)" }
-                + ["Run again with --yes to apply."]).joined(separator: "\n"), json: json)
-        }
+        guard args.confirmed else { return .dryRun(list(plan), json: json) }
         do {
             for pin in matching { try pins.forget(key: pin.key) }
         } catch {
             return .failure(.error, code: "write_failed", "known_host_keys: \(error.localizedDescription)", json: json)
         }
         json["changed"] = true
-        audit("pins.forget", matching.map { ("pin", "\($0.key)=\(FleetKey.full($0.fingerprint))") })
-        return FleetResult(text: (["Done:"] + plan.map { "- \($0)" }).joined(separator: "\n"), json: json)
+        FleetCLI.audit("pins.forget", matching.map { ("pin", "\($0.key)=\(FleetKey.full($0.fingerprint))") })
+        return FleetResult(text: "Done:\(list(plan))", json: json)
     }
 
     // MARK: Shared
@@ -665,17 +543,5 @@ enum ViewerFleetCLI {
         #endif
     }
 
-    private static func hintLines(_ hints: [RedactedDiagnostics.Hint]) -> [String] {
-        hints.isEmpty ? [] : ["Hints:"] + hints.map { "- \($0.text)" }
-    }
-
-    private static func hintCodes(_ hints: [RedactedDiagnostics.Hint]) -> FleetJSON {
-        .array(hints.map { .string($0.rawValue) })
-    }
-
-    private static func audit(_ action: String, _ fields: [(String, String)]) {
-        let line = ([FleetFiles.auditLine(action, actor: FleetCLIRunner.auditActor)] + fields.map { "\($0.0)=\($0.1)" })
-            .joined(separator: " ")
-        try? FleetFiles.appendLine(line, to: ViewerFleetFiles.auditURL)
-    }
+    private static func list(_ lines: [String]) -> String { lines.map { "\n- \($0)" }.joined() }
 }

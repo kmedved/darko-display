@@ -1,7 +1,5 @@
-// darko-display (MIT). The Mac's sound (UI blueprint §11.4, audio blueprint): Audio On/Off is negotiated (AUDIO_SET:
-// the Mac starts or stops capturing), Mute is this device's own and instant (the stream keeps coming). The source is
-// the shared content (the shared app's audio in Single Window, the desktop otherwise) or the whole Mac. AUDIO_STATE
-// says what the Mac is doing: a status badge, and "App audio: <App> (all windows)" when an app's sound is captured.
+// darko-display (MIT). The Mac's sound: Audio On/Off is negotiated (AUDIO_SET: the Mac starts or stops capturing), Mute
+// is this device's own and instant (the stream keeps coming), and AUDIO_STATE says what the Mac is doing.
 import DarkoCore
 import DarkoViewerEngine
 import SwiftUI

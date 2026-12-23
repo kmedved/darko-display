@@ -12,8 +12,6 @@ export PATH := env_var("HOME") + "/.cargo/bin:" + env_var("PATH")
 
 project := "DarkoDisplay.xcodeproj"
 derived := ".build/dd"
-results := ".build/results"
-ios_os := env_var_or_default("DARKO_IOS_OS", "27.2")
 
 # List the recipes
 default:
@@ -69,14 +67,9 @@ build-mac *ARGS: gen
 test-ios *ARGS: ice
     scripts/test-ios.sh {{ARGS}}
 
-# DarkoDisplayUITests (launch smoke tests) on iPhone Duo → .build/results/ios-ui.xcresult
-test-ios-ui *ARGS: gen
-    rm -rf {{results}}/ios-ui.xcresult
-    mkdir -p {{results}}
-    xcodebuild test -project {{project}} -scheme DarkoDisplayUITests \
-        -destination 'platform=iOS Simulator,name=iPhone Duo,OS={{ios_os}}' \
-        -derivedDataPath {{derived}} -resultBundlePath {{results}}/ios-ui.xcresult \
-        CODE_SIGNING_ALLOWED=NO {{ARGS}}
+# DarkoDisplayUITests (launch smoke tests) on iPhone Duo
+test-ios-ui *ARGS: ice
+    DARKO_IOS_SCHEME=DarkoDisplayUITests DARKO_IOS_DEVICES="iPhone Duo" scripts/test-ios.sh {{ARGS}}
 
 # Everything above, in order
 test-all: test-ice test-worker test-logic test-relay test-glassact build-mac test-ios test-ios-ui

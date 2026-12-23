@@ -1,11 +1,6 @@
 // Adapted from Duo Desktop app/DuoDesktop/AboutView.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes: only `LockedView`; backed by `DuoDerived.AppLock` / `UnlockMethod` (Packages/DarkoKit);
-// names Darko; the automatic request is asked here when due (`AppLock.autoUnlockIfDue`, spent once per launch or
-// real return, so the system's own Face ID sheet never re-asks); a progress spinner while a request is up; it lays
-// out down to the iPhone
-// Duo cover display (466 × 678 pt, sideways too) by scrolling instead of clipping, covers the whole display, swallows
-// every touch and is VoiceOver-modal; Settings opens through SwiftUI's `openURL`. Identifiers `darko.locked`,
-// `darko.unlockButton`, `darko.unlockMessage`, `darko.biometryRefused`.
+// darko-display changes: only `LockedView`, over `DuoDerived.AppLock`; it asks by itself once when due, and scrolls
+// instead of clipping on the Duo's cover display.
 import DuoDerived
 import SwiftUI
 import UIKit
@@ -38,8 +33,7 @@ struct LockedView: View {
                         HStack(spacing: 8) {
                             if lock.busy { ProgressView() }
                             // White on the accent fill, forced so the system never picks a dark label. Busy, the
-                            // button is disabled and its fill grey: the system's own label colour reads there (Carbon
-                            // Tier 3), white would not.
+                            // button is disabled and its fill grey, where only the system's own label colour reads.
                             Text(method.unlockButton).foregroundStyle(lock.busy ? Color.primary : Color.white)
                         }
                         .frame(minWidth: 220, minHeight: KeyLook.minTouch)

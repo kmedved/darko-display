@@ -1,74 +1,32 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/DarkenPolicy.swift at 16a7d44 (rules 3, 4, 6–9 and 11–15, its constants, Words and the watchdog's decisions; with PrivacyPolicy.swift's lockConfirm and locksForReal). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: public and Sendable, compiled on every platform (pure: Foundation only); the curtain is asked for by the one Viewer session (`set`, with its cursor choice and whether the peer may curtain) instead of counted sessions and HostConfig scopes; the windows come up in two steps, prepared at alpha 0, then shown only after the capture exclusion is confirmed (`requestExclusion` / `exclusionResult`, tokened; a refusal lifts with status unsupported, but one only because no capture runs yet lifts with status off and is tried again once capture starts, `captureChanged`), and a display change prepares new screens' windows first (at alpha 0, neither counted nor reported until the exclusion holds), then drops the old ones once it holds; the session's end waits liftGrace (5 s) for the Viewer to ask again, then, with "Lock This Mac When the Curtain Lifts", locks and lifts only once the lock shows (a lock refused, or not shown within lockConfirm + holdSlack, keeps the curtain dark and is asked again 5 s later, the spacing doubling to 60 s, until one shows or someone at the Mac takes it back; no gate that changes meanwhile and no peer that may not curtain lifts it; a lock reading still unknown locks too); a curtain down at the session's end only for want of screens (a KVM switched away, a lid closed) waits and locks as one up does; a local unlock lifts for the rest of the session (takenBack), a remote Auto-Unlock keeps it dark; Esc pressed three times within 1.5 s lifts only with its off-by-default setting, and the ⌃⌥⌘⎋ hotkey lifts at once; screens are every display that mirrors no other (the mirror master, Glass Act's virtual display among them, included) but the per-window Aa stage; a display resized or moved under the same ID (its bounds compared) has its window re-framed and the exclusion confirmed again, that screen uncounted until then; a refused exclusion mid-session, and a quit, with that setting lock before the black lifts (the refusal's lift waits for the lock to show); only the Viewer's keys at the lock screen (never its pointer) make the unlock that follows remote; the state reported is darko-display's CURTAIN_STATE (status, flags, epoch, screens); the `.left` hint, the pointer's look and its renewal causes, the scope switches and the test hooks are left out; CGDisplayRestoreColorSyncSettings is never called and gamma never touched.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/DarkenPolicy.swift and Sources/SillHost/PrivacyPolicy.swift (its lock confirmation) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
-import Foundation
+public import CoreGraphics
+public import DarkoCore
 
 /// The Privacy Curtain: this Mac's screens black while a Viewer uses it, the Viewer's picture
 /// unchanged. The rule, events in and actions out, the clock the caller's (seconds, monotonic).
 ///
-/// Mechanism (the glue's, WindowCurtain): one black, opaque, borderless window per covered screen at
-/// `windowLevel`, above everything but the lock screen. The order prevents a black flash on the Viewer:
-/// the windows are made at alpha 0 (`prepare`), every curtain window is left out of the capture
-/// (`requestExclusion`), and only once that is confirmed (`exclusionResult(ok: true)`) do they show
-/// (`show`). `active` is reported only then. A refused exclusion orders them out (`lift`) and reports
-/// `unsupported`; one refused only because no capture runs yet (`exclusionResult(captureRunning: false)`:
-/// the Viewer's window still to be picked, say) orders them out too and reports `off` (`awaitingCapture`),
-/// and the curtain is tried again, once, as capture starts (`captureChanged(capturing: true)`). Gamma is
-/// never touched, and `CGDisplayRestoreColorSyncSettings()` is never called (Sill found it can leave every
-/// gamma table at 0, a black screen).
+/// The glue's mechanism (WindowCurtain): one black window per covered screen at `windowLevel`, above
+/// everything but the lock screen. The order prevents a black flash on the Viewer: the windows are made at
+/// alpha 0 (`prepare`), every curtain window is left out of the capture (`requestExclusion`), and only once
+/// that is confirmed (`exclusionResult(ok: true)`) do they show (`show`), and only then is `active` reported.
 ///
-/// - **Asked for** (`set`): the Viewer's switch, its cursor choice, and whether the peer may curtain (a
-///   view-only key or an agent may not: `notAllowed`). With the Host's "Allow Privacy Curtain" off:
-///   `disabledOnHost`. Without Screen Recording (the exclusion can be neither set nor checked):
-///   `noPermission`.
-/// - **The session's end** (`sessionEnded`): `liftPending`; the curtain stays up `liftGrace` (5 s) for
-///   the Viewer to come back and ask again (`set(enabled: true)`), then lifts. With "Lock This Mac When
-///   the Curtain Lifts" (on by default) it locks first (`lock`) and lifts only once the lock shows
-///   (`screenLock(.locked)`: the lock screen is above `windowLevel`): an unlocked Mac is never left
-///   behind it. A lock macOS refuses (`lockCall(ok: false)`), or one not shown within `lockConfirm` +
-///   `holdSlack`, keeps it dark and is asked again `lockRetryDelay` later (5 s, doubling to 60 s), until
-///   one shows or someone at the Mac takes it back (the ⌃⌥⌘⎋ hotkey, ⌃⌘Q, Esc ×3 with its setting) or
-///   the Host quits. While the end is pending no gate that changes (the Host's switch, a permission, a
-///   refused exclusion) lifts it, and a peer that may not curtain neither keeps nor lifts it; the
-///   Viewer back, with a key that may, settles it (on: up for it; off: down at once, its choice). A
-///   curtain down at the session's end only because there is no screen to cover just then (a KVM switched
-///   away, a lid closed) ends the same way: the grace, then the lock, and a screen that comes back
-///   meanwhile is covered.
-/// - **Someone at the Mac** (`local`, events not posted by the Host itself: `own`): while up on an
-///   unlocked Mac, a key or a click shows the hint and asks `lock` with "A Key or Click Here Locks This
-///   Mac" on (at most once per `lockConfirm`); a lock that does not show within `lockConfirm`, or that
-///   macOS cannot make, switches the hint to its ⌃⌘Q wording (`pass`) and asks no more until a lock
-///   shows. A pointer move only shows the hint (at most once a second). Esc counts toward "Esc ×3 Lifts
-///   the Curtain" (off by default: a passer-by could reveal the Viewer's work) when that is on, and is a
-///   key otherwise.
-/// - **The lock screen** (`screenLock`): it draws above `windowLevel`, so the curtain stays up under it
-///   (`locked`). An unlock by someone at the Mac lifts it for the rest of the session (`takenBack`); an
-///   unlock with the Viewer's keys at the lock screen within `remoteUnlockWindow` before it (typed by
-///   hand or by Auto-Unlock, `remoteInputAtLockScreen`; never a pointer move) keeps it dark.
-/// - **Escape hatches**: ⌃⌘Q (macOS's own lock); the ⌃⌥⌘⎋ hotkey (`escapeHatch`), which lifts at once
-///   (`takenBack`); Esc ×3 with its setting.
-/// - **A refused exclusion** mid-session while dark on a Mac not locked, with "Lock This Mac When the
-///   Curtain Lifts": the lock first (`lockingForRefusal`), the lift once it shows (`unsupported` then),
-///   never a bare unlocked Mac; without the setting, down at once.
-/// - **Displays** (`displaysChanged`, `wake`, `captureChanged`): a covered screen whose bounds changed under
-///   the same ID is re-framed (`prepare`) and the exclusion confirmed again; new screens' windows go in first
-///   (prepared at alpha 0, excluded, shown; neither counted in `screens` nor the virtual display's status
-///   until then, so Glass Act's virtual display made under the curtain never shows the Viewer black),
-///   then the windows of screens that went are dropped. A wake, and a capture that moved, re-apply the
-///   exclusion and renew the pointer.
-/// - **Quitting** (`quit`): lift at once, synchronously, nothing after; dark on a Mac not locked, with "Lock
-///   This Mac When the Curtain Lifts", the lock first (the glue's, synchronous).
-/// - **The pointer**: hidden while up on an unlocked Mac with the Viewer's cursor choice on; shown for
-///   the lock screen, and before every lift.
+/// With "Lock This Mac When the Curtain Lifts" an unlocked Mac is never bared by a lift nobody at the Mac
+/// asked for: the session's end and an exclusion refused mid-session lock first, and lift only once the lock
+/// shows; a quit locks first. A lock refused or not shown keeps the curtain dark and is asked again, until
+/// one shows or someone at the Mac takes it back (the ⌃⌥⌘⎋ hotkey, an unlock there, or Esc ×3 with its
+/// setting, off by default: a passer-by could reveal the Viewer's work). No gate that changes meanwhile lifts it.
+///
+/// Gamma is never touched, and `CGDisplayRestoreColorSyncSettings()` is never called (it can leave every
+/// gamma table at 0, a black screen).
 public enum CurtainPolicy {
     // MARK: The constants
 
-    /// The black windows' level: one above kCGAssistiveTechHighWindowLevel (1500), above everything Sill's
-    /// probe G0 saw (Force Quit 996, volume 101, notifications and Spotlight 23, Mission Control 2–20), and
+    /// The black windows' level: one above kCGAssistiveTechHighWindowLevel (1500), above everything else
+    /// measured (Force Quit 996, volume 101, notifications and Spotlight 23, Mission Control 2–20), and
     /// below the lock screen (2001, 2004), so a person at the Mac always sees it.
-    public static let windowLevel = 1501
-    /// The black windows are opaque (G0 found no cost).
-    public static let windowOpaque = true
+    static let windowLevel = 1501
     /// After the session ends, the curtain waits this long for the Viewer to ask again.
     public static let liftGrace: Double = 5
     /// How long a lock asked has to show in the lock reading.
@@ -126,32 +84,17 @@ public enum CurtainPolicy {
 
     // MARK: Screens
 
-    /// A display's bounds in global points (CGDisplayBounds: the main display's top left at 0,0, y down).
-    public struct Bounds: Equatable, Sendable {
-        public var x: Double
-        public var y: Double
-        public var width: Double
-        public var height: Double
-        public init(x: Double = 0, y: Double = 0, width: Double, height: Double) {
-            self.x = x; self.y = y; self.width = width; self.height = height
-        }
-    }
-
     /// A display as the glue lists it (the online displays).
-    public struct Display: Equatable, Sendable {
-        public var id: UInt32
+    public struct Display: Sendable {
+        public let id: UInt32
         /// CGDisplayMirrorsDisplay: the display this one mirrors (a mirror slave); nil when it mirrors none
         /// (kCGNullDirectDisplay), a mirror master included.
-        public var mirrors: UInt32?
-        /// Its origin in global points (CGDisplayBounds).
-        public var x: Double
-        public var y: Double
-        public var width: Double
-        public var height: Double
-        public init(id: UInt32, mirrors: UInt32? = nil, x: Double = 0, y: Double = 0, width: Double, height: Double) {
-            self.id = id; self.mirrors = mirrors; self.x = x; self.y = y; self.width = width; self.height = height
+        public let mirrors: UInt32?
+        /// CGDisplayBounds.
+        public let bounds: CGRect
+        public init(id: UInt32, mirrors: UInt32? = nil, bounds: CGRect) {
+            self.id = id; self.mirrors = mirrors; self.bounds = bounds
         }
-        public var bounds: Bounds { Bounds(x: x, y: y, width: width, height: height) }
     }
 
     /// The screens the curtain covers, in the order given: every display of some size that mirrors no
@@ -159,14 +102,14 @@ public enum CurtainPolicy {
     /// virtual display, which the physical panels mirror), but never the per-window Aa stage display
     /// (`stage`), whose picture nobody at the Mac sees.
     public static func screens(_ displays: [Display], stage: UInt32?) -> [UInt32] {
-        displays.filter { $0.mirrors == nil && $0.id != stage && $0.width > 0 && $0.height > 0 }.map(\.id)
+        displays.filter { $0.mirrors == nil && $0.id != stage && !$0.bounds.isEmpty }.map(\.id)
     }
 
     /// The bounds of each of `screens` among `displays`: what `displaysChanged`, `wake` and `captureChanged`
     /// compare, so a display that changes size or place under the same ID (a Fit or Scale switch of Glass Act's
     /// virtual display, a mode restored at the capture's stop) has its window re-framed.
-    public static func bounds(_ displays: [Display], of screens: [UInt32]) -> [UInt32: Bounds] {
-        var out: [UInt32: Bounds] = [:]
+    public static func bounds(_ displays: [Display], of screens: [UInt32]) -> [UInt32: CGRect] {
+        var out: [UInt32: CGRect] = [:]
         for d in displays where screens.contains(d.id) { out[d.id] = d.bounds }
         return out
     }
@@ -204,40 +147,6 @@ public enum CurtainPolicy {
 
     /// What the hint says: a key locks this Mac, or the way to use it here (⌃⌘Q).
     public enum Hint: Equatable, Sendable { case lock, pass }
-
-    /// The state's status on the wire: darko-display's DarkoCurtainStatus raw values.
-    public enum Status: UInt8, Equatable, Sendable, CaseIterable {
-        case off = 0, active, noPermission, locked, unsupported, virtualDisplay, takenBack, disabledOnHost, notAllowed,
-             liftPending
-    }
-
-    /// The state's flags on the wire: darko-display's DarkoCurtainFlags bits.
-    public struct Flags: OptionSet, Equatable, Hashable, Sendable {
-        public let rawValue: UInt8
-        public init(rawValue: UInt8) { self.rawValue = rawValue }
-        public static let cursorHidden = Flags(rawValue: 1 << 0)
-        public static let cursorHideUnavailable = Flags(rawValue: 1 << 1)
-        public static let localKeysUnobserved = Flags(rawValue: 1 << 2)
-        public static let locksOnLocalInput = Flags(rawValue: 1 << 3)
-        public static let locksOnLift = Flags(rawValue: 1 << 4)
-        public static let dryRun = Flags(rawValue: 1 << 5)
-        public static let recoveredByWatchdog = Flags(rawValue: 1 << 6)
-    }
-
-    /// CURTAIN_STATE without its seq (the session's).
-    public struct Report: Equatable, Sendable {
-        /// The black windows show (only once the exclusion is confirmed).
-        public var active: Bool
-        public var status: Status
-        public var flags: Flags
-        /// Counts raises.
-        public var epoch: UInt16
-        /// The screens covered while active.
-        public var screens: UInt8
-        public init(active: Bool, status: Status, flags: Flags, epoch: UInt16, screens: UInt8) {
-            self.active = active; self.status = status; self.flags = flags; self.epoch = epoch; self.screens = screens
-        }
-    }
 
     /// The Host's own settings (its status menu).
     public struct Settings: Equatable, Sendable {
@@ -296,8 +205,8 @@ public enum CurtainPolicy {
         case lock
         /// The hint's two lines on each black screen for this long.
         case hint(Hint, seconds: Double)
-        /// The state to send the Viewer (CURTAIN_STATE): only when it changed.
-        case state(Report)
+        /// The state to send the Viewer (CURTAIN_STATE, whose `seq` the glue sets): only when it changed.
+        case state(DarkoCurtainState)
         /// One log line.
         case line(String)
     }
@@ -332,7 +241,7 @@ public enum CurtainPolicy {
         /// Glass Act's virtual display, when it is one of them (status virtualDisplay).
         public private(set) var virtualDisplay: UInt32?
         /// The screens' bounds as the glue last gave them: one that changes under the same ID is re-framed.
-        public private(set) var bounds: [UInt32: Bounds] = [:]
+        public private(set) var bounds: [UInt32: CGRect] = [:]
         /// The screens with a window now (prepared or showing).
         public private(set) var covered: [UInt32] = []
         /// Windows to drop once the new ones show.
@@ -382,7 +291,7 @@ public enum CurtainPolicy {
         public private(set) var pointerHidden = false
         /// Counts raises (each first show).
         public private(set) var epoch: UInt16 = 0
-        public private(set) var lastReport: Report?
+        public private(set) var lastReport: DarkoCurtainState?
 
         public init(settings: Settings = Settings(), environment: Environment) {
             self.settings = settings
@@ -432,7 +341,7 @@ public enum CurtainPolicy {
 
         /// The status. While it waits for a capture (`awaitingCapture`) it is `off`: not refused (`unsupported`
         /// would say "can't" of a curtain about to go up), and never `active` before the exclusion holds.
-        public var status: Status {
+        public var status: DarkoCurtainStatus {
             if phase == .up {
                 if sessionEnding { return .liftPending }
                 if macLocked { return .locked }
@@ -447,8 +356,8 @@ public enum CurtainPolicy {
             return .off
         }
 
-        public var flags: Flags {
-            var f: Flags = []
+        public var flags: DarkoCurtainFlags {
+            var f: DarkoCurtainFlags = []
             if pointerHidden { f.insert(.cursorHidden) }
             if !environment.cursorHideAvailable { f.insert(.cursorHideUnavailable) }
             if !environment.keysObservable { f.insert(.localKeysUnobserved) }
@@ -459,9 +368,10 @@ public enum CurtainPolicy {
             return f
         }
 
-        public var report: Report {
-            Report(active: phase == .up, status: status, flags: flags, epoch: epoch,
-                   screens: phase == .up ? UInt8(min(255, covered.filter { !unshown.contains($0) }.count)) : 0)
+        /// CURTAIN_STATE now: the black shows (only once the exclusion is confirmed), and the screens it covers.
+        public var report: DarkoCurtainState {
+            DarkoCurtainState(active: phase == .up, status: status, flags: flags, epoch: epoch,
+                              screens: phase == .up ? UInt8(min(255, covered.filter { !unshown.contains($0) }.count)) : 0)
         }
 
         // MARK: Events
@@ -587,7 +497,7 @@ public enum CurtainPolicy {
         /// (`awaitingCapture`) is tried again now that one runs (prepared, excluded, shown), once; one up or on
         /// its way re-applies the exclusion for a capture that moved (as `wake`); otherwise the screens are
         /// taken as `displaysChanged` takes them. A refused exclusion (`unsupported`) is not tried again here.
-        public mutating func captureChanged(_ screens: [UInt32], bounds: [UInt32: Bounds] = [:],
+        public mutating func captureChanged(_ screens: [UInt32], bounds: [UInt32: CGRect] = [:],
                                             virtualDisplay: UInt32? = nil, capturing: Bool, moved: Bool,
                                             at now: Double) -> [Action] {
             var out: [Action] = []
@@ -603,24 +513,24 @@ public enum CurtainPolicy {
         /// then those of the screens that went are dropped. A covered screen whose `bounds` changed under the
         /// same ID (a Fit or Scale switch, a mode restored) has its window re-framed (`prepare`) and the
         /// exclusion confirmed again, that screen neither counted nor the virtual display's status until then.
-        public mutating func displaysChanged(_ screens: [UInt32], bounds: [UInt32: Bounds] = [:],
+        public mutating func displaysChanged(_ screens: [UInt32], bounds: [UInt32: CGRect] = [:],
                                              virtualDisplay: UInt32? = nil, at now: Double) -> [Action] {
             resync(screens, bounds: bounds, virtualDisplay: virtualDisplay, reapply: false, at: now)
         }
 
         /// The Mac woke: the screens again (their IDs can renumber), the exclusion re-applied, the
         /// pointer's hide renewed; a session that ended during the sleep is past its grace at the tick.
-        public mutating func wake(_ screens: [UInt32], bounds: [UInt32: Bounds] = [:], virtualDisplay: UInt32? = nil,
+        public mutating func wake(_ screens: [UInt32], bounds: [UInt32: CGRect] = [:], virtualDisplay: UInt32? = nil,
                                   at now: Double) -> [Action] {
             resync(screens, bounds: bounds, virtualDisplay: virtualDisplay, reapply: true, at: now) + tick(at: now)
         }
 
         /// `fresh`: the bounds the glue read now; a screen it leaves out keeps the bounds it had (nothing to
         /// compare, so no re-frame).
-        private mutating func resync(_ new: [UInt32], bounds fresh: [UInt32: Bounds], virtualDisplay: UInt32?,
+        private mutating func resync(_ new: [UInt32], bounds fresh: [UInt32: CGRect], virtualDisplay: UInt32?,
                                      reapply: Bool, at now: Double) -> [Action] {
             var resized: [UInt32] = []
-            var known: [UInt32: Bounds] = [:]
+            var known: [UInt32: CGRect] = [:]
             for id in new {
                 let was = bounds[id]
                 guard let next = fresh[id] ?? was else { continue }
@@ -968,12 +878,9 @@ public enum CurtainPolicy {
     public enum Words {
         // The hint on each black screen (two lines). A click as well as a key: a secure text field and
         // Terminal's Secure Keyboard Entry withhold keys from every observer, never a click.
-        public static func hintFirst(_ hint: Hint) -> String { "This Mac is in use from another device." }
-        public static func hintSecond(_ hint: Hint) -> String {
-            switch hint {
-            case .lock: return "Press any key or click to lock it."
-            case .pass: return "To use it here, press Control-Command-Q, then unlock it."
-            }
+        static func hint(_ hint: Hint) -> String {
+            "This Mac is in use from another device.\n" + (hint == .lock ? "Press any key or click to lock it."
+                                                                         : "To use it here, press Control-Command-Q, then unlock it.")
         }
 
         // The log.

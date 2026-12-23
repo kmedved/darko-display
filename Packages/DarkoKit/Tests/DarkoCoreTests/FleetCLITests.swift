@@ -2,7 +2,7 @@ import DarkoCore
 import Foundation
 import Testing
 
-/// DEC-05 / DEC-06: the fleet command line's shared parts. Exit codes are a contract with scripts/darko-fleet and
+/// The fleet command line's shared parts. Exit codes are a contract with scripts/darko-fleet and
 /// agents; arguments parse strictly; JSON always carries `exitCode`; status files are 0600 and replaced whole.
 @Suite("Fleet command line")
 struct FleetCLITests {
@@ -19,7 +19,7 @@ struct FleetCLITests {
         #expect(args.positionals == ["hosts", "enroll", "--literal"])
         #expect(args.value("name") == "Studio")
         #expect(args.values("address") == ["10.0.0.2", "studio.local:4500"])
-        #expect(args.yes && args.json && args.confirmed && !args.dryRun)
+        #expect(args.yes && args.flags.contains("json") && args.confirmed && !args.dryRun)
         #expect(try FleetArguments(["--yes", "--dry-run"]).confirmed == false)
         try args.requireOnly(["name", "address"])
         #expect(throws: FleetUsageError("--address doesn't apply here")) { try args.requireOnly(["name"]) }

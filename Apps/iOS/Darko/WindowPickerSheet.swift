@@ -1,6 +1,5 @@
-// darko-display (MIT). The Single Window picker (Glass Act §4.10, UI blueprint §7): the host's windows from
-// WINDOW_LIST (`SingleWindowFlow` decides when it shows), each with its WebP or AVIF thumbnail decoded by ImageIO.
-// Picking sends WINDOW_SELECT; cancelling goes back to the display (mid-session) or ends the connection (at connect).
+// darko-display (MIT). The Single Window picker: the host's windows from WINDOW_LIST (`SingleWindowFlow` decides when
+// it shows). Cancelling goes back to the display (mid-session) or ends the connection (at connect).
 import GlassActWire
 import ImageIO
 import SwiftUI

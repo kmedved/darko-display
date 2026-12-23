@@ -1,38 +1,10 @@
-// Darko Host: the Privacy Curtain (M3 blueprint §4), the app's glue (MIT). SillDerived's `SillPrivacyCurtain`
-// (Apache-2.0) has the rule (`CurtainPolicy.State`: events in, actions out), the black windows (`WindowCurtain`), the
-// pointer (`PointerHider`) and the hang watchdog (`CurtainWatchdog`); DarkoEngine's `DarkoHostSession` carries
-// `CURTAIN_SET` / `CURTAIN_STATE` and never links SillDerived. This file is the only place both sets of types meet.
+// Darko Host: the Privacy Curtain, the app's glue (MIT). SillDerived's `SillPrivacyCurtain` (Apache-2.0) has the rule
+// (`CurtainPolicy.State`: events in, actions out), the black windows, the pointer and the hang watchdog; DarkoEngine's
+// `DarkoHostSession` carries `CURTAIN_SET` / `CURTAIN_STATE` and never links SillDerived.
 //
-// - The black shows only once the capture leaves the windows out: `requestExclusion` goes to Glass Act
-//   (`HostControls.setCaptureExcludedWindows`), its answer back to the rule (`exclusionResult`), which only then shows
-//   them and reports `active`. All Screens' snapshots leave them out too (`OverviewThumbnailer.excludedWindowIDs`).
-//   Asked while nothing is captured yet (the Viewer's window still to be picked), Glass Act can't confirm it: the rule
-//   waits, reporting `off`, and tries again as capture starts (`captureTargetChanged` → `captureChanged`).
-//   A reconcile of Glass Act's own that can no longer leave them out (`HostControls.onCaptureExclusionLost`) is a
-//   refusal (`captureExclusionLost`): down and `unsupported` in session, held while the session's end is pending.
-// - The lock is Glass Act's (`HostControls.lockScreenNow`), answered with `lockCall`. The lock reading is
-//   `ScreenLockMonitor.state` (`ScreenLockState`: unlocked, locked, off console), never a reading of this file's own.
-// - Someone at the Mac: a listen-only event tap (with Accessibility; else a global NSEvent monitor, clicks only),
-//   never counting the Host's own posted input (`CurtainPolicy.ownEvent`), nor the moves of the stage's own cursor
-//   warp (`hostWarpedCursor`), and the ⌃⌥⌘⎋ hotkey (Carbon `RegisterEventHotKey`, which needs no permission; a
-//   registration that fails is logged) that lifts at once. The Viewer's keys at the lock screen
-//   (`HostControls.onRemoteInputWhileLocked`, and Auto-Unlock's typer) make the unlock that follows the Viewer's:
-//   loginwindow's Secure Event Input hides those keys from the tap. The Viewer's pointer there never does (the owner's
-//   Touch ID unlock under it would otherwise keep the black over the owner).
-// - A peer demoted to View Only mid-session (`peerDemotedToViewOnly`) may curtain no longer: `notAllowed`, the
-//   curtain down while it is connected; one whose session's end is pending lifts by its rule (the grace, the lock).
-// - The screen is never left black: `liftNow` (synchronous) runs first in Quit's and the signals' restore
-//   (`HostWindowAa`), and at `willTerminate`; a hung main thread ends the Host (`CurtainWatchdog`), and the window
-//   server takes a dead process's windows with it. Nor is an unlocked Mac left behind it: with "Lock This Mac When the
-//   Curtain Lifts", Quit and the signals lock first, synchronously (`CurtainScreenLock`), and so does the watchdog
-//   before its `_exit`. Gamma is never touched and `CGDisplayRestoreColorSyncSettings()` is never called.
-// - A display resized under the same ID (a Fit or Scale switch of Glass Act's virtual display, its mode restored at the
-//   capture's stop): the rule compares each screen's bounds and re-frames its window (`prepare`), confirming the
-//   exclusion again.
-// - A DEBUG build's curtain is see-through (`CurtainPolicy.debugAlpha`): said in the log and the status menu.
-// - Settings (the status menu): "Allow Privacy Curtain" (on; never in a sandboxed build), "A Key or Click Here Locks
-//   This Mac" (on), "Lock This Mac When the Curtain Lifts" (on), "Esc ×3 Lifts the Curtain" (off: a passer-by could
-//   reveal the Viewer's work).
+// The screen is never left black: `liftNow` runs first at Quit and on the signals, a hung main thread ends the Host
+// (`CurtainWatchdog`), and the window server takes a dead process's windows with it. Nor, with "Lock This Mac When the
+// Curtain Lifts", is an unlocked Mac left behind it: each of those locks first. Gamma and ColorSync are never touched.
 
 import AppKit
 import ApplicationServices
@@ -55,8 +27,6 @@ final class HostCurtain {
     /// How long the local moves after the stage's own cursor warp are the Host's (`hostWarpedCursor`), seconds.
     static let ownWarpWindow: Double = 0.25
 
-    /// A sandboxed build can't curtain (the private pointer calls, the window level): always `disabledOnHost`.
-    nonisolated static let isSandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
     /// Inside the `.app`, not under XCTest, not `--synthetic`; otherwise a dry run that only logs (flags.dryRun).
     nonisolated static let actsForReal = CurtainPolicy.actsForReal(
         bundled: Bundle.main.bundleURL.pathExtension == "app",
@@ -135,7 +105,6 @@ final class HostCurtain {
         curtain.pointer.log = log
         hotKey.log = log
         if recoveredByWatchdog { log(CurtainPolicy.Words.reopened) }
-        if Self.isSandboxed { log("Curtain: not available in a sandboxed Darko Host") }
         if !Self.actsForReal { log("Curtain: dry run (not the .app, under XCTest or --synthetic): nothing goes black") }
         if Self.actsForReal, CurtainDebug.isDebugBuild { log(Self.debugAlphaLine) }
 
@@ -162,9 +131,9 @@ final class HostCurtain {
 
         // The first readings: the screens and the lock (which also reports `off`, so the session has the curtain's
         // flags for the first `EXT_HELLO`).
-        let (screens, bounds) = currentScreens()
+        let (screens, bounds, virtual) = currentScreens()
         let reading = Self.reading(lockState)
-        send { $0.displaysChanged(screens, bounds: bounds, virtualDisplay: nil, at: $1) }
+        send { $0.displaysChanged(screens, bounds: bounds, virtualDisplay: virtual, at: $1) }
         send { $0.screenLock(reading, at: $1) }
     }
 
@@ -187,7 +156,7 @@ final class HostCurtain {
         guard features.contains(.privacyCurtain) else { return }
         let before = statesPublished
         refreshEnvironment()
-        if statesPublished == before { darko?.sendCurtainState(Self.wire(state.report, seq: lastSeq)) }
+        if statesPublished == before { darko?.sendCurtainState(stamped(state.report)) }
     }
 
     /// What capture shows changed (Glass Act: "Re-check after `captureTargetChanged`"). A capture that runs now raises a
@@ -198,8 +167,7 @@ final class HostCurtain {
     func captureTargetChanged(_ target: HostCaptureTarget) {
         let previous = captureTarget
         captureTarget = target
-        let (screens, bounds) = currentScreens()
-        let virtual = virtualScreen(in: screens)
+        let (screens, bounds, virtual) = currentScreens()
         // `sharedDisplayID` is nil while nothing is captured (Glass Act's `lastFilter`), so a start or a stop is a move.
         let captures = target.windowID != 0 || target.sharedDisplayID != nil || target.virtualDisplayID != nil
         let moved = previous?.windowID != target.windowID || previous?.sharedDisplayID != target.sharedDisplayID
@@ -235,8 +203,7 @@ final class HostCurtain {
         // Held already (refused, the session's end pending): nothing new to say.
         guard state.phase != .off, !state.awaitingExclusion, !(state.sessionEnding && state.unsupported) else { return }
         log("Curtain: the capture stopped leaving the curtain out")
-        let (screens, bounds) = currentScreens()
-        let virtual = virtualScreen(in: screens)
+        let (screens, bounds, virtual) = currentScreens()
         send { state, now in
             // The re-apply (a new token, as for a capture that moved), its request answered here, not asked of
             // Glass Act.
@@ -321,32 +288,28 @@ final class HostCurtain {
     }
 
     /// Auto-Unlock's typer, telling the curtain first (`remoteInputAtLockScreen`).
-    func notingRemoteInput(_ typer: any UnlockPasswordTyping) -> any UnlockPasswordTyping {
-        CurtainNotingPasswordTyper(inner: typer) { [weak self] in self?.remoteInputAtLockScreen() }
+    func notingRemoteInput(_ typer: @escaping @MainActor ([UInt8]) -> Void) -> @MainActor ([UInt8]) -> Void {
+        { [weak self] password in
+            self?.remoteInputAtLockScreen()
+            typer(password)
+        }
     }
 
     // MARK: CURTAIN_SET
 
     /// The Viewer's switch: the state answers it at once (the session echoes its seq); `active` follows through
     /// `sendCurtainState` once the exclusion is confirmed.
-    private func curtainSet(_ set: DarkoCurtainSet, peer: DarkoPeer) -> DarkoCurtainState? {
+    private func curtainSet(_ set: DarkoCurtainSet, peer: DarkoPeer) -> DarkoCurtainState {
         lastSeq = set.seq
         let allowed = peerAllowed(peer)
         let environment = Self.environment(recovered: recoveredByWatchdog)
-        guard !applying else {
-            // Never in practice (the session calls from its own message, not from inside an action): the answer
-            // then follows through `sendCurtainState`.
-            send { $0.update(environment, at: $1) }
-            send { $0.set(enabled: set.enabled, hideCursor: set.hideLocalCursor, peerAllowed: allowed, at: $1) }
-            return nil
-        }
         answering = true
         answer = nil
         send { $0.update(environment, at: $1) }
         send { $0.set(enabled: set.enabled, hideCursor: set.hideLocalCursor, peerAllowed: allowed, at: $1) }
         answering = false
         defer { answer = nil }
-        return answer ?? Self.wire(state.report, seq: set.seq)
+        return answer ?? stamped(state.report)
     }
 
     /// A view-only key or an agent may not curtain: the peer's own word and the Host's (as Auto-Unlock asks).
@@ -446,14 +409,20 @@ final class HostCurtain {
         }
     }
 
-    private func publish(_ report: CurtainPolicy.Report) {
+    private func publish(_ report: DarkoCurtainState) {
         statesPublished += 1
-        let state = Self.wire(report, seq: lastSeq)
         if answering {
-            answer = state
+            answer = stamped(report)
         } else {
-            darko?.sendCurtainState(state)
+            darko?.sendCurtainState(stamped(report))
         }
+    }
+
+    /// The rule's report as the answer to the last `CURTAIN_SET`.
+    private func stamped(_ report: DarkoCurtainState) -> DarkoCurtainState {
+        var state = report
+        state.seq = lastSeq
+        return state
     }
 
     private func refreshEnvironment() {
@@ -537,8 +506,7 @@ final class HostCurtain {
     // MARK: Screens
 
     private func screensChanged(wake: Bool) {
-        let (screens, bounds) = currentScreens()
-        let virtual = virtualScreen(in: screens)
+        let (screens, bounds, virtual) = currentScreens()
         if wake {
             refreshEnvironment()
             send { $0.wake(screens, bounds: bounds, virtualDisplay: virtual, at: $1) }
@@ -547,33 +515,18 @@ final class HostCurtain {
         }
     }
 
-    /// Every online display that mirrors no other (Glass Act's virtual display included), but the Aa stage, and each
-    /// one's bounds now (CGDisplayBounds, current as soon as the reconfiguration callback runs): a display resized
-    /// under the same ID has its window re-framed.
-    private func currentScreens() -> (screens: [UInt32], bounds: [UInt32: CurtainPolicy.Bounds]) {
-        let displays = Self.onlineDisplays()
-        let screens = CurtainPolicy.screens(displays, stage: stageDisplayID())
-        return (screens, CurtainPolicy.bounds(displays, of: screens))
-    }
-
-    /// Glass Act's virtual display, when it is one of the screens (status `virtualDisplay`).
-    private func virtualScreen(in screens: [UInt32]) -> UInt32? {
-        guard let virtual = captureTarget?.virtualDisplayID, screens.contains(virtual) else { return nil }
-        return virtual
-    }
-
-    static func onlineDisplays() -> [CurtainPolicy.Display] {
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).map { id in
+    /// Every online display that mirrors no other, except the Aa stage; each one's bounds now (current as soon as the
+    /// reconfiguration callback runs: a display resized under the same ID has its window re-framed); and Glass Act's
+    /// virtual display when it is one of them (status `virtualDisplay`).
+    private func currentScreens() -> (screens: [UInt32], bounds: [UInt32: CGRect], virtual: UInt32?) {
+        let displays = onlineDisplayIDs().map { id in
             let master = CGDisplayMirrorsDisplay(id)
-            let bounds = CGDisplayBounds(id)
             return CurtainPolicy.Display(id: id, mirrors: master == kCGNullDirectDisplay ? nil : master,
-                                         x: Double(bounds.minX), y: Double(bounds.minY),
-                                         width: Double(bounds.width), height: Double(bounds.height))
+                                         bounds: CGDisplayBounds(id))
         }
+        let screens = CurtainPolicy.screens(displays, stage: stageDisplayID())
+        let virtual = captureTarget?.virtualDisplayID.flatMap { screens.contains($0) ? $0 : nil }
+        return (screens, CurtainPolicy.bounds(displays, of: screens), virtual)
     }
 
     /// The lock monitor's reading (`ScreenLockMonitor.state`, the session dictionary's) as the rule's: off console
@@ -590,7 +543,7 @@ final class HostCurtain {
 
     static func settings() -> CurtainPolicy.Settings {
         let defaults = UserDefaults.standard
-        return CurtainPolicy.Settings(allowed: !isSandboxed && defaults.bool(forKey: allowKey),
+        return CurtainPolicy.Settings(allowed: defaults.bool(forKey: allowKey),
                                       keysLock: defaults.bool(forKey: keysLockKey),
                                       lockOnLift: defaults.bool(forKey: lockOnLiftKey),
                                       escTriple: defaults.bool(forKey: escTripleKey))
@@ -628,48 +581,34 @@ final class HostCurtain {
     func menuItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
         if let status = menuStatus {
-            let line = NSMenuItem(title: status.title, action: nil, keyEquivalent: "")
-            line.image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
-            line.subtitle = status.detail
-            items.append(line)
+            items.append(ActionMenuItem(status.title, symbol: status.symbol, subtitle: status.detail))
         }
         if state.phase != .off {
-            let lift = ActionMenuItem(title: "Lift Privacy Curtain Now") { [weak self] in self?.escapeHatch() }
-            lift.toolTip = "Lights this Mac’s screen for the rest of the session (as Control-Option-Command-Escape)."
-            items.append(lift)
+            items.append(ActionMenuItem(
+                "Lift Privacy Curtain Now",
+                toolTip: "Lights this Mac’s screen for the rest of the session (as Control-Option-Command-Escape).") {
+                    [weak self] in self?.escapeHatch()
+                })
         }
 
-        let submenu = NSMenu(title: "Privacy Curtain")
+        func setting(_ title: String, _ key: String, isOn: Bool, _ toolTip: String) -> NSMenuItem {
+            ActionMenuItem(title, toolTip: toolTip, isOn: isOn) { [weak self] in self?.toggle(key) }
+        }
         let settings = state.settings
-        if Self.isSandboxed {
-            submenu.addItem(NSMenuItem(title: "Not Available in This Build", action: nil, keyEquivalent: ""))
-        } else {
-            let allow = ActionMenuItem(title: "Allow Privacy Curtain", isOn: settings.allowed) { [weak self] in
-                self?.toggle(HostCurtain.allowKey)
-            }
-            allow.toolTip = "Lets a viewer black out this Mac’s screens while it uses them. The viewer still sees them."
-            submenu.addItem(allow)
-        }
-        submenu.addItem(.separator())
-        let keysLock = ActionMenuItem(title: "A Key or Click Here Locks This Mac", isOn: settings.keysLock) {
-            [weak self] in self?.toggle(HostCurtain.keysLockKey)
-        }
-        keysLock.toolTip = "While the curtain is up, someone using this Mac’s own keyboard or mouse locks it."
-        submenu.addItem(keysLock)
-        let lockOnLift = ActionMenuItem(title: "Lock This Mac When the Curtain Lifts", isOn: settings.lockOnLift) {
-            [weak self] in self?.toggle(HostCurtain.lockOnLiftKey)
-        }
-        lockOnLift.toolTip = "When the viewer leaves, this Mac locks before its screen lights up again."
-        submenu.addItem(lockOnLift)
-        let escTriple = ActionMenuItem(title: "Esc ×3 Lifts the Curtain", isOn: settings.escTriple) { [weak self] in
-            self?.toggle(HostCurtain.escTripleKey)
-        }
-        escTriple.toolTip = "Off by default: anyone here could reveal what the viewer is doing. Control-Option-"
-            + "Command-Escape always lifts it."
-        submenu.addItem(escTriple)
-
-        let parent = NSMenuItem(title: "Privacy Curtain", action: nil, keyEquivalent: "")
-        parent.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
+        let submenu = NSMenu(title: "Privacy Curtain")
+        submenu.items = [
+            setting("Allow Privacy Curtain", Self.allowKey, isOn: settings.allowed,
+                    "Lets a viewer black out this Mac’s screens while it uses them. The viewer still sees them."),
+            .separator(),
+            setting("A Key or Click Here Locks This Mac", Self.keysLockKey, isOn: settings.keysLock,
+                    "While the curtain is up, someone using this Mac’s own keyboard or mouse locks it."),
+            setting("Lock This Mac When the Curtain Lifts", Self.lockOnLiftKey, isOn: settings.lockOnLift,
+                    "When the viewer leaves, this Mac locks before its screen lights up again."),
+            setting("Esc ×3 Lifts the Curtain", Self.escTripleKey, isOn: settings.escTriple,
+                    "Off by default: anyone here could reveal what the viewer is doing. Control-Option-Command-Escape "
+                        + "always lifts it."),
+        ]
+        let parent = ActionMenuItem("Privacy Curtain", symbol: "eye.slash")
         parent.submenu = submenu
         items.append(parent)
         return items
@@ -710,48 +649,6 @@ final class HostCurtain {
         case .off, .disabledOnHost:
             return nil
         }
-    }
-
-    // MARK: SillPrivacyCurtain ⇄ DarkoCore
-
-    static func wire(_ report: CurtainPolicy.Report, seq: UInt16) -> DarkoCurtainState {
-        DarkoCurtainState(seq: seq, active: report.active, status: wireStatus(report.status),
-                          flags: DarkoCurtainFlags(rawValue: report.flags.rawValue), epoch: report.epoch,
-                          screens: report.screens)
-    }
-
-    static func wireStatus(_ status: CurtainPolicy.Status) -> DarkoCurtainStatus {
-        switch status {
-        case .off: .off
-        case .active: .active
-        case .noPermission: .noPermission
-        case .locked: .locked
-        case .unsupported: .unsupported
-        case .virtualDisplay: .virtualDisplay
-        case .takenBack: .takenBack
-        case .disabledOnHost: .disabledOnHost
-        case .notAllowed: .notAllowed
-        case .liftPending: .liftPending
-        }
-    }
-}
-
-// MARK: - Auto-Unlock's typer
-
-/// Auto-Unlock's password typer, telling the curtain first that the Host is typing at the lock screen.
-final class CurtainNotingPasswordTyper: UnlockPasswordTyping {
-    private let inner: any UnlockPasswordTyping
-    private let noted: @MainActor () -> Void
-
-    init(inner: any UnlockPasswordTyping, noted: @escaping @MainActor () -> Void) {
-        self.inner = inner
-        self.noted = noted
-    }
-
-    @MainActor
-    func type(password: [UInt8]) {
-        noted()
-        inner.type(password: password)
     }
 }
 

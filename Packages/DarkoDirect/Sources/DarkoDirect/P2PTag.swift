@@ -1,4 +1,4 @@
-// darko-display (MIT). The Direct Wireless advertisement's privacy tag (M3 blueprint §3.3).
+// darko-display (MIT). The Direct Wireless advertisement's privacy tag.
 //
 // `t = base64url(nonce8 ‖ HMAC-SHA256(key: SHA256("darko-display.p2p.v1|" + fp64hex), nonce8)[0..<8])`, 22 characters,
 // unpadded. The nonce is fresh on every registration (at least every 15 minutes while idle:
@@ -16,12 +16,6 @@ public enum P2PTag {
     public static let macBytes = 8
     /// 16 bytes, base64url without padding.
     public static let length = 22
-
-    /// The tag for `fingerprint` with a fresh random nonce.
-    public static func make(fingerprint: String) -> String {
-        var generator = SystemRandomNumberGenerator()
-        return make(fingerprint: fingerprint, nonce: (0..<nonceBytes).map { _ in UInt8.random(in: 0...255, using: &generator) })
-    }
 
     /// The tag for `fingerprint` with this nonce (8 bytes; a shorter one is zero-padded, a longer one cut).
     public static func make(fingerprint: String, nonce: [UInt8]) -> String {

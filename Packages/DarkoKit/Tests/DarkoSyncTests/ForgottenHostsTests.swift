@@ -52,8 +52,6 @@ struct ForgottenHostsTests {
         #expect(backend.hosts.map(\.name) == ["Mac mini"])
         #expect(backend.record(fingerprint: Self.oldFP) == nil)
         #expect(backend.snapshot.record(fingerprint: Self.oldFP)?.removed == true)
-        #expect(!forgotten.isEmpty)
-        #expect(forgotten.metadata(at: Self.tailnet)?.name == "MacBook Pro (M5)")
 
         // The pins forgotten: every address of the Mac still holding the old key, in whatever case it was written.
         let pins = [Self.lan.pinKey: Self.oldFP, Self.tailnet.pinKey: Self.oldFP.uppercased(),
@@ -72,8 +70,7 @@ struct ForgottenHostsTests {
         #expect(backend.record(fingerprint: Self.newFP) == restored)
         #expect(backend.hosts.map(\.name) == ["Mac mini", "MacBook Pro (M5)"])
         // Restored once: nothing waits at either address any more.
-        #expect(forgotten.isEmpty)
-        #expect(try forgotten.restore(at: Self.tailnet, fingerprint: Self.newFP, in: backend) == nil)
+        #expect(try forgotten.restore(at: Self.tailnet, fingerprint: Self.otherFP, in: backend) == nil)
     }
 
     @Test("The new key proved at the Mac's other address brings it back the same way")
@@ -115,7 +112,8 @@ struct ForgottenHostsTests {
         try backend.save(basement)
         #expect(try forgotten.restore(at: Self.lan, fingerprint: Self.newFP, in: backend, at: t0 + 120) == nil)
         #expect(backend.record(fingerprint: Self.newFP) == basement)
-        #expect(forgotten.isEmpty, "it stops waiting: the Mac is saved")
+        #expect(try forgotten.restore(at: Self.tailnet, fingerprint: Self.otherFP, in: backend) == nil,
+                "it stops waiting: the Mac is saved")
     }
 
     @Test("Another saved Mac at the address the new key was proved at: nothing restored there, still waiting")
@@ -129,7 +127,8 @@ struct ForgottenHostsTests {
         #expect(try forgotten.restore(at: Self.lan, fingerprint: Self.newFP, in: backend, at: t0 + 120) == nil)
         #expect(backend.record(fingerprint: Self.newFP) == nil)
         #expect(backend.record(fingerprint: fpB)?.addrs == [Self.lan])
-        #expect(forgotten.metadata(at: Self.tailnet) != nil)
+        #expect(try forgotten.restore(at: Self.tailnet, fingerprint: Self.newFP, in: backend)?.name
+                == "MacBook Pro (M5)", "still waiting at its other address")
     }
 
     @Test("A sibling address another saved Mac holds isn't taken from it")
@@ -157,7 +156,6 @@ struct ForgottenHostsTests {
         #expect(result.removed.isEmpty)
         #expect(result.addresses == [Self.lan])
         #expect(backend.hosts == [Self.macMini(), Self.macBookPro()])
-        #expect(forgotten.isEmpty)
         // Only a pin holding exactly the forgotten key would be forgotten.
         #expect(result.pinsToForget { _ in Self.oldFP }.isEmpty)
         #expect(result.pinsToForget { _ in Self.otherFP } == [Self.lan])

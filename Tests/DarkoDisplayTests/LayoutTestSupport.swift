@@ -1,8 +1,9 @@
-// darko-display (MIT). Rendering a view at a fixture size in the test host, and reading the layout probes
-// (`DarkoProbeView`, SessionContainer.swift) back in the hosting view's points.
+// darko-display (MIT). What the app-hosted tests share: a session model with nothing outside the test, and a view
+// rendered at a fixture size with its layout probes (`DarkoProbeView`, SessionContainer.swift) read back.
 import DarkoCore
 @testable import DarkoDisplay
 import DuoDerived
+import GlassActTransport
 import LocalAuthentication
 import SwiftUI
 import UIKit
@@ -80,15 +81,18 @@ extension CGRect {
     }
 }
 
-/// An authenticator that always says no (the lock stays up), and counts the requests.
+/// An authenticator that says no (the lock stays up) unless `accepts`, and counts the requests it refused.
 @MainActor
 final class RefusingAuthenticator: DeviceAuthenticator {
+    var accepts = false
     private(set) var requests = 0
     func authenticate(reason: String) async -> Result<any AuthenticationContext, any Error> {
+        if accepts { return .success(LAContext()) }
         requests += 1
         return .failure(LAError(.userCancel))
     }
     func refreshDevice() {}
+    func canAuthenticate() -> Bool { true }
 }
 
 @MainActor
@@ -106,8 +110,40 @@ enum Fixtures {
     static let phonePortraitSize = CGSize(width: 402, height: 874)
     static let padSize = CGSize(width: 1180, height: 820)
 
-    static func model(_ name: String = #function) -> SessionModel {
-        SessionModel.testing(name: name.filter { $0.isLetter || $0.isNumber })
+    /// A session model and the stores it was made with.
+    struct Rig {
+        let model: SessionModel
+        let knownHosts: KnownHosts
+        let vault: MemoryPasswordVault
+        let defaults: UserDefaults
+    }
+
+    /// A model with no identity, no Bonjour and no network (a dial's controller is wired but never started), over a
+    /// fresh throwaway directory, pin file and defaults suite.
+    static func rig(_ name: String = #function, idleDirectLinks: Bool = false) -> Rig {
+        let name = name.filter { $0.isLetter || $0.isNumber }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("darko-tests-\(name)", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "darko.tests.\(name)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let vault = MemoryPasswordVault()
+        let knownHosts = KnownHosts(url: dir.appendingPathComponent("known_host_keys"))
+        let directory = HostDirectoryModel.makeLocal(url: dir.appendingPathComponent("directory.json"))
+        directory.passwordVault = vault
+        directory.passwordDefaults = defaults
+        let services = SessionModel.Services(loadsIdentity: false, browsesNearby: false,
+                                             keepsIdleDirectLinks: idleDirectLinks, startsControllers: false,
+                                             defaults: defaults, knownHosts: knownHosts, monitorsNetwork: false,
+                                             vault: vault, livePictureInPicture: false, pipHub: PiPHub())
+        return Rig(model: SessionModel(directory: directory, services: services), knownHosts: knownHosts, vault: vault,
+                   defaults: defaults)
+    }
+
+    static func model(_ name: String = #function, idleDirectLinks: Bool = false) -> SessionModel {
+        rig(name, idleDirectLinks: idleDirectLinks).model
     }
 
     static func session(layout: ClientLayout, name: String = #function) -> (SessionModel, SessionPresentationModel) {
@@ -115,11 +151,31 @@ enum Fixtures {
         return (model, SessionPresentationModel(model: model, layout: layout))
     }
 
-    static func lockedLock(name: String = #function) -> (AppLock, RefusingAuthenticator) {
+    static func lockedLock(name: String = #function,
+                           now: @escaping () -> Date = { Date() }) -> (AppLock, RefusingAuthenticator) {
         let suite = "darko.tests.lock.\(name.filter { $0.isLetter })"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         let auth = RefusingAuthenticator()
-        return (AppLock(defaults: defaults, authenticator: auth), auth)
+        return (AppLock(defaults: defaults, authenticator: auth, now: now), auth)
+    }
+
+    /// The lock on and already passed; it refuses from here.
+    static func passedLock(name: String = #function,
+                           now: @escaping () -> Date = { Date() }) async -> (AppLock, RefusingAuthenticator) {
+        let (lock, auth) = lockedLock(name: name, now: now)
+        auth.accepts = true
+        await lock.unlock()
+        auth.accepts = false
+        return (lock, auth)
+    }
+}
+
+extension SessionModel {
+    /// The geometry this session would ask for now (nil: nothing, e.g. the cover's freeze or a single window).
+    var currentGeometryRequest: GeometryRequest? {
+        guard !geometryFrozen else { return nil }
+        return GeometryPolicy.request(source: source, view: view, pane: pane, layout: layout,
+                                      strictLossless: strictLossless)
     }
 }

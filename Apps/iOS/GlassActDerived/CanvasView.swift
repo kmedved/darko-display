@@ -1,46 +1,7 @@
 // Adapted from Glass Act Apps/iPad/CanvasView.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
-// darko-display changes (UI blueprint §6, §8): the picture's frame comes from a `DarkoCore.PresentationMode` —
-// `.fit` (`DuoDerived.PictureFit`, with upstream's local pinch zoom), `.follow(zoom:)` (zoomed and centred on the
-// pointer, stopped at the screen's edges) and `.coverDialog(origin:vertical:)` (one Mac point per phone point, the
-// Mac size divided by `canvasPxPerMacPt` — the G17 fix — via `CoverWindow`); touch on the picture is
-// `DuoDerived.DirectTouchEngine` (tap = click, one finger = scroll, hold then move = drag, hold and lift = right
-// click, two-finger tap = right click, three-finger swipes = Mission Control / Exposé / Spaces, an edge swipe puts the
-// pointer at that edge); on the cover, Vertical moves the picture up and down with one finger and Free drags on the
-// Mac with one finger and moves the picture with two; a dead band (the book pose's fold) takes no touches; every
-// event goes through the session's `InputGate` instead of straight to the controller; the pointer the trackpad deck
-// puts down is drawn at once (`showLocalPointer`), and one this view's touch puts down is handed to the deck
-// (`onPointerPlaced`); the display link can be paused (the app lock) and the picture
-// hidden until the first exact keyframe (Strict Lossless on a stock host); the simulator reports the picture and the
-// pointer as its accessibility value (`darko.picture`); upstream's `ClickCounter` now comes from DuoDerived.
-// M2 / Carbon fixes: the display link asks the presenter first (`wantsBlit`) and makes no queue hop while the picture is
-// idle (B.6); a finger's scroll is divided by `canvasPxPerMacPt`, so it is 1:1 on a 2× display (B.4); the Mac's full
-// display width (HOST_DISPLAY) sizes the touch's scroll and the cover's Mac (B.4); a pointer's hover and clicks hand
-// the deck their place (`onPointerPlaced`, B.4); the KeyBar's Hide Keyboard is reported (`onSoftwareKeyboardHidden`,
-// B.5); the screen's refresh rate goes to the sound (`onDisplayRefresh`, B.2); a screen switch from the trackpad's
-// edge crossing slides the new picture in (`crossingSlide`, cross-fading under Reduce Motion).
-// M3 (PiP blueprint §2.1): Picture in Picture's layer sits below the picture (`pipLayer`, the same frame); each blit's
-// surface is teed into its feeder while offered (`setPiPTee`), and with the app in the background a timer of its own
-// blits on the engine's queue with the display link's presenter (`setPiPPump`), handing its last frame back to the
-// picture when it stops; nothing is fed while the app lock pauses the picture or it is hidden; the Mac's cursor is
-// handed to the feeder in canvas pixels; the window's scene is reported (`onWindowSceneChanged`).
-// Carbon Tier 1/3: while the pump blits the display link neither runs nor presents (one presenter drains the dirty
-// tiles at a time), and the pump's frames handed to Picture in Picture report their capture times as presented
-// (`recordGlassToGlass`: the sound's lip-sync and the delay readout keep working in Picture in Picture); the software
-// keyboard's typing goes through the band's keyboard when the window hands it one (`onSoftwareKey`: a latched ⌘ then
-// "c" typed is ⌘C), instead of straight to the Mac.
-// Wave 11.5: the Mac's GPU-composite present path (Glass Act Waves 10C-2 and 11), through Glass Act's `PresentLoop` as its
-// iPad canvas does: the presenter is made with `gpuComposite: engine.gpuCompositeRequested` (the three-surface ring, all
-// made ahead with the handshake's prepared surfaces; `RuntimeToggle.viewerZeroCopyGPUComposite` stays opt-in on iOS), and
-// with it the engine's queue doesn't wait for the Metal pass: the frame lands on main when it completes, one present at
-// a time, a replaced presenter's pass landing nowhere, `first_picture` taken as the frame lands and the pass's GPU time
-// recorded. Picture in Picture's tee moved to the engine's queue with the frame's landing (`PiPQueueBox.landed`): before
-// the layer hears of it and before any later present, for the current presenter only, while the tee is on there; the
-// pump waits out a display-link present still landing; stopping drops a present in flight from the layer and the tee.
-// Wave 13B: a touch scroll is a trackpad gesture on the Mac (INPUT kind 8 through `DirectTouchEngine` when the Host
-// takes phases) and glides on after a flick (`ScrollGlide`: the same at 60 and 120 Hz; any touch, gesture or release
-// stops it); each pan keeps its own translation; an edge swipe scrolls nothing; a pinch needs 15 % of scale before
-// the pan travels 16 pt, and two fingers move the pointer and open a scroll only once they commit to scrolling; the
-// cover's Vertical scrolls with two fingers.
+// darko-display changes: the picture's frame comes from a `DarkoCore.PresentationMode`; touch goes through
+// `DuoDerived.DirectTouchEngine` and all input through the session's `InputGate`; Picture in Picture is fed from the
+// frames this view presents, or from a pump of its own in the background.
 import AVFoundation
 import DarkoCore
 import DuoDerived
@@ -50,9 +11,9 @@ import GlassActTransport
 import IOSurface
 import UIKit
 
-/// §5 present path, and the picture's touch, pointer and keyboard input. Each display-link tick starts at most one
-/// present on the engine's queue (`SurfacePresenter`, through `PresentLoop`); the main thread only flips the content
-/// layer when it lands.
+/// The present path, and the picture's touch, pointer and keyboard input. Each display-link tick, and a change to a
+/// still picture (`PresentIdle`), starts at most one present on the engine's queue (`SurfacePresenter`, through
+/// `PresentLoop`); the main thread only flips the content layer when it lands.
 final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private let controller: ViewerController
     /// Where input goes: the session's gate (closed while locked, away or rejoining).
@@ -64,6 +25,13 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// One present at a time; a present for a replaced presenter, or after `stopPresenting`, lands nowhere.
     private var presents = PresentLoop()
     private var link: CADisplayLink?
+    private var idle = PresentIdle() {
+        didSet {
+            guard idle.resting != oldValue.resting else { return }
+            link?.preferredFrameRateRange = idle.resting ? PresentIdle.restingRate : Self.liveRate
+        }
+    }
+    private static let liveRate = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
 
     private let contentLayer = CALayer()
     private let cursorLayer = CALayer()
@@ -87,7 +55,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             relayout()
         }
     }
-    /// Canvas pixels per Mac point, for the cover's 1:1 picture (G17).
+    /// Canvas pixels per Mac point, for the cover's 1:1 picture.
     var canvasPxPerMacPt: CGFloat = 2 { didSet { if canvasPxPerMacPt != oldValue { relayout() } } }
     /// The cover's measured areas (display points), for Vertical's clamp.
     var coverTouchable: CGRect = .zero
@@ -158,11 +126,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         self.sink = sink
         self.touch = touch
         self.grid = grid
-        // The surfaces made during the handshake (Glass Act Wave 8.3, `fastColdConnect`) when they're for this grid:
-        // the GPU composite's whole ring when the session asked for it (Wave 11). Asking also lets go of a set made for
+        // The surfaces made during the handshake when they're for this grid. Asking also lets go of a set made for
         // another size.
-        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid),
-                                     gpuComposite: controller.engine.gpuCompositeRequested)
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid))
         pipBox = PiPQueueBox(presenter: presenter, generation: 0)
         super.init(frame: .zero)
         backgroundColor = .black
@@ -218,21 +184,20 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Presenting
 
-    /// In-session resize (§4.10): a new presenter for the new grid. A present still running for the old one (a GPU
+    /// In-session resize: a new presenter for the new grid. A present still running for the old one (a GPU
     /// pass: it holds its presenter until it completes) lands, freeing the next, but reaches neither the layer nor
     /// Picture in Picture.
     func reconfigure(grid newGrid: TileGrid) {
         stopGlide()
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid),
-                                     gpuComposite: controller.engine.gpuCompositeRequested)
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presents.supersede()
         let box = pipBox, newPresenter = presenter, generation = presents.generation
         controller.queue.async {
             box.presenter = newPresenter
             box.generation = generation
             box.lastSurface = nil
-            box.feeder?.reset(grid: newGrid)
+            box.feeder?.reset()
         }
         touch.setCanvas(width: newGrid.width, height: newGrid.height, fullWidth: fullWidth)
         relayout()
@@ -240,11 +205,13 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     func startPresenting() {
         guard link == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(present))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        idle = PresentIdle()
+        let link = CADisplayLink(target: self, selector: #selector(displayTick))
+        link.preferredFrameRateRange = Self.liveRate
         link.add(to: .main, forMode: .common)
         link.isPaused = paused || pump != nil
         self.link = link
+        controller.onPresentPending { [weak self] in self?.pictureChanged() }
     }
 
     /// The canvas is going (`dismantleUIView`, after Picture in Picture let go of it): no more presents, and one still
@@ -268,12 +235,24 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    @objc private func present() {
+    @objc private func displayTick() {
         let engine = controller.engine
-        // Nothing new and nothing owed: no queue hop at all while the picture is idle (Carbon B.6). Never while the
-        // pump blits: one presenter, one drain of its dirty tiles at a time. One present at a time: with the GPU
-        // composite the next waits for the last one's pass to land.
-        guard pump == nil, !presents.inFlight, !paused, presenter.wantsBlit(from: engine),
+        if idle.tick(busy: presents.inFlight || presenter.wantsBlit(from: engine)) { engine.armPresentPending() }
+        present()
+    }
+
+    /// The engine changed a still picture: present it now, not at the next tick. Not in the background, where the
+    /// link is silent too: a GPU pass there fails, and the session would composite on the CPU from then on.
+    private func pictureChanged() {
+        if idle.wake(), UIApplication.shared.applicationState != .background { present() }
+    }
+
+    private func present() {
+        let engine = controller.engine
+        // Nothing new and nothing owed: no queue hop at all while the picture is idle. Never while the
+        // pump blits (the link is paused): one presenter, one drain of its dirty tiles at a time. One present at a
+        // time: with the GPU composite the next waits for the last one's pass to land.
+        guard link?.isPaused == false, !presents.inFlight, presenter.wantsBlit(from: engine),
               let generation = presents.begin() else { return }
         let presenter = self.presenter
         let controller = self.controller
@@ -309,7 +288,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: - Picture in Picture (M3 blueprint §2.1)
+    // MARK: - Picture in Picture
 
     /// Tee each landed frame's surface into the feeder (offered, the display link running). Set on the engine's queue,
     /// where the frames land: a present sent after this is teed (or not) as it says, and one landing after it too.
@@ -377,7 +356,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
                             canvasPxPerMacPt: canvasPxPerMacPt)
     }
 
-    // MARK: - Screen switches (extras blueprint §3.3)
+    // MARK: - Screen switches
 
     /// How long a switch's slide waits for the new screen's first picture.
     private static let slideWindow: CFTimeInterval = 1
@@ -474,7 +453,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + LayoutTransition.settleDelay, execute: work)
     }
 
-    /// Displayed ÷ received pixels, capped at 100 % (§3.5 QUALITY).
+    /// Displayed ÷ received pixels, capped at 100 % (QUALITY).
     private func reportPresentedScale() {
         let pct = PictureFit.presentedScalePct(picture: pictureFrame, screenScale: screenScale, canvasWidth: grid.width)
         guard pct > 0 else { return }
@@ -493,7 +472,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func keyboardFrameChanged(_ note: Notification) {
         if note.name == UIResponder.keyboardWillHideNotification {
-            // The KeyBar's Hide Keyboard resigns the proxy itself: tell the session's Keyboard toggles (Carbon B.5).
+            // The KeyBar's Hide Keyboard resigns the proxy itself: tell the session's Keyboard toggles.
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.keyboard.isFirstResponder else { return }
@@ -545,7 +524,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         relayout()
     }
 
-    // MARK: - Cursor (metadata, §5)
+    // MARK: - Cursor (metadata)
 
     private var localCursorActive: Bool {
         localCursor != nil && CACurrentMediaTime() - localCursorAt < Self.localCursorHold
@@ -834,7 +813,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// Scroll by a view-point delta: the engine takes picture pixels and sends Mac points, so the canvas's pixels
-    /// per Mac point come off first (1:1 on a 2× display, Carbon B.4). `momentum`: a frame of the glide.
+    /// per Mac point come off first (1:1 on a 2× display). `momentum`: a frame of the glide.
     private func scrollBy(dx: CGFloat, dy: CGFloat, momentum: Bool = false) {
         let x = Self.scrollDelta(dx, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt)
         let y = Self.scrollDelta(dy, pixelsPerPoint: pixelsPerPoint, canvasPxPerMacPt: canvasPxPerMacPt)
@@ -1102,8 +1081,6 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    var softwareKeyboardShown: Bool { keyboard.isFirstResponder }
-
     override func willMove(toWindow newWindow: UIWindow?) {
         // The glide's display link holds this view: it stops as the view leaves its window.
         if newWindow == nil { stopGlide() }
@@ -1184,7 +1161,9 @@ extension CanvasView: UIPointerInteractionDelegate {
     }
 }
 
-extension CanvasView: PiPCanvas {
+// What the canvas does for Picture in Picture (`DarkoPictureInPicture`), beside its layer, tee and pump.
+extension CanvasView {
+    /// The canvas's feeder, made on first use.
     func pipFeeder() -> PiPFrameFeeder {
         if let feeder { return feeder }
         let made = PiPFrameFeeder(renderer: pipLayer.sampleBufferRenderer)
@@ -1195,6 +1174,7 @@ extension CanvasView: PiPCanvas {
         return made
     }
 
+    /// The canvas's frame size in bytes (`PiPPolicy.frameBytes`).
     var pipFrameBytes: Int { PiPPolicy.frameBytes(width: grid.width, height: grid.height) }
 
     var pipScene: UIWindowScene? { window?.windowScene }

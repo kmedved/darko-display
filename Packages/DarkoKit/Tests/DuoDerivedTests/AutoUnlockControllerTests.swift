@@ -6,8 +6,8 @@ import Testing
 
 /// A clock the test moves by hand.
 @MainActor
-final class ManualScheduler: AutoUnlockScheduling {
-    @MainActor final class Item: AutoUnlockTimer {
+final class ManualScheduler {
+    @MainActor final class Item {
         let at: TimeInterval
         let action: @MainActor () -> Void
         var cancelled = false
@@ -15,16 +15,16 @@ final class ManualScheduler: AutoUnlockScheduling {
             self.at = at
             self.action = action
         }
-        func cancel() { cancelled = true }
     }
 
     private(set) var now: TimeInterval = 0
     private var items: [Item] = []
 
-    func schedule(after seconds: TimeInterval, _ action: @escaping @MainActor () -> Void) -> any AutoUnlockTimer {
+    func schedule(after seconds: TimeInterval, _ action: @escaping @MainActor () -> Void)
+        -> AutoUnlockController.Cancel {
         let item = Item(at: now + seconds, action: action)
         items.append(item)
-        return item
+        return { item.cancelled = true }
     }
 
     /// Seconds until each pending timer fires.
@@ -68,7 +68,7 @@ struct AutoUnlockControllerTests {
         let box = box
         let c = AutoUnlockController(fingerprint: hostFP, vault: vault, defaults: defaults,
                                      context: { box.appUnlocked ? LAContext() : nil },
-                                     appLockOn: { box.appLockOn }, scheduler: clock)
+                                     appLockOn: { box.appLockOn }, schedule: clock.schedule)
         c.send = { r in
             box.events.append("send")
             box.sent.append(r)

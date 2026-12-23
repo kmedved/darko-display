@@ -108,7 +108,7 @@ struct UnlockRateLimiterTests {
         #expect(l.check(key: keyA, epoch: 2) == .allowed)
     }
 
-    /// The worst case the blueprint promises: at most 2 wrong passwords between real unlocks, whatever the Viewers do.
+    /// The worst case: at most 2 wrong passwords between real unlocks, whatever the Viewers do.
     @Test func neverMoreThanTwoWrongBetweenUnlocks() {
         let l = make()
         var wrong = 0

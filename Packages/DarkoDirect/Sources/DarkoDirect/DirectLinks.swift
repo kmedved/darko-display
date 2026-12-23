@@ -1,5 +1,5 @@
-// darko-display (MIT). The Viewer's nearby links (M3 blueprint §2.4, §3.4): which Hosts it can reach over the USB
-// cable or Direct Wireless, and the exact interface to pin each dial to.
+// darko-display (MIT). The Viewer's nearby links: which Hosts it can reach over the USB cable or Direct Wireless, and
+// the exact interface to pin each dial to.
 //
 // - USB: an always-on `_glassact._udp` browse with peer-to-peer off. Glass Act's Host registers on every interface,
 //   so a cabled Mac is listed on the device's NCM interfaces (iOS `en2` and `anpi0`, both `.wiredEthernet`). Unlike
@@ -8,9 +8,6 @@
 // - Direct Wireless: a `_darko-p2p._udp` browse with peer-to-peer on, run only when `NearbyPolicy` allows it. A
 //   result becomes a Direct row when all its interfaces are peer-to-peer and its tag verifies against a saved Host
 //   (`P2PTag`), or its pairing window is open (`p=1`, showing `n`).
-//
-// The matching rules are pure (`DirectLinkMatching`, over `LinkListing` values) so tests cover every rule without a
-// live browse; `DirectLinks` maps live `NWBrowser.Result`s onto them.
 public import DarkoSync
 public import Foundation
 public import GlassActTransport
@@ -41,7 +38,7 @@ public struct LinkCandidate: Sendable, Equatable {
         self.listedSince = listedSince
     }
 
-    /// What `DirectLinks.refuse` keys on: the kind, the service and the interface.
+    /// What `DirectLinks` keys refusals and first-seen times on: the kind, the service and the interface.
     public var refusalKey: String {
         DirectLinkMatching.refusalKey(kind: kind, service: LinkCandidate.serviceName(endpoint), interface: interface.name)
     }
@@ -57,15 +54,6 @@ public struct LinkInterface: Sendable, Hashable {
     public var name: String
     public var type: NWInterface.InterfaceType
 
-    public init(name: String, type: NWInterface.InterfaceType) {
-        self.name = name
-        self.type = type
-    }
-
-    public init(_ interface: NWInterface) {
-        self.init(name: interface.name, type: interface.type)
-    }
-
     public var isWired: Bool { type == .wiredEthernet }
     public var isPeerToPeer: Bool { LinkScope.isPeerToPeer(interfaceName: name) }
 }
@@ -76,12 +64,6 @@ public struct LinkListing: Sendable, Equatable {
     public var service: String
     public var txt: [String: String]
     public var interfaces: [LinkInterface]
-
-    public init(service: String, txt: [String: String] = [:], interfaces: [LinkInterface]) {
-        self.service = service
-        self.txt = txt
-        self.interfaces = interfaces
-    }
 }
 
 /// A Direct Wireless row for the Connect screen.
@@ -244,7 +226,7 @@ public final class DirectLinks {
     @ObservationIgnored private(set) var networkBrowser: NWBrowser?
     @ObservationIgnored private(set) var peerToPeerBrowser: NWBrowser?
     @ObservationIgnored private var searchingSince: ContinuousClock.Instant?
-    @ObservationIgnored private var awdlSteps = 0
+    @ObservationIgnored private var searches = 0
     @ObservationIgnored private(set) var policyWake: Task<Void, Never>?
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -326,21 +308,15 @@ public final class DirectLinks {
     public func usbCandidate(for record: HostRecordV1?, nearbyName: String?) -> LinkCandidate? {
         let lanHosts = record?.addrs.filter { $0.kind == .lan }.map(\.host) ?? []
         let names = [record?.name, nearbyName].compactMap(\.self)
-        let now = ContinuousClock.now
-        guard let (i, j) = DirectLinkMatching.usbMatch(
-            networkEntries.map(\.listing), lanHosts: lanHosts, names: names,
-            refused: { [self] listing, interface in isRefused(.usb, listing.service, interface.name, now: now) })
-        else { return nil }
+        guard let (i, j) = DirectLinkMatching.usbMatch(networkEntries.map(\.listing), lanHosts: lanHosts, names: names,
+                                                       refused: refused(.usb)) else { return nil }
         return candidate(.usb, entries: networkEntries, i, j, name: record?.name ?? nearbyName)
     }
 
     /// The Direct Wireless link to a saved Host whose tag verifies.
     public func nearbyCandidate(for record: HostRecordV1) -> LinkCandidate? {
-        let now = ContinuousClock.now
-        guard let (i, j) = DirectLinkMatching.peerToPeerMatch(
-            peerToPeerEntries.map(\.listing), fingerprint: record.fp,
-            refused: { [self] listing, interface in isRefused(.peerToPeer, listing.service, interface.name, now: now) })
-        else { return nil }
+        guard let (i, j) = DirectLinkMatching.peerToPeerMatch(peerToPeerEntries.map(\.listing), fingerprint: record.fp,
+                                                              refused: refused(.peerToPeer)) else { return nil }
         return candidate(.peerToPeer, entries: peerToPeerEntries, i, j, name: record.name)
     }
 
@@ -352,30 +328,17 @@ public final class DirectLinks {
         return candidate(.peerToPeer, entries: peerToPeerEntries, i, j, name: row.name)
     }
 
-    /// The path selector's link step: waits up to `budget` for a candidate of `kind` (a Direct Wireless step runs
-    /// the peer-to-peer browse meanwhile, as a remembered Host's step).
-    public func waitForCandidate(_ kind: PacketPathInfo.Kind, record: HostRecordV1?, nearbyName: String?,
-                                 budget: Duration) async -> LinkCandidate? {
+    /// The path race's Direct Wireless search: browses peer-to-peer until the Host is listed, at most for `budget`.
+    public func nearbyCandidate(for record: HostRecordV1, within budget: Duration) async -> LinkCandidate? {
         let deadline = ContinuousClock.now + budget
-        let peerToPeer = kind == .peerToPeer
-        if peerToPeer {
-            guard record != nil else { return nil }
-            awdlSteps += 1
+        searches += 1
+        evaluateNearby()
+        defer {
+            searches -= 1
             evaluateNearby()
         }
-        defer {
-            if peerToPeer {
-                awdlSteps -= 1
-                evaluateNearby()
-            }
-        }
         while true {
-            let found: LinkCandidate? = switch kind {
-            case .usb: usbCandidate(for: record, nearbyName: nearbyName)
-            case .peerToPeer: record.flatMap(nearbyCandidate(for:))
-            case .udp, .ice: nil
-            }
-            if let found { return found }
+            if let found = nearbyCandidate(for: record) { return found }
             let now = ContinuousClock.now
             guard now < deadline, !Task.isCancelled else { return nil }
             try? await Task.sleep(until: min(now + .milliseconds(50), deadline), clock: .continuous)
@@ -389,9 +352,18 @@ public final class DirectLinks {
         refusedUntil[candidate.refusalKey] = .now + duration
     }
 
-    public func isRefused(_ candidate: LinkCandidate) -> Bool {
-        guard let until = refusedUntil[candidate.refusalKey] else { return false }
-        return ContinuousClock.now < until
+    public func isRefused(_ candidate: LinkCandidate) -> Bool { isRefused(key: candidate.refusalKey) }
+
+    private func isRefused(key: String) -> Bool {
+        refusedUntil[key].map { ContinuousClock.now < $0 } ?? false
+    }
+
+    /// `usbMatch` and `peerToPeerMatch`'s `refused`.
+    private func refused(_ kind: PacketPathInfo.Kind) -> (LinkListing, LinkInterface) -> Bool {
+        { [self] listing, interface in
+            isRefused(key: DirectLinkMatching.refusalKey(kind: kind, service: listing.service,
+                                                         interface: interface.name))
+        }
     }
 
     /// A `.peerToPeer` session reached ready with this Host: the selector includes the AWDL step for it from now on.
@@ -409,18 +381,10 @@ public final class DirectLinks {
     private func candidate(_ kind: PacketPathInfo.Kind, entries: [Entry], _ i: Int, _ j: Int,
                            name: String?) -> LinkCandidate {
         let entry = entries[i]
-        let key = Self.seenKey(kind, entry.listing.service, entry.listing.interfaces[j].name)
+        let key = DirectLinkMatching.refusalKey(kind: kind, service: entry.listing.service,
+                                                interface: entry.listing.interfaces[j].name)
         return LinkCandidate(kind: kind, endpoint: entry.endpoint, interface: entry.interfaces[j],
                              name: name ?? entry.listing.service, listedSince: firstSeen[key] ?? .now)
-    }
-
-    private func isRefused(_ kind: PacketPathInfo.Kind, _ service: String, _ interface: String,
-                           now: ContinuousClock.Instant) -> Bool {
-        let key = DirectLinkMatching.refusalKey(kind: kind, service: service, interface: interface)
-        guard let until = refusedUntil[key] else { return false }
-        if now < until { return true }
-        refusedUntil[key] = nil
-        return false
     }
 
     private func updateNetwork(_ entries: [Entry]) {
@@ -446,7 +410,8 @@ public final class DirectLinks {
         for (kind, entries) in [(PacketPathInfo.Kind.usb, networkEntries), (.peerToPeer, peerToPeerEntries)] {
             for entry in entries {
                 for interface in entry.listing.interfaces {
-                    keys.insert(Self.seenKey(kind, entry.listing.service, interface.name))
+                    keys.insert(DirectLinkMatching.refusalKey(kind: kind, service: entry.listing.service,
+                                                              interface: interface.name))
                 }
             }
         }
@@ -463,7 +428,7 @@ public final class DirectLinks {
     private func evaluateNearby() {
         let now = ContinuousClock.now
         let listed = networkListings.count + directRows.count
-        let decision = NearbyPolicy.decide(connected: isConnected, askedNearby: askedNearby, remembered: awdlSteps > 0,
+        let decision = NearbyPolicy.decide(connected: isConnected, askedNearby: askedNearby, remembered: searches > 0,
                                            listed: listed, now: now, searchingSince: searchingSince)
         if decision.browseP2P { startPeerToPeer() } else { stopPeerToPeer() }
         if decision.showSearchButton != showSearchButton { showSearchButton = decision.showSearchButton }
@@ -501,13 +466,8 @@ public final class DirectLinks {
         isBrowsingPeerToPeer = false
         peerToPeerEntries = []
         if !peerToPeerListings.isEmpty { peerToPeerListings = [] }
+        if !directRows.isEmpty { directRows = [] }
         noteSeen()
-        let rows = DirectLinkMatching.directRows([], saved: savedHosts)
-        if rows != directRows { directRows = rows }
-    }
-
-    private static func seenKey(_ kind: PacketPathInfo.Kind, _ service: String, _ interface: String) -> String {
-        DirectLinkMatching.refusalKey(kind: kind, service: service, interface: interface)
     }
 
     private nonisolated static func entry(from result: NWBrowser.Result) -> Entry? {
@@ -515,7 +475,7 @@ public final class DirectLinks {
         var txt: [String: String] = [:]
         if case let .bonjour(record) = result.metadata { txt = record.dictionary }
         let interfaces = result.interfaces
-        return Entry(listing: LinkListing(service: name, txt: txt, interfaces: interfaces.map(LinkInterface.init)),
+        return Entry(listing: LinkListing(service: name, txt: txt, interfaces: interfaces.map { LinkInterface(name: $0.name, type: $0.type) }),
                      endpoint: result.endpoint, interfaces: interfaces)
     }
 }

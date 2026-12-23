@@ -1,6 +1,5 @@
-// darko-display (MIT). One session's Mac menus (M3 blueprint §3.3): SillMenuUI's `MacMenuModel` over the darko
-// session's `MENUBAR_REQUEST` / `MENUBAR_INVOKE`. The iPad's menu bar (`MacMenuBar`, through `MacMenuHub`) and the
-// session's Menus button (`MacMenusButton`) both run through the model.
+// darko-display (MIT). One session's Mac menus: SillMenuUI's `MacMenuModel` over the darko session's `MENUBAR_REQUEST`
+// / `MENUBAR_INVOKE`, for the iPad's menu bar (`MacMenuBar`, through `MacMenuHub`) and the session's Menus button.
 //
 // - The top level is subscribed once `.menuBar` is in force; its answers and pushes (token 0) replace the model's.
 // - Each menu's items are asked with a u16 token of their own and matched by it, inline or from the bulk stream;
@@ -41,7 +40,7 @@ final class DarkoMenuSource: MacMenuSource {
     @ObservationIgnored var stand: (any MacMenuSource)?
 
     private enum Wait {
-        case fetch(CheckedContinuation<Result<MacMenuPage, MacMenuNote>, Never>)
+        case fetch(CheckedContinuation<Result<DarkoMenuBarTree, MacMenuNote>, Never>)
         case press(CheckedContinuation<MacMenuPressOutcome, Never>, title: String)
     }
 
@@ -59,14 +58,11 @@ final class DarkoMenuSource: MacMenuSource {
             self.hasMenus = model.state.hasMenus
             MacMenuHub.shared.menusChanged(model)
         }
-        model.onRefusal = { refusal in
+        model.onRefusal = { announcement in
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            UIAccessibility.post(notification: .announcement, argument: refusal.announcement)
+            UIAccessibility.post(notification: .announcement, argument: announcement)
         }
     }
-
-    /// Requests waiting for their answers (tests).
-    var waitingCount: Int { waits.count }
 
     // MARK: The session
 
@@ -104,13 +100,14 @@ final class DarkoMenuSource: MacMenuSource {
     func treeArrived(_ tree: DarkoMenuBarTree) {
         if tree.path.isEmpty {
             guard tree.token == 0 || tree.token == topToken else { return }
-            model.receiveTop(Self.top(tree))
+            model.receiveTop(tree, note: Self.words(tree))
             hasMenus = model.state.hasMenus
             return
         }
         guard case .fetch(let c)? = waits[tree.token] else { return }
         finish(tree.token)
-        c.resume(returning: Self.page(tree))
+        c.resume(returning: tree.status == .ok ? .success(tree)
+                     : .failure(MacMenuNote(Self.words(tree) ?? MacMenuState.changedNote)))
     }
 
     /// `MENUBAR_RESULT`: the answer to a press.
@@ -124,16 +121,14 @@ final class DarkoMenuSource: MacMenuSource {
 
     // MARK: MacMenuSource
 
-    func fetch(path: [Int], shownTitle: String, version: UInt32) async -> Result<MacMenuPage, MacMenuNote> {
+    func fetch(path: [UInt16], shownTitle: String, version: UInt32) async -> Result<DarkoMenuBarTree, MacMenuNote> {
         if let stand { return await stand.fetch(path: path, shownTitle: shownTitle, version: version) }
-        guard let wire, let wirePath = Self.wirePath(path) else {
-            return .failure(MacMenuNote(wire == nil ? MacMenuState.notConnected : MacMenuState.changedNote))
-        }
+        guard let wire else { return .failure(MacMenuNote(MacMenuState.notConnected)) }
         let token = nextToken()
-        guard let request = DarkoMenuBarRequest(token: token, version: version, path: wirePath, title: shownTitle) else {
+        guard let request = DarkoMenuBarRequest(token: token, version: version, path: path, title: shownTitle) else {
             return .failure(MacMenuNote(MacMenuState.changedNote))
         }
-        return await withCheckedContinuation { (c: CheckedContinuation<Result<MacMenuPage, MacMenuNote>, Never>) in
+        return await withCheckedContinuation { (c: CheckedContinuation<Result<DarkoMenuBarTree, MacMenuNote>, Never>) in
             waits[token] = .fetch(c)
             guard wire.request(request) else {
                 finish(token)
@@ -144,17 +139,15 @@ final class DarkoMenuSource: MacMenuSource {
         }
     }
 
-    func press(path: [Int], shownTitle: String, version: UInt32, appPID: Int32) async -> MacMenuPressOutcome {
+    func press(path: [UInt16], shownTitle: String, version: UInt32, appPID: Int32) async -> MacMenuPressOutcome {
         if let stand {
             let outcome = await stand.press(path: path, shownTitle: shownTitle, version: version, appPID: appPID)
             record(title: shownTitle, version: version, appPID: appPID, outcome: outcome)
             return outcome
         }
-        guard let wire, let wirePath = Self.wirePath(path) else {
-            return .refused(MacMenuNote(MacMenuState.notConnected))
-        }
+        guard let wire else { return .refused(MacMenuNote(MacMenuState.notConnected)) }
         let token = nextToken()
-        guard let invoke = DarkoMenuBarInvoke(token: token, version: version, appPID: appPID, path: wirePath,
+        guard let invoke = DarkoMenuBarInvoke(token: token, version: version, appPID: appPID, path: path,
                                               title: shownTitle) else {
             return .refused(MacMenuNote(MacMenuState.changedNote))
         }
@@ -192,12 +185,7 @@ final class DarkoMenuSource: MacMenuSource {
     }
 
     private func startTimer(_ token: UInt16) {
-        let wait = timeout
-        timers[token] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(wait))
-            guard !Task.isCancelled else { return }
-            self?.timedOut(token)
-        }
+        timers[token] = after(timeout) { [weak self] in self?.timedOut(token) }
     }
 
     private func timedOut(_ token: UInt16) {
@@ -205,7 +193,7 @@ final class DarkoMenuSource: MacMenuSource {
         finish(token)
         switch wait {
         case .fetch(let c):
-            c.resume(returning: .failure(MacMenuNote(MacMenuState.noAnswer(mac: model.state.top.app ?? ""))))
+            c.resume(returning: .failure(MacMenuNote(MacMenuState.noAnswer(mac: model.state.app ?? ""))))
         case .press(let c, let title):
             // No answer in time: the Mac may have a dialog up for it. The picture says what happened.
             record(title: title, version: nil, outcome: .pressed)
@@ -223,39 +211,10 @@ final class DarkoMenuSource: MacMenuSource {
         }
     }
 
-    /// The model's path as the wire's (u16 indices, at most 8 deep).
-    static func wirePath(_ path: [Int]) -> [UInt16]? {
-        guard path.count <= DarkoMenuWire.maxPathLength else { return nil }
-        var out: [UInt16] = []
-        out.reserveCapacity(path.count)
-        for i in path {
-            guard let u = UInt16(exactly: i) else { return nil }
-            out.append(u)
-        }
-        return out
-    }
-
-    static func item(_ i: DarkoMenuBarItem) -> MacMenuItem {
-        MacMenuItem(index: Int(i.index), title: i.title, separator: i.isSeparator, enabled: i.isEnabled,
-                    mark: i.mark.isEmpty ? nil : i.mark, key: i.key.isEmpty ? nil : i.key, submenu: i.hasSubmenu)
-    }
-
-    static func top(_ tree: DarkoMenuBarTree) -> MacMenuTop {
-        let note = tree.note.isEmpty ? statusText(tree.status, app: tree.app) : tree.note
-        return MacMenuTop(version: tree.version, appPID: tree.appPID, app: tree.app,
-                          menus: tree.status == .ok ? tree.items.map(item) : [],
-                          stale: tree.flags.contains(.stale), note: note)
-    }
-
-    static func page(_ tree: DarkoMenuBarTree) -> Result<MacMenuPage, MacMenuNote> {
-        guard tree.status == .ok else {
-            return .failure(MacMenuNote(tree.note.isEmpty
-                                            ? statusText(tree.status, app: tree.app) ?? MacMenuState.changedNote
-                                            : tree.note))
-        }
-        return .success(MacMenuPage(version: tree.version, appPID: tree.appPID, path: tree.path.map(Int.init),
-                                    items: tree.items.map(item), more: Int(tree.more),
-                                    stale: tree.flags.contains(.stale), note: tree.note.isEmpty ? nil : tree.note))
+    /// What to say with (or instead of) a tree's items: the Mac's own words, else what its status means; nil for one
+    /// that came whole.
+    private static func words(_ tree: DarkoMenuBarTree) -> String? {
+        tree.note.isEmpty ? statusText(tree.status, app: tree.app) : tree.note
     }
 
     static func outcome(_ result: DarkoMenuBarResult) -> MacMenuPressOutcome {
@@ -304,37 +263,34 @@ final class FakeMacMenus: MacMenuSource {
     static let version: UInt32 = 7
     static let appPID: Int32 = 4242
 
-    static var top: MacMenuTop {
-        MacMenuTop(version: version, appPID: appPID, app: "Fake App",
-                   menus: [MacMenuItem(index: 1, title: "File", submenu: true),
-                           MacMenuItem(index: 2, title: "Edit", submenu: true),
-                           MacMenuItem(index: 3, title: "Long", submenu: true)])
+    static let top = tree([], [item(1, "File", .submenu), item(2, "Edit", .submenu), item(3, "Long", .submenu)])
+
+    private static func tree(_ path: [UInt16], _ items: [DarkoMenuBarItem], more: UInt16 = 0) -> DarkoMenuBarTree {
+        DarkoMenuBarTree(token: 0, version: version, appPID: appPID, path: path, more: more, app: "Fake App", items: items)!
     }
 
-    func fetch(path: [Int], shownTitle: String, version: UInt32) async -> Result<MacMenuPage, MacMenuNote> {
-        let items: [MacMenuItem]
-        var more = 0
+    private static func item(_ index: UInt16, _ title: String, _ flags: DarkoMenuItemFlags = [], mark: String = "",
+                             key: String = "") -> DarkoMenuBarItem {
+        DarkoMenuBarItem(index: index, flags: flags, mark: mark, title: title, key: key)
+    }
+
+    func fetch(path: [UInt16], shownTitle: String, version: UInt32) async -> Result<DarkoMenuBarTree, MacMenuNote> {
         switch path {
         case [1]:
-            items = [MacMenuItem(index: 1, title: "New Window", key: "⌘N"),
-                     MacMenuItem(index: 2, title: "Open Recent", submenu: true),
-                     MacMenuItem(index: 3, title: "", separator: true),
-                     MacMenuItem(index: 4, title: "Close", enabled: false, key: "⌘W")]
+            .success(Self.tree(path, [Self.item(1, "New Window", key: "⌘N"), Self.item(2, "Open Recent", .submenu),
+                                      .separator(index: 3), Self.item(4, "Close", .disabled, key: "⌘W")]))
         case [1, 2]:
-            items = [MacMenuItem(index: 1, title: "Report.pages"), MacMenuItem(index: 2, title: "Budget.numbers")]
+            .success(Self.tree(path, [Self.item(1, "Report.pages"), Self.item(2, "Budget.numbers")]))
         case [2]:
-            items = [MacMenuItem(index: 1, title: "Undo", key: "⌘Z"),
-                     MacMenuItem(index: 2, title: "Show Ruler", mark: "✓")]
+            .success(Self.tree(path, [Self.item(1, "Undo", key: "⌘Z"), Self.item(2, "Show Ruler", mark: "✓")]))
         case [3]:
-            items = (1...500).map { MacMenuItem(index: $0, title: "Item \($0)") }
-            more = 25
+            .success(Self.tree(path, (1...500).map { Self.item($0, "Item \($0)") }, more: 25))
         default:
-            return .failure(MacMenuNote(MacMenuState.changedNote))
+            .failure(MacMenuNote(MacMenuState.changedNote))
         }
-        return .success(MacMenuPage(version: Self.version, appPID: Self.appPID, path: path, items: items, more: more))
     }
 
-    func press(path: [Int], shownTitle: String, version: UInt32, appPID: Int32) async -> MacMenuPressOutcome {
+    func press(path: [UInt16], shownTitle: String, version: UInt32, appPID: Int32) async -> MacMenuPressOutcome {
         .pressed
     }
 }

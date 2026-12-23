@@ -1,26 +1,13 @@
-// Darko Host: the Mac's menu bar on the Viewer (M3 blueprint §3.2), the app's glue (MIT). SillDerived's
-// `SillMenuMirror.MenuMirror` (Apache-2.0) reads and presses the streamed app's menus through Accessibility
-// (`AXMenuReader`); DarkoEngine's `DarkoHostSession` carries `MENUBAR_REQUEST` / `MENUBAR_TREE` / `MENUBAR_INVOKE` /
-// `MENUBAR_RESULT` and never links SillDerived. This file is the only place both sets of types meet.
+// Darko Host: the Mac's menu bar on the Viewer, the app's glue (MIT). SillDerived's `SillMenuMirror.MenuMirror`
+// (Apache-2.0) reads and presses the streamed app's menus through Accessibility; DarkoEngine's `DarkoHostSession`
+// carries the `MENUBAR_*` messages and never links SillDerived.
 //
-// - Which app: in single-window capture the shared window's owner (`HostCaptureTarget.windowOwnerPID`); in display
-//   capture the frontmost app, followed through `NSWorkspace.didActivateApplicationNotification`. Never Darko Host
-//   itself, never loginwindow. A new app moves the mirror's version and pushes its top level (token 0).
-// - Presses: the session refuses first (feature, peer, lock, lease stamp, the tree shown); the mirror refuses again
-//   before any Accessibility call; and right before `AXPress` the reader's `commit` asks the mirror, which asks
-//   `canCommit` here: `DarkoHostSession.canCommitMenuInvoke` for the exact invoke being pressed (the live connection,
-//   the peer, the lock and lock epoch, the input lease's freshness, the version and app shown), and the mirror's own
-//   recheck of the capture's app (`currentTarget`) and the lock.
-// - Titles: the mirror's are at most 255 UTF-8 bytes (`MenuFormat.titleBytes`, cut on a character boundary), the
-//   wire's cap (`DarkoMenuWire.maxTitleBytes`), so `DarkoMenuBarItem` never cuts one further: the title a Viewer
-//   sends back with a fetch or a press is byte for byte the one the mirror compares it with.
-// - View Only: the session refuses a view-only peer's requests and pushes (`DarkoHostSession.isPeerViewOnly`); a peer
-//   demoted mid-session (`peerDemotedToViewOnly`) loses its subscription, what was read for it and its presses in
-//   flight at once, and an answer that was being read when it was demoted unsubscribes instead of going out.
+// The app is the shared window's owner, or for a display the frontmost one; never Darko Host itself, never loginwindow.
+// A press is refused by the session first (feature, peer, lock, lease stamp, the tree shown), and once more right
+// before `AXPress`: the mirror asks `canCommit`, for the exact press being served, on the connection as it is then.
 
 import AppKit
 import ApplicationServices
-import CoreGraphics
 import DarkoAudioHost
 import DarkoCore
 import DarkoHostEngine
@@ -81,7 +68,7 @@ final class HostMenuBar {
             guard let self else { return .changed }
             return self.commitRefusal()
         }
-        mirror.onTopLevel = { [weak self] top in self?.push(top) }
+        mirror.onTopLevel = { [weak self] tree in self?.push(tree) }
         mirror.onSubscribedChanged = { [weak self] subscribed in self?.subscriptionChanged(subscribed) }
 
         darko.onMenuBarRequest = { [weak self] request in
@@ -130,7 +117,7 @@ final class HostMenuBar {
     /// `ScreenLockMonitor`: every kept read goes at a lock change.
     func screenLockChanged(_ locked: Bool) {
         self.locked = locked
-        mirror.screenLockChanged(locked)
+        mirror.invalidateCache()
     }
 
     /// The connected peer was demoted to View Only mid-session: no press of it is made from now on (the one being
@@ -154,26 +141,20 @@ final class HostMenuBar {
 
     /// One `MENUBAR_REQUEST`: the top level (subscribing, or unsubscribing) or one menu's items.
     func answer(_ request: DarkoMenuBarRequest) async -> DarkoMenuBarTree {
-        let menu: MirroredMenu
-        if request.isTopLevel {
-            if request.flags.contains(.unsubscribe) {
-                mirror.unsubscribe()
-                // An empty `ok` top level: the session then holds every press to version 0, app 0 (never served).
-                return .answer(to: request, status: .ok)
-            }
-            // The mirror reads nothing without a subscriber, so a top-level request always subscribes.
-            menu = await mirror.subscribe()
-        } else {
-            menu = await mirror.fetch(path: request.path.map(Int.init), shownTitle: request.title,
-                                      version: request.version)
+        if request.isTopLevel, request.flags.contains(.unsubscribe) {
+            mirror.unsubscribe()
+            // An empty `ok` top level: the session then holds every press to version 0, app 0 (never served).
+            return .answer(to: request, status: .ok)
         }
+        // The mirror reads nothing without a subscriber, so a top-level request always subscribes.
+        var tree = request.isTopLevel ? await mirror.subscribe() : await mirror.fetch(request)
         // Demoted to View Only while it was read: a subscription it made goes again, and nothing read goes out.
         guard peerMayUseMenus() else {
             stopServing()
             return .answer(to: request, status: .notAllowed)
         }
-        return Self.tree(menu, token: request.token)
-            ?? .answer(to: request, status: Self.wireStatus(menu.status), appPID: menu.appPID, note: menu.note)
+        tree.token = request.token
+        return tree
     }
 
     /// One `MENUBAR_INVOKE`: pressed by the mirror only if, right before `AXPress`, `canCommitMenuInvoke` still passes
@@ -183,9 +164,7 @@ final class HostMenuBar {
         let id = pressSerial
         inFlight.append(InFlightPress(id: id, invoke: invoke, arrived: MenuClock.now()))
         defer { inFlight.removeAll { $0.id == id } }
-        let answer = await mirror.press(path: invoke.path.map(Int.init), shownTitle: invoke.title,
-                                        version: invoke.version, appPID: invoke.appPID)
-        return DarkoMenuBarResult(answering: invoke, outcome: Self.wireOutcome(answer.outcome), note: answer.note)
+        return await mirror.press(invoke)
     }
 
     /// The mirror's last word before `AXPress` (`MenuMirror.canCommit`): the session's verdict on the press being
@@ -197,13 +176,12 @@ final class HostMenuBar {
     }
 
     /// A changed top level, unasked (token 0). Never to a View Only peer (the session refuses it too).
-    private func push(_ top: MirroredMenu) {
+    private func push(_ tree: DarkoMenuBarTree) {
         guard peerMayUseMenus() else {
             stopServing()
             return
         }
-        guard let darko, let tree = Self.tree(top, token: 0) else { return }
-        darko.pushMenuBarTop(tree)
+        darko?.pushMenuBarTop(tree)
     }
 
     private func subscriptionChanged(_ subscribed: Bool) {
@@ -225,7 +203,7 @@ final class HostMenuBar {
     private func liveTarget() -> MenuMirror.Target? {
         guard let target else { return nil }
         if target.windowID != 0 {
-            guard let owner = Self.owner(of: target), mayMirror(pid: owner.pid) else { return nil }
+            guard let owner = target.windowOwner, mayMirror(pid: owner.pid) else { return nil }
             let app = NSRunningApplication(processIdentifier: owner.pid)
             guard app?.isTerminated != true, app?.bundleIdentifier != Self.loginWindowBundleID else { return nil }
             let name = owner.name.isEmpty ? (app?.localizedName ?? "") : owner.name
@@ -243,16 +221,6 @@ final class HostMenuBar {
 
     private func mayMirror(pid: pid_t) -> Bool {
         pid > 0 && pid != ownPID
-    }
-
-    /// The shared window's app: the Host's record of the window the Viewer picked, else the window server's.
-    private static func owner(of target: HostCaptureTarget) -> (pid: pid_t, name: String)? {
-        if let pid = target.windowOwnerPID { return (pid, target.windowOwnerName ?? "") }
-        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(target.windowID))
-                as? [[String: Any]],
-              let info = list.first,
-              let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { return nil }
-        return (pid, info[kCGWindowOwnerName as String] as? String ?? "")
     }
 
     private func isLockedNow() -> Bool {
@@ -285,83 +253,14 @@ final class HostMenuBar {
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     }
 
-    // MARK: SillMenuMirror ⇄ DarkoCore
-
-    /// The mirror's menu as `MENUBAR_TREE`, within `DarkoMenuWire.maxTreePayloadBytes` (60 KiB: the rest counted in
-    /// `more`, `truncatedByBytes` set); the session sends it inline up to 8 KiB, else on bulk TLV `0x20`. Nil for a
-    /// path the wire can't carry (the caller answers with the request's own path).
-    static func tree(_ menu: MirroredMenu, token: UInt16) -> DarkoMenuBarTree? {
-        let top = menu.kind == .top
-        let path: [UInt16]
-        if top {
-            path = []
-        } else {
-            let converted = menu.path.compactMap { UInt16(exactly: $0) }
-            guard converted.count == menu.path.count, !converted.isEmpty else { return nil }
-            path = converted
-        }
-        let items = menu.items.compactMap { item -> DarkoMenuBarItem? in
-            // The Apple menu (bar index 0) is never mirrored; the wire refuses a top level with it.
-            guard let index = UInt16(exactly: item.index), !(top && index == 0) else { return nil }
-            if item.separator { return .separator(index: index) }
-            var flags: DarkoMenuItemFlags = []
-            if !item.enabled { flags.insert(.disabled) }
-            if item.submenu { flags.insert(.submenu) }
-            return DarkoMenuBarItem(index: index, flags: flags, mark: item.mark ?? "", title: item.title,
-                                    key: item.key ?? "")
-        }
-        var flags: DarkoMenuTreeFlags = []
-        if menu.stale { flags.insert(.stale) }
-        return DarkoMenuBarTree.fitting(token: token, version: menu.version, appPID: menu.appPID,
-                                        status: wireStatus(menu.status), flags: flags, path: path,
-                                        more: UInt16(clamping: menu.more), app: menu.app, bundleID: menu.bundleID,
-                                        note: menu.note, items: items, budget: DarkoMenuWire.maxTreePayloadBytes)
-    }
-
-    static func wireStatus(_ status: MenuStatus) -> DarkoMenuStatus {
-        switch status {
-        case .ok: .ok
-        case .noMenus: .noMenus
-        case .notTrusted: .notTrusted
-        case .changed: .changed
-        case .gone: .gone
-        case .notAnswering: .notAnswering
-        case .tooMany: .tooMany
-        case .late: .late
-        case .locked: .locked
-        case .notAllowed: .notAllowed
-        case .failed: .failed
-        case .notOffered: .notOffered
-        }
-    }
-
-    static func wireOutcome(_ outcome: MenuOutcome) -> DarkoMenuOutcome {
-        switch outcome {
-        case .pressed: .pressed
-        case .pressedNoAnswer: .pressedNoAnswer
-        case .disabled: .disabled
-        case .changed: .changed
-        case .gone: .gone
-        case .notAnswering: .notAnswering
-        case .notTrusted: .notTrusted
-        case .tooMany: .tooMany
-        case .late: .late
-        case .locked: .locked
-        case .notAllowed: .notAllowed
-        case .failed: .failed
-        case .notOffered: .notOffered
-        }
-    }
-
     /// `canCommitMenuInvoke`'s refusal as the mirror's (`notOffered` has no refusal of its own: `changed`, as an
     /// invoke the session no longer offers is one whose tree changed under it).
-    static func refusal(_ outcome: DarkoMenuOutcome, waited: Double) -> MenuRefusal {
+    private static func refusal(_ outcome: DarkoMenuOutcome, waited: Double) -> MenuRefusal {
         switch outcome {
         case .notAllowed: .notAllowed
         case .locked: .locked
         case .late: .late(max(0, waited))
-        case .notOffered, .changed: .changed
-        case .pressed, .pressedNoAnswer, .disabled, .gone, .notAnswering, .notTrusted, .tooMany, .failed: .changed
+        default: .changed
         }
     }
 }

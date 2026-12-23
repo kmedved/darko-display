@@ -3,12 +3,8 @@
 package session
 
 import (
-	"errors"
 	"math/rand/v2"
 	"net"
-	"reflect"
-	"runtime/debug"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,14 +23,11 @@ func TestLoopbackHostToViewer(t *testing.T) {
 	viewerPath, hostPath := p.waitConnected(t, 20*time.Second)
 
 	for side, path := range map[string]Path{"viewer": viewerPath, "host": hostPath} {
-		if path.Route != RouteHost || path.RelayProtocol != RelayNone {
-			t.Fatalf("%s path = %+v, want a host route with no relay", side, path)
-		}
-		if path.LocalAddr == "" || path.RemoteAddr == "" {
-			t.Fatalf("%s path has no addresses: %+v", side, path)
+		if path.Relayed || path.RelayProtocol != RelayNone || path.RemoteAddr == "" {
+			t.Fatalf("%s path = %+v, want a direct one to an address", side, path)
 		}
 	}
-	if got, ok := p.viewer.SelectedPath(); !ok || got.Route != RouteHost {
+	if got, ok := p.viewer.SelectedPath(); !ok || got != viewerPath {
 		t.Fatalf("viewer SelectedPath() = %+v, %v", got, ok)
 	}
 
@@ -46,12 +39,11 @@ func TestLoopbackHostToViewer(t *testing.T) {
 		t.Fatalf("integrity: corrupt %d, dupes %d, first error %v", res.corrupt, res.dupes, res.firstErr)
 	}
 	if res.received != count {
-		rxDrop, txDrop := p.viewer.Dropped()
-		t.Fatalf("received %d of %d (viewer rx drops %d, tx drops %d)", res.received, count, rxDrop, txDrop)
+		t.Fatalf("received %d of %d", res.received, count)
 	}
-	t.Logf("host -> viewer: %d x %d B in %v (%.1f Mbit/s), path %s -> %s",
+	t.Logf("host -> viewer: %d x %d B in %v (%.1f Mbit/s), path to %s",
 		count, size, elapsed.Round(time.Millisecond),
-		float64(count*size*8)/elapsed.Seconds()/1e6, hostPath.LocalAddr, hostPath.RemoteAddr)
+		float64(count*size*8)/elapsed.Seconds()/1e6, hostPath.RemoteAddr)
 
 	// The reverse direction works too (QUIC needs both).
 	back := transfer(t, p.viewer, p.host, p.rHost, 500, size, 128, 5*time.Second)
@@ -67,7 +59,7 @@ func TestLocalTURNTLS(t *testing.T) { testLocalTURN(t, "tls", RelayTLS) }
 // testLocalTURN: both agents relay-only through an in-process pion/turn server over one transport.
 // They connect over a relay route that reports the transport, and datagrams flow both ways.
 func testLocalTURN(t *testing.T, transport string, want RelayProtocol) {
-	server, err := localturn.Start(localturn.Options{})
+	server, err := localturn.Start()
 	if err != nil {
 		t.Fatalf("local TURN server: %v", err)
 	}
@@ -86,10 +78,7 @@ func testLocalTURN(t *testing.T, transport string, want RelayProtocol) {
 	viewerPath, hostPath := p.waitConnected(t, 30*time.Second)
 
 	for side, path := range map[string]Path{"viewer": viewerPath, "host": hostPath} {
-		if path.Route != RouteRelay {
-			t.Fatalf("%s route = %d, want RouteRelay (%+v)", side, path.Route, path)
-		}
-		if path.RelayProtocol != want {
+		if !path.Relayed || path.RelayProtocol != want {
 			t.Fatalf("%s relay protocol = %d, want %d (%+v)", side, path.RelayProtocol, want, path)
 		}
 	}
@@ -121,8 +110,8 @@ func testLocalTURN(t *testing.T, transport string, want RelayProtocol) {
 	}
 }
 
-// TestMaxPacketEnforced: Send rejects datagrams over max_packet (-2) and accepts max_packet; a full
-// transmit ring still queues (0), dropping its oldest datagram; a closed session refuses (-3).
+// TestMaxPacketEnforced: Send rejects datagrams over max_packet (-2) and accepts max_packet; a closed
+// session refuses (-3).
 func TestMaxPacketEnforced(t *testing.T) {
 	s, err := New(Config{Role: RoleControlling, Flags: FlagLoopback}, newRecorder("solo"))
 	if err != nil {
@@ -143,25 +132,6 @@ func TestMaxPacketEnforced(t *testing.T) {
 		t.Fatalf("Send(1200 B) = %d, want %d", rc, SendOK)
 	}
 
-	// Not connected, so no writer drains the ring: it fills, then drops its head for each new one.
-	for i := 1; i < TxSlots; i++ {
-		if rc := s.Send(make([]byte, 1200)); rc != SendOK {
-			t.Fatalf("Send #%d = %d, want %d", i+1, rc, SendOK)
-		}
-	}
-	if _, tx := s.Dropped(); tx != 0 {
-		t.Fatalf("tx drops with the ring just full = %d, want 0", tx)
-	}
-	if rc := s.Send(make([]byte, 100)); rc != SendOK {
-		t.Fatalf("Send into a full ring = %d, want %d (queued, oldest dropped)", rc, SendOK)
-	}
-	if _, tx := s.Dropped(); tx != 1 {
-		t.Fatalf("tx drops = %d, want 1", tx)
-	}
-	if q := s.queuedTx(); len(q) != TxSlots || len(q[TxSlots-1]) != 100 {
-		t.Fatalf("ring holds %d datagrams, newest %d B; want %d, newest 100 B", len(q), len(q[len(q)-1]), TxSlots)
-	}
-
 	s.Close()
 	if rc := s.Send(make([]byte, 1200)); rc != SendClosed {
 		t.Fatalf("Send after Close = %d, want %d", rc, SendClosed)
@@ -179,16 +149,9 @@ func TestMaxPacketEnforced(t *testing.T) {
 		t.Fatalf("Send(1233 B) with max_packet 1232 = %d", rc)
 	}
 
-	for _, bad := range []Config{
-		{Role: 0},
-		{Role: 3},
-		{Role: RoleControlling, MaxPacket: RxSlotSize + 1},
-		{Role: RoleControlling, ICEServersJSON: "{not json"},
-	} {
-		if s, err := New(bad, newRecorder("bad")); err == nil {
-			s.Close()
-			t.Fatalf("New(%+v) succeeded, want an error", bad)
-		}
+	if s, err := New(Config{Role: RoleControlling, ICEServersJSON: "{not json"}, newRecorder("bad")); err == nil {
+		s.Close()
+		t.Fatal("New with malformed ice_servers_json succeeded, want an error")
 	}
 }
 
@@ -233,17 +196,11 @@ func TestTxRingDropsOldest(t *testing.T) {
 
 	// #0 ... #128: the 129th evicts #0 and #128 (the newest) is queued at the tail.
 	send(0, TxSlots+1)
-	if _, tx := s.Dropped(); tx != 1 {
-		t.Fatalf("tx drops after %d sends = %d, want 1", TxSlots+1, tx)
-	}
 	queuedFrom(1)
 
-	// Keep going well past a full lap: still the newest TxSlots, in order, one drop per extra send.
+	// Keep going well past a full lap: still the newest TxSlots, in order.
 	const total = 3*TxSlots + 7
 	send(TxSlots+1, total)
-	if _, tx := s.Dropped(); tx != total-TxSlots {
-		t.Fatalf("tx drops after %d sends = %d, want %d", total, tx, total-TxSlots)
-	}
 	queuedFrom(total - TxSlots)
 
 	// A flood far faster than the writer can send: eviction races the writer's dequeue (under -race,
@@ -259,10 +216,6 @@ func TestTxRingDropsOldest(t *testing.T) {
 		if rc := p.host.Send(datagram(payload, uint32(seq))); rc != SendOK { //nolint:gosec // seq < flood
 			t.Fatalf("flood Send(#%d) = %d", seq, rc)
 		}
-	}
-	_, evicted := p.host.Dropped()
-	if evicted == 0 {
-		t.Fatalf("a %d-datagram flood evicted nothing: the drop-head path never ran against the writer", flood)
 	}
 
 	var received, corrupt, dupes int
@@ -297,163 +250,27 @@ func TestTxRingDropsOldest(t *testing.T) {
 		t.Fatalf("flood: %d corrupt, %d duplicate datagrams", corrupt, dupes)
 	}
 	if !seen[flood-1] {
-		t.Fatalf("flood: the newest datagram (#%d) never arrived (%d received, %d evicted)", flood-1, received, evicted)
+		t.Fatalf("flood: the newest datagram (#%d) never arrived (%d received)", flood-1, received)
 	}
-	t.Logf("flood of %d: %d evicted at the head, %d delivered intact including the newest", flood, evicted, received)
+	if received == flood {
+		t.Fatalf("all %d datagrams arrived: the drop-head path never ran against the writer", flood)
+	}
+	t.Logf("flood of %d: %d delivered intact including the newest", flood, received)
 }
 
-// TestAcceptanceMinWaits: host (0) <= srflx <= prflx <= relay on every agent, so a direct pair is
-// never ranked behind a relay pair: 100/150/200 ms normally, all 0 on relay-only agents. Read back
-// from the pion agent a Session runs, so neither our options nor a pion default (srflx 500 ms,
-// prflx 1 s, relay 2 s) can quietly come back.
+// TestAcceptanceMinWaits: srflx <= prflx <= relay (host pairs wait 0), so a direct pair is never ranked behind a
+// relay pair; all 0 on relay-only agents.
 func TestAcceptanceMinWaits(t *testing.T) {
 	direct := [3]time.Duration{100 * time.Millisecond, 150 * time.Millisecond, 200 * time.Millisecond}
-	for _, tc := range []struct {
-		flags uint32
-		want  [3]time.Duration // srflx, prflx, relay
-	}{
-		{0, direct},
-		{FlagLoopback | FlagNoIPv6, direct},
-		{FlagRelayOnly, [3]time.Duration{}},
-		{FlagRelayOnly | FlagLoopback | FlagNoIPv6 | FlagInsecureTURNTLS, [3]time.Duration{}},
+	for flags, want := range map[uint32][3]time.Duration{
+		0:                            direct,
+		FlagLoopback | FlagNoIPv6:    direct,
+		FlagRelayOnly:                {},
+		FlagRelayOnly | FlagLoopback: {},
 	} {
-		for _, role := range []uint32{RoleControlling, RoleControlled} {
-			cfg := Config{Role: role, Flags: tc.flags}
-			if s, p, r := cfg.AcceptanceMinWaits(); [3]time.Duration{s, p, r} != tc.want {
-				t.Errorf("flags %#x: Config.AcceptanceMinWaits() = %v/%v/%v, want %v", tc.flags, s, p, r, tc.want)
-			}
-			s, err := New(cfg, newRecorder("wait"))
-			if err != nil {
-				t.Fatalf("flags %#x role %d: %v", tc.flags, role, err)
-			}
-			agent := reflect.ValueOf(s.agent).Elem()
-			var got [4]time.Duration // host, srflx, prflx, relay
-			for i, name := range []string{
-				"hostAcceptanceMinWait", "srflxAcceptanceMinWait", "prflxAcceptanceMinWait", "relayAcceptanceMinWait",
-			} {
-				field := agent.FieldByName(name)
-				if !field.IsValid() {
-					s.Close()
-					t.Fatalf("pion/ice %s has no Agent.%s", PionICEVersion, name)
-				}
-				got[i] = time.Duration(field.Int())
-			}
-			s.Close()
-			host, srflx, prflx, relay := got[0], got[1], got[2], got[3]
-			if [3]time.Duration{srflx, prflx, relay} != tc.want {
-				t.Errorf("flags %#x role %d: agent srflx/prflx/relay waits = %v/%v/%v, want %v",
-					tc.flags, role, srflx, prflx, relay, tc.want)
-			}
-			if !(host == 0 && host <= srflx && srflx <= prflx && prflx <= relay) {
-				t.Errorf("flags %#x role %d: agent waits host %v, srflx %v, prflx %v, relay %v are not 0 <= srflx <= prflx <= relay",
-					tc.flags, role, host, srflx, prflx, relay)
-			}
+		if s, p, r := (Config{Flags: flags}).AcceptanceMinWaits(); [3]time.Duration{s, p, r} != want {
+			t.Errorf("flags %#x: AcceptanceMinWaits() = %v/%v/%v, want %v", flags, s, p, r, want)
 		}
-	}
-}
-
-// TestSessionRestart: an ICE restart in place on a connected loopback pair. Both agents get new
-// credentials, drop back to CHECKING, reconnect on the peer's new credentials and select a path
-// again, and the same rings, reader and writer then carry datagrams both ways. A bad server list
-// is refused without disturbing the session, and a closed session refuses to restart.
-func TestSessionRestart(t *testing.T) {
-	cfg := Config{Flags: FlagLoopback | FlagNoIPv6}
-	p := newPair(t, cfg, cfg)
-	p.waitConnected(t, 20*time.Second)
-	if res := transfer(t, p.host, p.viewer, p.rViewer, 200, 1200, 64, 5*time.Second); res.received != 200 ||
-		res.corrupt != 0 || res.dupes != 0 {
-		t.Fatalf("before restart, host -> viewer: %+v", res)
-	}
-
-	type side struct {
-		s                *Session
-		r                *recorder
-		ufrag, pwd       string
-		stateMark, paths int
-	}
-	sides := []*side{{s: p.viewer, r: p.rViewer}, {s: p.host, r: p.rHost}}
-	for _, sd := range sides {
-		var err error
-		if sd.ufrag, sd.pwd, err = sd.s.LocalCredentials(); err != nil {
-			t.Fatalf("%s credentials: %v", sd.r.name, err)
-		}
-		sd.stateMark, sd.paths = len(sd.r.statesSnapshot()), sd.r.pathCount()
-	}
-
-	// Restart both before either gathers, so no new candidate reaches a peer still on the old
-	// generation (its restart would discard it).
-	for _, sd := range sides {
-		if err := sd.s.Restart(""); err != nil {
-			t.Fatalf("%s Restart: %v", sd.r.name, err)
-		}
-	}
-	creds := make([][2]string, len(sides))
-	for i, sd := range sides {
-		ufrag, pwd, err := sd.s.LocalCredentials()
-		if err != nil {
-			t.Fatalf("%s credentials after restart: %v", sd.r.name, err)
-		}
-		if ufrag == sd.ufrag || pwd == sd.pwd {
-			t.Fatalf("%s credentials unchanged by restart (ufrag %q)", sd.r.name, ufrag)
-		}
-		creds[i] = [2]string{ufrag, pwd}
-	}
-	for _, sd := range sides {
-		if err := sd.s.Gather(); err != nil {
-			t.Fatalf("%s Gather after restart: %v", sd.r.name, err)
-		}
-	}
-	if err := p.host.Connect(creds[0][0], creds[0][1]); err != nil {
-		t.Fatalf("host Connect after restart: %v", err)
-	}
-	if err := p.viewer.Connect(creds[1][0], creds[1][1]); err != nil {
-		t.Fatalf("viewer Connect after restart: %v", err)
-	}
-
-	for _, sd := range sides {
-		sd.r.waitFor(t, 20*time.Second, "CHECKING then CONNECTED after restart", func() bool {
-			states := sd.r.statesSnapshot()[sd.stateMark:]
-			i := slices.Index(states, StateChecking)
-			return i >= 0 && slices.ContainsFunc(states[i+1:], func(s State) bool {
-				return s == StateConnected || s == StateCompleted
-			})
-		})
-		sd.r.waitFor(t, 20*time.Second, "new selected path after restart", func() bool {
-			return sd.r.pathCount() > sd.paths
-		})
-		if path, ok := sd.s.SelectedPath(); !ok || path.Route != RouteHost {
-			t.Fatalf("%s SelectedPath() after restart = %+v, %v; want a host route", sd.r.name, path, ok)
-		}
-		if bad := slices.Index(sd.r.statesSnapshot()[sd.stateMark:], StateFailed); bad >= 0 {
-			t.Fatalf("%s failed during restart (states %v)", sd.r.name, sd.r.statesSnapshot())
-		}
-	}
-
-	for _, dir := range []struct {
-		name     string
-		src, dst *Session
-		dstRec   *recorder
-	}{
-		{"host -> viewer", p.host, p.viewer, p.rViewer},
-		{"viewer -> host", p.viewer, p.host, p.rHost},
-	} {
-		res := transfer(t, dir.src, dir.dst, dir.dstRec, 1000, 1200, 64, 5*time.Second)
-		if res.received != 1000 || res.corrupt != 0 || res.dupes != 0 || res.firstErr != nil {
-			t.Fatalf("after restart, %s: %+v", dir.name, res)
-		}
-	}
-
-	// A malformed server list is refused before anything changes.
-	if err := p.viewer.Restart("{not json"); err == nil {
-		t.Fatal("Restart with malformed ice_servers_json succeeded, want an error")
-	}
-	if ufrag, _, _ := p.viewer.LocalCredentials(); ufrag != creds[0][0] {
-		t.Fatalf("a refused Restart changed the viewer's ufrag to %q", ufrag)
-	}
-
-	p.close()
-	if err := p.viewer.Restart(""); !errors.Is(err, ErrClosed) {
-		t.Fatalf("Restart after Close = %v, want ErrClosed", err)
 	}
 }
 
@@ -633,18 +450,10 @@ func TestParseICEServers(t *testing.T) {
 		t.Fatalf("turns URI = %+v", uris[3])
 	}
 
-	for _, ok := range []string{
-		``, `null`, `[]`,
-		`{"iceServers":[{"urls":"turn:a.example:3478","username":"u","credential":"c"}]}`,
-		`{"iceServers":{"urls":["turn:a.example:3478"],"username":"u","credential":"c"}}`,
-		`{"urls":"stun:a.example:3478"}`,
-		`[{"url":"stun:a.example:3478"}]`,
-	} {
-		if _, err := ParseICEServers(ok); err != nil {
-			t.Fatalf("ParseICEServers(%q): %v", ok, err)
-		}
+	if uris, err := ParseICEServers(""); err != nil || uris != nil {
+		t.Fatalf("no servers: %v, %v", uris, err)
 	}
-	for _, bad := range []string{`{`, `"turn:a"`, `[{"urls":42}]`, `{"iceServers":"x"}`} {
+	for _, bad := range []string{`{`, `"turn:a"`, `[{"urls":42}]`} {
 		if _, err := ParseICEServers(bad); err == nil {
 			t.Fatalf("ParseICEServers(%q) succeeded, want an error", bad)
 		}
@@ -688,20 +497,4 @@ func TestInterfaceAndIPFilters(t *testing.T) {
 			t.Errorf("IPAllowed(%s, loopback %v, noIPv6 %v) = %v, want %v", tc.ip, tc.loopback, tc.noIPv6, got, tc.want)
 		}
 	}
-}
-
-func TestPionVersionPinned(t *testing.T) {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		t.Skip("no build info")
-	}
-	for _, dep := range info.Deps {
-		if dep.Path == "github.com/pion/ice/v4" {
-			if dep.Version != PionICEVersion {
-				t.Fatalf("pion/ice is %s, PionICEVersion says %s", dep.Version, PionICEVersion)
-			}
-			return
-		}
-	}
-	t.Fatal("github.com/pion/ice/v4 not in the build info")
 }

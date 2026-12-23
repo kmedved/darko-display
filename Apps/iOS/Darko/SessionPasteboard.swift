@@ -1,6 +1,6 @@
 // darko-display (MIT). The session's clipboard (`ViewerController.pasteboard`): upstream's `IPadPasteboard`, except
 // that the Mac's copies are kept out of this device's clipboard while the picture shows only in Picture in Picture
-// (PiP blueprint §2.3, `PiPPolicy.onlyInPiP`): the person is in another app, which may be reading it.
+// (`PiPPolicy.onlyInPiP`): the person is in another app, which may be reading it.
 import GlassActSession
 import UIKit
 

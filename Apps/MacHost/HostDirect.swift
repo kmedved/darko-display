@@ -1,13 +1,10 @@
-// Darko Host: Direct Wireless (AWDL), the app's glue (MIT; M3 blueprint §3.1, §3.3). DarkoDirect's
-// `DirectWirelessHost` keeps the `_darko-p2p._udp` listener up only while the setting is on and the Host has no session
-// or an AWDL one, and hands each connection it accepts on awdl*/llw* to Glass Act as a `PacketTransport`:
-// `HostControls.attachRemotePath` (approved non-agent keys only, never a prompt or sign-in), or, while the 5-minute
-// pairing window is open, `HostControls.attachLocalPath` (the LOCAL policy: the approval prompt and sign-in too).
-// Sessions admitted in the window outlive it.
+// Darko Host: Direct Wireless (AWDL), the app's glue (MIT). DarkoDirect's `DirectWirelessHost` keeps the
+// `_darko-p2p._udp` listener up only while the setting is on and the Host has no session or an AWDL one, and hands each
+// connection to Glass Act as a `PacketTransport`: `attachRemotePath` (approved non-agent keys only, never a prompt or
+// sign-in), or, while the 5-minute pairing window is open, `attachLocalPath` (the approval prompt and sign-in too).
 //
-// Off by default (`DirectWirelessHost.enabledDefaultsKey`, "DarkoDirect.hostEnabled"): AWDL costs every session on
-// the radio jitter. Turning it off also ends a live AWDL session (its socket would keep AWDL up). A session on any
-// other path takes the listener down; its end brings it back 1.5 s later (`DirectWirelessHostCore.advertiseDelay`).
+// Off by default: AWDL costs every session on the radio jitter. Turning it off also ends a live AWDL session, whose
+// socket would keep AWDL up.
 
 import AppKit
 import DarkoDirect

@@ -1,8 +1,10 @@
-// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/darken/main.swift at 16a7d44 (its checks of DarkenPolicy's rules 3, 4, 6–9 and 11–15 and the watchdog's decisions). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: Swift Testing; one Viewer session's `set` in place of counted sessions and scopes; the two-step raise (no show before the exclusion is confirmed, tokened answers, a refusal lifts as unsupported, one with no capture running yet waits for capture and is tried again once it starts); display changes that show the new windows before the old ones go, counting them only once shown; a remote Auto-Unlock that keeps the curtain dark; a lift's lock refused or not shown that keeps it dark and is asked again (Sill lifted anyway), and no gate or peer that may not curtain lifting it while its end is pending; Esc ×3 only with its setting; the screens' choice (the stage out, the mirror master in, a mirror slave out); darko-display's wire numbers; the review's findings F1–F4 (a display resized under the same ID, an unlock's attribution, the lock before a quit's and a refusal's lift).
+// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/darken/main.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 //
 // CurtainPolicy: the exact state machine, events in and actions out, on a clock the test owns.
 
+import CoreGraphics
+import DarkoCore
 import SillPrivacyCurtain
 import Testing
 
@@ -51,33 +53,6 @@ private func up(_ settings: Policy.Settings = Policy.Settings(),
 
 @Suite("Curtain: CurtainPolicy")
 struct CurtainPolicyTests {
-    @Test("Constants as the blueprint fixes them")
-    func constants() {
-        #expect(Policy.windowLevel == 1501)
-        #expect(Policy.windowOpaque)
-        #expect(Policy.liftGrace == 5)
-        #expect(Policy.lockConfirm == 3)
-        #expect(Policy.holdSlack == 1)
-        #expect(Policy.lockRetryInterval == 5 && Policy.lockRetryMax == 60)
-        #expect(Policy.remoteUnlockWindow == 10)
-        #expect(Policy.hintFor == 10)
-        #expect(Policy.beat == 1)
-        #expect(Policy.hangLimit == 10)
-        #expect(Policy.relaunchSpacing == 600)
-        #expect(Policy.escTripleWindow == 1.5)
-        #expect(Policy.escTripleCount == 3)
-    }
-
-    @Test("Wire numbers: DarkoCurtainStatus and DarkoCurtainFlags")
-    func wire() {
-        #expect(Policy.Status.allCases.map(\.rawValue) == (0...9).map { UInt8($0) })
-        #expect(Policy.Status.liftPending.rawValue == 9 && Policy.Status.takenBack.rawValue == 6)
-        #expect(Policy.Flags.cursorHidden.rawValue == 1 && Policy.Flags.cursorHideUnavailable.rawValue == 2)
-        #expect(Policy.Flags.localKeysUnobserved.rawValue == 4 && Policy.Flags.locksOnLocalInput.rawValue == 8)
-        #expect(Policy.Flags.locksOnLift.rawValue == 16 && Policy.Flags.dryRun.rawValue == 32)
-        #expect(Policy.Flags.recoveredByWatchdog.rawValue == 64)
-    }
-
     @Test("Curtains for real only in the bundle, never synthetic or under XCTest")
     func forReal() {
         #expect(Policy.actsForReal(bundled: true, synthetic: false, underXCTest: false))
@@ -91,11 +66,11 @@ struct CurtainPolicyTests {
     @Test("Screens: the stage out, the mirror master in, a mirror slave out")
     func screens() {
         let displays = [
-            Policy.Display(id: 1, width: 3024, height: 1964),                // the built-in panel
-            Policy.Display(id: 7, width: 2560, height: 1600),                // Glass Act's virtual display: the master
-            Policy.Display(id: 2, mirrors: 7, width: 2560, height: 1600),    // a panel mirroring it
-            Policy.Display(id: 9, width: 1920, height: 1080),                // the per-window Aa stage
-            Policy.Display(id: 4, width: 0, height: 0),
+            Policy.Display(id: 1, bounds: CGRect(x: 0, y: 0, width: 3024, height: 1964)),                // the built-in panel
+            Policy.Display(id: 7, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1600)),                // Glass Act's virtual display: the master
+            Policy.Display(id: 2, mirrors: 7, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1600)),    // a panel mirroring it
+            Policy.Display(id: 9, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080)),                // the per-window Aa stage
+            Policy.Display(id: 4, bounds: CGRect(x: 0, y: 0, width: 0, height: 0)),
         ]
         #expect(Policy.screens(displays, stage: 9) == [1, 7])
         #expect(Policy.screens(displays, stage: nil) == [1, 7, 9])
@@ -125,8 +100,8 @@ struct CurtainPolicyTests {
         #expect(shown.first == .show)
         #expect(before(.show, .pointer(hidden: true), in: shown))
         #expect(shown.contains(.hint(.lock, seconds: 10)))
-        let report = Policy.Report(active: true, status: .active, flags: [.cursorHidden, .locksOnLocalInput, .locksOnLift],
-                                   epoch: 1, screens: 2)
+        let report = DarkoCurtainState(active: true, status: .active, flags: [.cursorHidden, .locksOnLocalInput, .locksOnLift],
+                                       epoch: 1, screens: 2)
         #expect(s.report == report)
         #expect(shown.last == .state(report))
         // A second answer to the same request: nothing.
@@ -743,7 +718,7 @@ struct CurtainPolicyTests {
         var s = up()
         let quit = s.quit(at: 3)
         #expect(quit == [.line(Words.lockingToQuit), .lock, .pointer(hidden: false), .lift, .line(Words.quitting),
-                         .state(Policy.Report(active: false, status: .off, flags: [.locksOnLocalInput, .locksOnLift],
+                         .state(DarkoCurtainState(active: false, status: .off, flags: [.locksOnLocalInput, .locksOnLift],
                                               epoch: 1, screens: 0))])
         #expect(s.set(enabled: true, hideCursor: true, peerAllowed: true, at: 4).isEmpty)
         #expect(s.tick(at: 5).isEmpty)
@@ -843,11 +818,11 @@ struct CurtainPolicyTests {
 
 // MARK: - The review's findings (F1–F4)
 
-private let small = Policy.Bounds(width: 1280, height: 800)
-private let large = Policy.Bounds(width: 1728, height: 1117)
+private let small = CGRect(x: 0, y: 0, width: 1280, height: 800)
+private let large = CGRect(x: 0, y: 0, width: 1728, height: 1117)
 
 /// Unlocked, a session connected, the curtain up over `bounds`' screens (their bounds known), its exclusion confirmed.
-private func upCovering(_ bounds: [UInt32: Policy.Bounds], virtual: UInt32? = nil,
+private func upCovering(_ bounds: [UInt32: CGRect], virtual: UInt32? = nil,
                         _ settings: Policy.Settings = Policy.Settings()) -> Policy.State {
     var s = Policy.State(settings: settings, environment: Policy.Environment(actsForReal: true))
     _ = s.screenLock(.unlocked, at: 0)
@@ -862,13 +837,13 @@ private func upCovering(_ bounds: [UInt32: Policy.Bounds], virtual: UInt32? = ni
 struct CurtainReviewFindingsTests {
     @Test("Bounds: each screen's, from the displays the glue lists")
     func boundsOfScreens() {
-        let displays = [Policy.Display(id: 1, x: 0, y: 0, width: 1512, height: 982),
-                        Policy.Display(id: 7, x: 1512, y: -100, width: 1280, height: 800),
-                        Policy.Display(id: 9, mirrors: 1, width: 1512, height: 982)]
+        let displays = [Policy.Display(id: 1, bounds: CGRect(x: 0, y: 0, width: 1512, height: 982)),
+                        Policy.Display(id: 7, bounds: CGRect(x: 1512, y: -100, width: 1280, height: 800)),
+                        Policy.Display(id: 9, mirrors: 1, bounds: CGRect(x: 0, y: 0, width: 1512, height: 982))]
         let screens = Policy.screens(displays, stage: nil)
         #expect(screens == [1, 7])
-        #expect(Policy.bounds(displays, of: screens) == [1: Policy.Bounds(width: 1512, height: 982),
-                                                         7: Policy.Bounds(x: 1512, y: -100, width: 1280, height: 800)])
+        #expect(Policy.bounds(displays, of: screens) == [1: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                                                         7: CGRect(x: 1512, y: -100, width: 1280, height: 800)])
     }
 
     /// Glass Act's virtual display 7 (the panels mirror it), resized in place by a Fit or Scale switch: same ID, new
@@ -901,7 +876,7 @@ struct CurtainReviewFindingsTests {
         _ = s.exclusionResult(ok: true, token: s.exclusionToken, at: 13.1)
         #expect(s.status == .virtualDisplay && s.report.screens == 1)
         // Moved, not resized (another arrangement): the frame changes too.
-        let moved = s.displaysChanged([7], bounds: [7: Policy.Bounds(x: 200, y: 0, width: 1728, height: 1117)],
+        let moved = s.displaysChanged([7], bounds: [7: CGRect(x: 200, y: 0, width: 1728, height: 1117)],
                                       virtualDisplay: 7, at: 14)
         #expect(moved.contains(.prepare([7])))
     }

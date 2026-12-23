@@ -1,31 +1,6 @@
 // Adapted from Glass Act Apps/iPad/GlassActApp.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
-// darko-display changes (UI blueprint §3, §8, §12): Darko Display for iPhone, iPhone Duo and iPad; the window's root is
-// `RootRouter` (posture → layout, the app lock, the privacy cover) in the DEBUG layout harness when one is asked for,
-// under SillPosture's `readsDuoPosture()`; the app owns one host directory that every window shares (one sync engine
-// over one store file), and each window owns its session, its presentation and the app lock (DuoDerived's `AppLock`,
-// fed the scene phases first so a return locks before anything resumes, and the session's foreground redial is
-// lock-gated); `-DarkoNoLock` (DEBUG) bypasses the lock for UI tests; an app-hosted unit test run gets an empty
-// window (the tests build their own views); the Session menu adds nothing new but keeps upstream's ⌃⌘ shortcuts;
-// under `DARKO_CLOUDKIT` the app registers for remote notifications at launch (CKSyncEngine's pushes).
-// M2: a DEBUG launch fake (`LaunchFakes`: `--darko-fake-displays`, `--darko-fake-locked-stays`,
-// `--darko-fake-window-min`) shows the session screen with no connection; the lock going off (turned off, or the
-// passcode gone) deletes every saved Mac password (`AppLock.onDisabled`).
-// M3 (menu bar blueprint §4.4): the app delegate is a `UIResponder` in every build, and its `buildMenu(with:)` puts the
-// Mac's menus of the session in the app's one window into the iPad's menu bar (SillMenuUI's `MacMenuBar`, focus from
-// `MacMenuHub.shared`, rebuilt through `UIMenuSystem.main.setNeedsRebuild()`); no key commands are added (plain ⌘
-// shortcuts belong to the Mac); `-DarkoMenuDump` (DEBUG) prints each build and shows its line at the bottom of the
-// window (`darko.menuDump`, for the UI tests).
-// Carbon Tier 1: ONE app lock for every window (`SharedAppLock`): Lock Now, Require Face ID and its relock time apply
-// to every scene at once, the lock hears the app's phase (the most active of its windows'), and two locked windows
-// coming forward share its one automatic request (never two LocalAuthentication prompts). While it is locked the
-// iPad's menu bar carries none of the Mac's menus (rebuilt as it locks and opens) and the Session menu's ⌃⌘ commands
-// are off (no focused session); `.inactive` lets go of held keys and buttons as `.background` does.
-// Fable review: a window's state (`WindowState`: its session, its presentation) is a `@StateObject`, built once per
-// window as it first appears, never in `SessionWindow.init` (SwiftUI may build that view again and again and throw it
-// away: each eager `State(initialValue:)` was a session model, a SharedAppLock registration and two Bonjour browsers);
-// the session starts (`SessionModel.start()`) in `onAppear`. The app keeps its data and logs in "Darko Display"
-// (Info.plist `GlassActAppFolder`), moving a "Glass Act" folder's contents there once, and keeps the 10 newest
-// session logs.
+// darko-display changes: every window shares one host directory and one app lock and owns its session (`WindowState`);
+// the iPad's menu bar carries the Mac's menus; the app's data moved to a folder of its own.
 import DuoDerived
 import GlassActSession
 import GlassActTransport
@@ -134,7 +109,7 @@ struct MenuBarDumpOverlay: ViewModifier {
     }
 }
 
-/// The app's one App Lock, shared by every window (Carbon Tier 1). Lock Now, Require Face ID (or Touch ID / Optic ID /
+/// The app's one App Lock, shared by every window. Lock Now, Require Face ID (or Touch ID / Optic ID /
 /// the passcode) and its relock time apply to every scene at once; two locked windows coming forward share the lock's
 /// one automatic request (`AppLock.takeAutoAsk` spends it, `busy` refuses a second), so LocalAuthentication is never
 /// asked twice at the same time. The lock hears the app's phase, not one window's: the most active of the windows'
@@ -240,16 +215,9 @@ final class SharedAppLock {
 
     /// The menu bar is rebuilt each time the lock locks or opens (no Mac menus behind it).
     private func watchLocked() {
-        withObservationTracking {
-            _ = lock.locked
-        } onChange: { [weak self] in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.requestMenuRebuild()
-                    self.watchLocked()
-                }
-            }
+        onNextChange(of: { _ = lock.locked }) { [weak self] in
+            self?.requestMenuRebuild()
+            self?.watchLocked()
         }
     }
 }

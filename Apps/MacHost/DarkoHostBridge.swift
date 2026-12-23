@@ -1,11 +1,7 @@
 // Darko Host: Glass Act's per-session seam (`HostSessionExtension`, vendor/glassact Apps/Host/HostExtensionPoint.swift)
-// forwarded to DarkoEngine's `DarkoHostSession`, which does the work: 3-mode fidelity on the engine queue, the Mac's
-// sound on the darko stream, and the M2 extras (the input freshness lease, Auto-Unlock, All Screens, per-window Aa).
-// Per-window Aa's resizer is the app's (`HostWindowAa`), so DarkoEngine never links SillDerived; so are the M3
-// extras' (`HostDirect`: Direct Wireless; `HostMenuBar`: the Mac's menu bar; `HostCurtain`: the Privacy Curtain),
-// which the session hooks here are forwarded to as well.
+// forwarded to DarkoEngine's `DarkoHostSession`, which does the work, and to the parts of the app the session's hooks
+// drive (`HostWindowAa`, `HostDirect`, `HostMenuBar`, `HostCurtain`), so DarkoEngine never links SillDerived.
 
-import CoreGraphics
 import DarkoCore
 import DarkoHostEngine
 import Foundation
@@ -29,7 +25,7 @@ final class DarkoHostBridge: HostSessionExtension {
         weak var transport: QUICTransport?
         /// Per-window Aa's resizer glue (main actor).
         weak var windowAa: HostWindowAa?
-        /// The M3 glue (main actor), once attached.
+        /// The rest of the glue (main actor), once attached.
         weak var direct: HostDirect?
         weak var menuBar: HostMenuBar?
         weak var curtain: HostCurtain?
@@ -48,12 +44,14 @@ final class DarkoHostBridge: HostSessionExtension {
     func launch(controls: any HostControls, windowAa: HostWindowAa,
                 onLog: @escaping @Sendable (String) -> Void) -> DarkoHostSession {
         if let darko { return darko }
-        // The app owns the screen-lock monitor (`DarkoHostExtension`) and reports it.
-        let options = DarkoHostSession.Options(watchesScreenLock: false)
         // A capture the Host's own scaling left below full size (a rung or scale a reconnect within the disconnect
         // grace inherits) is never reported exact.
-        let session = DarkoHostSession(encodeQueue: controls.encodeQueue, options: options,
-                                       windowOwner: { [state] windowID in Self.owner(of: windowID, state: state) },
+        let session = DarkoHostSession(encodeQueue: controls.encodeQueue,
+                                       windowOwner: { [state] windowID in
+                                           let target = state.withLock { $0.target }
+                                           return (target?.windowID == windowID ? target
+                                               : HostCaptureTarget(windowID: windowID))?.windowOwner
+                                       },
                                        captureIsReduced: { [weak controls] in controls?.captureIsReduced ?? false })
         session.onLog = onLog
         state.withLock {
@@ -65,9 +63,9 @@ final class DarkoHostBridge: HostSessionExtension {
         return session
     }
 
-    /// The M3 glue the session hooks are forwarded to, and what the session asks of them: the features negotiated
-    /// after each `EXT_HELLO` (the menu mirror starts afresh; the curtain's state goes right after it), and the
-    /// curtain's windows, which All Screens' snapshots leave out. Main thread, once, after `launch`.
+    /// The parts the session hooks are forwarded to, and what the session asks of them: the features negotiated after
+    /// each `EXT_HELLO` (the menu mirror starts afresh; the curtain's state goes right after it), and the curtain's
+    /// windows, which All Screens' snapshots leave out. Main thread, once, after `launch`.
     @MainActor
     func attach(direct: HostDirect, menuBar: HostMenuBar, curtain: HostCurtain) {
         state.withLock {
@@ -100,17 +98,13 @@ final class DarkoHostBridge: HostSessionExtension {
     /// thread, once the Host's own engine update is queued (it lands after it on the engine queue).
     func bandwidthSettingChanged() {
         let (darko, controls) = state.withLock { ($0.darko, $0.controls) }
-        guard let darko, let controls else { return }
-        switch controls.baseRateLimit {
-        case .auto: darko.baseRateLimitChanged(0)
-        case .capped(let bytesPerSecond): darko.baseRateLimitChanged(bytesPerSecond)
-        }
+        if let controls { darko?.baseRateLimitChanged(controls.baseRateLimit) }
     }
 
     // MARK: HostSessionExtension
 
-    /// Engine queue. Only for the live session's transport: an engine rebuild already queued when the session
-    /// ended (or one from before a newer session) would otherwise adopt the dead transport as a new session.
+    /// Engine queue. Only for the live session's transport: an engine rebuild may still be queued when its session ends
+    /// (`DarkoHostSession.configure` checks again).
     func configure(engine: HostEngine, transport: QUICTransport, controls: any HostControls) {
         let live = state.withLock { $0.inSession && $0.transport === transport }
         guard live else { return }
@@ -120,12 +114,7 @@ final class DarkoHostBridge: HostSessionExtension {
                          injectSyntheticRelease: { [weak controls] kind, x, y, a, b in
                              controls?.injectSyntheticRelease(kind: kind, x: x, y: y, a: a, b: b)
                          },
-                         invalidateQueuedInput: { [weak controls] in controls?.invalidateQueuedInput() },
                          requestScaleChange: { [weak controls] pct in controls?.setCaptureScale(pct) })
-    }
-
-    func wrapEncoder(_ encoder: any VideoRegionEncoder) -> any VideoRegionEncoder {
-        darko?.wrapEncoder(encoder) ?? encoder
     }
 
     /// The Host's status line (engine queue, once a line): the input lease's refusals since the last line, by reason
@@ -136,8 +125,7 @@ final class DarkoHostBridge: HostSessionExtension {
 
     @MainActor
     func sessionBegan(transport: QUICTransport) {
-        // At the transport's `.ready`: `DarkoPeer(transport:)` reads its peer certificate (agents, and a peer with
-        // none, get no sound) and the address it dialed from (loopback: a Viewer on this Mac).
+        // At the transport's `.ready`, when its peer certificate is known (agents, and a peer with none, get no sound).
         let (windowAa, direct, menuBar, curtain) = state.withLock { s in
             s.inSession = true
             s.transport = transport
@@ -192,20 +180,5 @@ final class DarkoHostBridge: HostSessionExtension {
     /// captures its display (`sharedDisplayID`). No sound of the shared content until one is picked.
     static func awaitingWindowSelection(_ target: HostCaptureTarget, inSession: Bool) -> Bool {
         inSession && target.windowID == 0 && target.sharedDisplayID == nil
-    }
-
-    // MARK: Window owner
-
-    /// The shared window's app: the Host's own record of the window the Viewer picked, else the window server's.
-    private static func owner(of windowID: UInt32,
-                              state: OSAllocatedUnfairLock<State>) -> (pid: pid_t, name: String)? {
-        guard windowID != 0 else { return nil }
-        if let target = state.withLock({ $0.target }), target.windowID == windowID, let pid = target.windowOwnerPID {
-            return (pid, target.windowOwnerName ?? "")
-        }
-        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(windowID)) as? [[String: Any]],
-              let info = list.first,
-              let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { return nil }
-        return (pid, info[kCGWindowOwnerName as String] as? String ?? "")
     }
 }

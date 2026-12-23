@@ -1,18 +1,7 @@
 // Adapted from Glass Act Apps/iPad/ConnectScreen.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
-// darko-display changes (UI blueprint §10, §12, §13): "Darko" and "Macs" wording; the synced host directory ("My
-// Hosts", `HostDirectorySection`) between Nearby and Recent, connecting with each entry's pinned key and confirming a
-// changed key on this device ("Key Changed" alert); the settings sheet's Resolution and motion pickers became the
-// Source × View, Fidelity and Sound defaults (`SourceMenu` / `FidelityMenu` choices), and it gained the app lock: Face
-// ID / Touch ID / Optic ID / Passcode required (DuoDerived's `AppLock`, asking before it turns on or off) and how long
-// away before it locks again (Immediately, 1, 5 or 15 minutes; 1 by default); one column on a compact width (iPhone,
-// the Duo's cover); the download link points at darko-display; accessibility identifiers for the UI tests.
-// M2: the settings sheet's Zero-VPN Relay section (this device's switch and its signaling server, `RelayDefaults`);
-// turning the app lock off deletes every saved Mac password (Auto-Unlock reads them only through the lock).
-// M3: Nearby's "Wired" badge (a Mac listed on the USB cable, dialed over it), Direct Wireless rows (`DirectLinks`: a
-// saved Mac whose tag verifies, or one with its pairing window open) and "Search Nearby"; the settings sheet's Picture
-// in Picture section (off by default; unavailable while the app lock relocks Immediately).
-// Carbon Tiers 1, 3: the settings sheet never shows over the app lock (nor does ⌘, or Return act behind it); the
-// settings sheet lists the bundled Acknowledgements (`AcknowledgementsView`).
+// darko-display changes: My Hosts, Direct Wireless rows and the USB badge; the card and the notice serve the Duo's
+// cover too; the settings sheet has the Source × View, Fidelity and Sound defaults, the app lock, Picture in Picture,
+// the Zero-VPN relay, diagnostics and the acknowledgements.
 import DarkoCore
 import DarkoDirect
 import DarkoRelay
@@ -70,16 +59,7 @@ struct ConnectScreen: View {
             }
         }
         .onChange(of: lock.locked) { _, locked in if locked { showingSettings = false } }
-        .accessibilityHidden(model.phase.isBusy) // the card is modal
-        .overlay {
-            if model.phase.isBusy {
-                ProgressCard(model: model)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            }
-        }
-        .keyChangedAlert(model: model)
-        .animation(.smooth(duration: 0.3), value: model.phase)
-        .animation(.smooth(duration: 0.3), value: model.notice)
+        .connectionProgress(model)
         .accessibilityIdentifier("darko.connect")
     }
 
@@ -367,8 +347,24 @@ private struct Backdrop: View {
     }
 }
 
+extension View {
+    /// Over a list of Macs: the card while one is being reached, and the "Key Changed" alert.
+    func connectionProgress(_ model: SessionModel) -> some View {
+        accessibilityHidden(model.phase.isBusy) // the card is modal
+            .overlay {
+                if model.phase.isBusy {
+                    ProgressCard(model: model)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+            }
+            .keyChangedAlert(model: model)
+            .animation(.smooth(duration: 0.3), value: model.phase)
+            .animation(.smooth(duration: 0.3), value: model.notice)
+    }
+}
+
 /// What went wrong last, with the way forward.
-private struct NoticeBanner: View {
+struct NoticeBanner: View {
     let notice: SessionModel.Notice
     let model: SessionModel
 
@@ -400,7 +396,7 @@ private struct NoticeBanner: View {
     }
 }
 
-/// Over the connect screen while a connection is on its way.
+/// Over a list of Macs while a connection is on its way.
 private struct ProgressCard: View {
     @Bindable var model: SessionModel
     @FocusState private var focus: Field?
@@ -411,12 +407,10 @@ private struct ProgressCard: View {
 
     var body: some View {
         // Centered when it fits; scrolling when large text or the keyboard leaves too little room, so its buttons stay
-        // reachable.
-        ViewThatFits(in: .vertical) {
-            card
-            ScrollView { card }.scrollBounceBehavior(.basedOnSize)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // reachable. One view either way: the sign-in fields keep their focus as the keyboard comes up.
+        ScrollView { card.frame(maxWidth: .infinity) }
+            .scrollBounceBehavior(.basedOnSize)
+            .defaultScrollAnchor(.center, for: .alignment)
         .background { Rectangle().fill(.black.opacity(0.25)).ignoresSafeArea() }
         .accessibilityIdentifier("darko.progress")
     }
@@ -658,7 +652,7 @@ struct SettingsSheet: View {
         }
     }
 
-    /// Picture in Picture (blueprint §2): off until turned on here; not while the app lock relocks Immediately (the
+    /// Picture in Picture: off until turned on here; not while the app lock relocks Immediately (the
     /// Mac would stay on screen past the lock).
     private var pipSection: some View {
         let blocked = lock.required && lock.relockAfter == .immediately
@@ -688,7 +682,7 @@ struct SettingsSheet: View {
     }
 }
 
-/// The Zero-VPN relay on this device (transport blueprint §3.4): whether saved Macs may be reached through it, and the
+/// The Zero-VPN relay on this device : whether saved Macs may be reached through it, and the
 /// signaling server to use when a Mac's entry names none (`RelayDefaults`). A Mac's own switch is in its settings.
 struct RelaySettingsSection: View {
     let defaults: UserDefaults
@@ -756,14 +750,7 @@ enum SourceChoice: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .fitToScreen: "Fit to Screen"
-        case .scale: "Scale"
-        case .native: "Native"
-        case .window: "Single Window"
-        }
-    }
+    @MainActor var title: String { SourceMenu.title(selection(aa: 1)) }
 
     func selection(aa: Double) -> SourceSelection {
         switch self {

@@ -1,9 +1,9 @@
-// darko-display (MIT). "Copy Diagnostics (for AI)…" on iPhone and iPad (DEC-05 / DEC-06): the allowlisted
-// `RedactedDiagnostics` text (no address, Mac name, full key, token, clipboard or log line), read from the session and
-// the saved Macs without changing either, shown exactly as it would be copied. From the session's Connection info and
-// from Settings; neither shows over the app lock.
+// darko-display (MIT). "Copy Diagnostics (for AI)…" on iPhone and iPad: the allowlisted `RedactedDiagnostics` text,
+// read from the session and the saved Macs without changing either, shown exactly as it would be copied. From the
+// session's Connection info and from Settings; neither shows over the app lock.
 import DarkoCore
 import DarkoSync
+import DarkoViewerEngine
 import GlassActTransport
 import SwiftUI
 import UIKit
@@ -70,39 +70,17 @@ struct DiagnosticsView: View {
 
     /// The diagnostics now. Reads only.
     static func diagnostics(_ model: SessionModel) -> RedactedDiagnostics {
-        let darko = model.darko
-        let counters = darko.inputLeaseCounters
-        let lease = RedactedDiagnostics.InputLease(
-            droppedAwaitingFirstLease: counters.droppedAwaitingFirstLease,
-            droppedLeaseExpired: counters.droppedLeaseExpired,
-            droppedGenerationChanged: counters.droppedGenerationChanged,
-            droppedDetached: counters.droppedDetached, droppedByAppGate: counters.droppedByAppGate,
-            leasesDroppedWaiting: counters.leasesDroppedWaiting,
-            lastRecoveryMs: darko.inputLeaseRecovery?.durationUS.map { Int($0 / 1000) })
-        var session = RedactedDiagnostics.Session(connected: false, routeClass: .none, inputLease: lease)
-        if model.phase == .inSession, let controller = model.controller {
-            session.connected = true
-            session.routeClass = routeClass(model.route, path: controller.pathInfo)
-            session.fidelityMode = .init(darko.fidelityMode)
-            session.apply(darko.fidelityState)
-            if darko.isBestEffortStrictLossless { session.fidelityStatus = .bestEffort }
-            session.rttMs = controller.transportRTTMedianUS.map { RedactedDiagnostics.milliseconds(Double($0) / 1000) }
-            session.processingMs = controller.glassToGlassMedianMS().map(RedactedDiagnostics.milliseconds)
+        let session = model.darko.diagnostics(controller: model.phase == .inSession ? model.controller : nil) {
+            routeClass(model.route, path: $0)
         }
         let directory = model.directory.diagnostics
-        var hints = directory.hints
-        if session.connected {
-            if session.routeClass == .relay { hints.append(.relayedPath) }
-            if (session.rttMs ?? 0) > 100 { hints.append(.slowLink) }
-            if lease.totalDropped > 0 { hints.append(.inputLeaseDrops) }
-        }
         let info = Bundle.main.infoDictionary ?? [:]
         let build = RedactedDiagnostics.sanitizedBuild(version: info["CFBundleShortVersionString"] as? String,
                                                        build: info["CFBundleVersion"] as? String, commit: nil)
         return RedactedDiagnostics(app: .iOSViewer, build: build,
                                    localKey: model.viewerFingerprint.isEmpty ? nil
                                        : QUICIdentity.keyString(model.viewerFingerprint),
-                                   session: session, directory: directory, hints: hints)
+                                   session: session, directory: directory, hints: directory.hints + session.hints)
     }
 
     /// How this session reaches its Mac, as a class: the dial's route, with a relayed packet path counted as the relay

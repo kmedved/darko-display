@@ -1,4 +1,4 @@
-// The review's repros (R1–R6), turned around: each now pins the fix.
+// Regressions, end to end through the room.
 import { beforeEach, describe, expect, it } from "vitest";
 import { hex } from "../src/auth";
 import { CloseCode, DETACHED_KEY, LIMITS } from "../src/core";

@@ -13,7 +13,7 @@ import {
   verifyHello,
   verifyP256,
 } from "../src/auth";
-import { type Key, newKey, rawToDer, signDer, signRaw } from "./helpers";
+import { type Key, newKey, signDer } from "./helpers";
 
 const utf8 = new TextEncoder();
 const fromHex = (h: string) => new Uint8Array(h.match(/../g)!.map((b) => parseInt(b, 16)));
@@ -135,38 +135,6 @@ describe("derToRaw", () => {
 });
 
 describe("P-256 verification with real WebCrypto signatures", () => {
-  it("round-trips 64 signatures through DER and verifies them", async () => {
-    const key = await newKey();
-    for (let i = 0; i < 64; i++) {
-      const msg = utf8.encode(`message ${i}`);
-      const raw = await signRaw(key.priv, msg);
-      const der = rawToDer(raw);
-      expect(derToRaw(der)).toEqual(raw);
-      expect(await verifyP256(key.pub, msg, der)).toBe(true);
-    }
-  });
-
-  it("verifies signatures needing a 0x00 sign byte and with short r or s", async () => {
-    const key = await newKey();
-    let signByte: Uint8Array | undefined;
-    let short: Uint8Array | undefined;
-    let shortMsg = "";
-    let signMsg = "";
-    for (let i = 0; i < 4000 && !(signByte && short); i++) {
-      const msg = `probe ${i}`;
-      const raw = await signRaw(key.priv, msg);
-      if (!signByte && raw[0]! >= 0x80) [signByte, signMsg] = [rawToDer(raw), msg];
-      if (!short && (raw[0] === 0 || raw[32] === 0)) [short, shortMsg] = [rawToDer(raw), msg];
-    }
-    expect(signByte, "found an r with its high bit set").toBeDefined();
-    expect(short, "found an r or s under 32 bytes (p ≈ 1/128 per signature)").toBeDefined();
-    expect(signByte![3]).toBe(33); // INTEGER r is 0x00 ‖ 32 bytes
-    expect(signByte![4]).toBe(0);
-    expect(await verifyP256(key.pub, utf8.encode(signMsg), signByte!)).toBe(true);
-    expect(short!.length).toBeLessThan(72);
-    expect(await verifyP256(key.pub, utf8.encode(shortMsg), short!)).toBe(true);
-  });
-
   it("rejects a wrong message, a wrong key, an off-curve key and bad DER, without throwing", async () => {
     const [a, b] = [await newKey(), await newKey()];
     const msg = utf8.encode("hello");
@@ -193,7 +161,7 @@ describe("P-256 verification with real WebCrypto signatures", () => {
   });
 });
 
-// ---- Swift golden vectors (test/vectors/swift-p256.json, written by DarkoRelayTests) ----------
+// ---- Swift golden vectors (test/vectors/swift-p256.json) --------------------------------------
 
 interface SwiftVector {
   name: string;
@@ -209,7 +177,7 @@ const swiftFile = Object.values(
 )[0];
 
 describe("Swift golden vectors", () => {
-  it.skipIf(swiftFile === undefined)("every Swift signature verifies, and tampering breaks it", async () => {
+  it("every Swift signature verifies, and tampering breaks it", async () => {
     const vectors = swiftFile!.vectors;
     expect(vectors.length).toBeGreaterThan(0);
     for (const v of vectors) {

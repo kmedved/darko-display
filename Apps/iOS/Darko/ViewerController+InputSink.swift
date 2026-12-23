@@ -1,6 +1,6 @@
-// darko-display (MIT). Glass Act's ViewerController as DuoDerived's input and geometry sinks (UI blueprint §6.2):
-// the package can't import GlassActSession, so the app supplies the conformances. The witnesses already exist on
-// ViewerController (`sendInput`, `setRequestedGeometry`, `requestResize`), main thread, as both protocols assume.
+// darko-display (MIT). Glass Act's ViewerController as DuoDerived's input and geometry sinks: the package can't import
+// GlassActSession, so the app supplies the conformances. ViewerController has the witnesses already, on the main thread
+// as both protocols assume.
 import DuoDerived
 import GlassActSession
 

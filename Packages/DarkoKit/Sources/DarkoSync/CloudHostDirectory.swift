@@ -1,9 +1,9 @@
 // Adapted from Duo Desktop app/DuoDesktop/CloudComputerSync.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (UI blueprint §13): zone `Hosts`, record type `DarkoHost` named by the key fingerprint's
-// hash, a plaintext `schema` field beside the encrypted `payload`; newest-wins merging and tombstones from
-// `HostDirectoryRules`; an account change wipes the local mirror only (never iCloud); the sync engine's state is
-// persisted in the same file as the directory; no UIKit (the app registers for remote notifications), no Settings
-// UI, Swift 6 isolation (main actor; every CloudKit type crossing it is Sendable).
+// darko-display changes: zone `Hosts`, record type `DarkoHost` named by the key fingerprint's hash, a plaintext
+// `schema` field beside the encrypted `payload`; newest-wins merging and tombstones from `HostDirectoryRules`; an
+// account change wipes the local mirror only (never iCloud); the sync engine's state is persisted in the same file as
+// the directory; no UIKit (the app registers for remote notifications), no Settings UI, Swift 6 isolation (main actor;
+// every CloudKit type crossing it is Sendable).
 #if canImport(CloudKit)
 import CloudKit
 import Foundation
@@ -48,13 +48,6 @@ public struct CLIFlushResult: Equatable, Sendable {
 
     /// Everything here reached iCloud, with nothing refused.
     public var isComplete: Bool { unsent.isEmpty && failure == nil }
-
-    public init(hostCount: Int, unsent: [String], zoneMade: Bool, failure: String? = nil) {
-        self.hostCount = hostCount
-        self.unsent = unsent
-        self.zoneMade = zoneMade
-        self.failure = failure
-    }
 }
 
 /// The host directory synced through the user's private CloudKit database with `CKSyncEngine`. Used only in builds
@@ -178,7 +171,7 @@ public final class CloudHostDirectory: HostDirectoryBackend, CKSyncEngineDelegat
         status = .off
     }
 
-    // MARK: Fleet handoff (DEC-05 / DEC-06, FleetDirectoryLock.swift)
+    // MARK: Fleet handoff (FleetDirectoryLock.swift)
 
     /// The Viewer hands the directory to the fleet command line: saves what it holds, then stops its engine and
     /// waits for the engine's operations to end, so no late event can write this instance's copy over the command

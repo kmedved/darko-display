@@ -1,6 +1,6 @@
 // Partly ported from Duo Desktop app/DuoDesktopTests/EdgeCrossingTests.swift and MultiScreenTests.swift at 8249be0.
-// MIT, Copyright (c) 2026 Ben Thompson. darko-display changes: Swift Testing, `ScreenInfo`, and the arrangements of
-// extras blueprint §6 (stacked, three in a row, L-shape corner, rotated, mixed density, a Scale picture).
+// MIT, Copyright (c) 2026 Ben Thompson. darko-display changes: Swift Testing, `ScreenInfo`, and the arrangements below
+// (stacked, three in a row, L-shape corner, rotated, mixed density, a Scale picture).
 import CoreGraphics
 import DuoDerived
 import Foundation
@@ -117,7 +117,6 @@ struct DisplayMapTests {
 
     @Test func mixedPixelDensities() throws {
         let retina = screen(1, 0, 0, 1920, 1080, ppp: 200), plain = screen(2, 1920, 0, 1920, 1080, ppp: 100)
-        #expect(retina.pixelsPerPoint == 2 && plain.pixelsPerPoint == 1)
         // Native picture of the Retina display: 3840 × 2160 pixels. The crossing is in points either way.
         let t = try #require(target(retina, [retina, plain], 3845, 1080, 3840, 2160))
         #expect(t.screen.id == 2 && t.y == 540)
@@ -206,29 +205,5 @@ struct DisplayMapTests {
         #expect(Self.four[1].middle == (-840, 555))
         #expect(Self.four[3].middle == (960, -540))
         #expect(ScreenInfo(id: 7, name: "", frame: .zero, isMain: false).name == "Screen 7")
-        #expect(ScreenInfo(id: 7, name: "", frame: .zero, isMain: false, pixelsPerPoint100: 0).pixelsPerPoint == 0.01)
-    }
-
-    @Test func rememberedScreenPerHostFingerprint() throws {
-        let suite = "darko.tests.screens.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        RememberedScreen(Self.four[2]).store(fingerprint: hostFP.uppercased(), in: defaults)
-        #expect(RememberedScreen.storageKey(fingerprint: " " + hostFP) == "darko.screen.\(hostFP)")
-        #expect(RememberedScreen.stored(fingerprint: otherFP, in: defaults) == nil)
-        let stored = RememberedScreen.stored(fingerprint: hostFP, in: defaults)
-        #expect(RememberedScreen.resolve(stored, in: Self.four)?.id == 3)
-        // Renumbered after a restart: found by name and place.
-        let renumbered = Self.four.map { ScreenInfo(id: $0.id + 10, name: $0.name, frame: $0.frame, isMain: $0.isMain) }
-        #expect(RememberedScreen.resolve(stored, in: renumbered)?.id == 13)
-        // Moved: found by name.
-        let moved = [main, ScreenInfo(id: 9, name: "Portrait", frame: CGRect(x: 1920, y: 0, width: 1080, height: 1920),
-                                      isMain: false)]
-        #expect(RememberedScreen.resolve(stored, in: moved)?.id == 9)
-        // Gone: main; nothing remembered: main; no main: the first.
-        #expect(RememberedScreen.resolve(stored, in: [Self.four[0], Self.four[1]])?.id == 1)
-        #expect(RememberedScreen.resolve(nil, in: Self.four)?.id == 1)
-        #expect(RememberedScreen.resolve(nil, in: [Self.four[1], Self.four[3]])?.id == 2)
-        #expect(RememberedScreen.resolve(nil, in: []) == nil)
     }
 }

@@ -1,14 +1,6 @@
-// darko-display (MIT). Launch smoke tests: the app starts in the Duo layout harness and by default, and shows the
-// connect screen (or, by default, the app lock in front of it).
-// M2: the DEBUG launch fakes (`LaunchFakes`) put the session screen up with no Mac: All Screens from the Source menu
-// (`--darko-fake-displays 3`), Auto-Unlock stopping when the Mac stays locked (`--darko-fake-locked-stays`), and
-// Per-Window Aa's minimum-size line (`--darko-fake-window-min 900x700`). The two banners show in every layout, so
-// those tests run in whatever pose the simulator is in (folded: the cover).
-// M3: the Mac's menus with no Mac (`--darko-fake-menus`: three menus, a nested submenu, a disabled item, a 500-item
-// menu with more on the Mac, a press recorded as the Menus button's value), the iPad menu bar's build with them
-// (`-DarkoMenuDump 1` shows its line, `darko.menuDump`; skipped on iPhone), Picture in Picture's switch in Settings
-// (`-DarkoPiPSupported 1` for a simulator that says it can't), and a Recent chip's context menu opening without the
-// iOS 27.2 abort that interactive glass under a menu causes (`--darko-fake-recents`).
+// darko-display (MIT). The app launched as a person or the DEBUG launch fakes (`LaunchFakes`, no Mac) would launch it.
+// The tests whose banner shows in every layout run in whatever pose the simulator is in; the others pin a phone
+// portrait.
 import XCTest
 
 final class DarkoDisplayUITests: XCTestCase {
@@ -47,7 +39,7 @@ final class DarkoDisplayUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["darko.harness"].exists)
     }
 
-    // MARK: Milestone 2
+    // MARK: The launch fakes
 
     /// Three screens on the Mac: "All Screens…" in the Source menu opens their map; a tap shows that screen.
     /// The Source menu is in every layout but the cover's, and simctl can't open a folded Duo simulator, so the
@@ -108,7 +100,7 @@ final class DarkoDisplayUITests: XCTestCase {
         XCTAssertTrue(line.label.contains("Preview"), "label: \(line.label)")
     }
 
-    // MARK: Milestone 3
+    // MARK: Menus, Picture in Picture and Recents
 
     /// The Mac's menus, answered by the fake: File (New Window, a nested Open Recent, a disabled Close), Edit and
     /// Long; a press in Open Recent is recorded on the Menus button.
@@ -246,8 +238,8 @@ final class DarkoDisplayUITests: XCTestCase {
         XCTAssertTrue(remove.waitForExistence(timeout: 3), "no context menu")
         XCTAssertEqual(app.state, .runningForeground, "the app went as the menu opened")
 
-        // Outside the menu: it closes and the chip stays.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        // Outside the menu, below the status bar (which takes its own taps): it closes and the chip stays.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
         XCTAssertTrue(remove.waitForNonExistence(timeout: 3), "the menu didn't close")
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertTrue(chip.exists, "the chip went without being removed")

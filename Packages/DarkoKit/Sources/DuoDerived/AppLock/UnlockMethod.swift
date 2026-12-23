@@ -43,8 +43,6 @@ public enum UnlockMethod: String, CaseIterable, Sendable {
         public var refused: UnlockMethod?
         public var canAuthenticate: Bool
 
-        /// How many times LocalAuthentication was asked (tests).
-        @MainActor public private(set) static var readCount = 0
         @MainActor private static var value: Device?
 
         public static func read() -> Device {
@@ -64,7 +62,6 @@ public enum UnlockMethod: String, CaseIterable, Sendable {
 
         /// Read again and keep it. Only when no Face ID / passcode request is pending.
         @MainActor @discardableResult public static func refresh() -> Device {
-            readCount += 1
             let v = read()
             value = v
             return v
@@ -114,7 +111,6 @@ public enum UnlockMethod: String, CaseIterable, Sendable {
     public var settingName: String { "Require \(name)" }
     public var unlockButton: String { "Unlock with \(name)" }
     public var turnOffAlertTitle: String { "Turn Off \(settingName)?" }
-    public var turnOnRow: String { "Turn On \(settingName)" }
     public var settingOffText: String { "\(settingName) is off." }
     /// The system prompt's reason when the setting is turned on or off.
     public func setRequiredReason(_ on: Bool) -> String {

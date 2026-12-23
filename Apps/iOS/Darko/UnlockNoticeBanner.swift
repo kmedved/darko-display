@@ -1,9 +1,6 @@
 // Adapted from Duo Desktop app/DuoDesktop/SessionView.swift (the "Unlock automatically" notice) at 8249be0. MIT,
 // Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §2.5): a banner of its own over the session (`SessionContainer`), shown while
-// the session's `AutoUnlockController` has a notice (why a locked Mac wasn't unlocked, or that it stopped after a
-// wrong password); never covers the picture's middle, and closes with its button.
-import DuoDerived
+// darko-display changes: a banner of its own over the session, never over the picture's middle.
 import SwiftUI
 
 struct UnlockNoticeBanner: View {

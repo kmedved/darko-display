@@ -1,8 +1,8 @@
-import DarkoSync
+@testable import DarkoSync
 import Foundation
 import Testing
 
-/// A typed Connect that is plainly one saved Mac (Wave 10B-2) runs that Mac's LAN-first race pinned to its key, the
+/// A typed Connect that is plainly one saved Mac runs that Mac's LAN-first race pinned to its key, the
 /// typed address kept as the fallback; anything less plain is dialed as typed.
 @Suite struct TypedHostMatchTests {
     static let home = HostDialOrderTests.home
@@ -18,7 +18,8 @@ import Testing
 
     private func find(_ host: String, port: UInt16 = 4433, key: String = "", pin: String? = nil,
                       among records: [HostRecordV1] = [studio, air]) -> TypedHostMatch? {
-        TypedHostMatch.find(host: host, port: port, typedKey: key, localPin: pin, among: records)
+        if case .match(let match) = resolve(host, port: port, key: key, pin: pin, among: records) { return match }
+        return nil
     }
 
     private func resolve(_ host: String, port: UInt16 = 4433, key: String = "", pin: String? = nil,
@@ -70,7 +71,7 @@ import Testing
         #expect(find("192.168.50.89", among: [Self.studio, sharedAddress]) == nil, "two Macs at that address")
     }
 
-    // MARK: - A saved endpoint is never dialed on trust on first use (review fix)
+    // MARK: - A saved endpoint is never dialed on trust on first use
 
     /// A saved endpoint of two Macs, with no key typed or pinned here to tell which, isn't left to the Viewer (which
     /// would trust whatever answers there on first use): it isn't dialed. A key typed or pinned here picks the Mac.
@@ -105,9 +106,10 @@ import Testing
         let match = try #require(find("100.69.33.52", among: [only]))
         let plan = ConnectPlan(typed: match, lastWorking: nil, networks: Self.home, sightings: [])
         #expect(!plan.needsRace(relay: false, link: false), "nothing to race")
-        #expect(match.withoutRace() == .pinned(Self.tailscale), "dialed pinned to the Mac's key at once")
+        #expect(match.target(.unanswered, typedPresentedAnotherKey: false) == .pinned(Self.tailscale),
+                "dialed pinned to the Mac's key at once")
         let byName = TypedHostMatch(record: only, basis: .name, typed: HostAddress(kind: .lan, host: "studio.local"))
-        #expect(byName.withoutRace() == .asTyped)
+        #expect(byName.target(.unanswered, typedPresentedAnotherKey: false) == .asTyped)
     }
 
     /// The typed saved endpoint presents another key: still dialed pinned to the Mac's key (the Viewer stops at the
@@ -125,7 +127,7 @@ import Testing
         }
     }
 
-    // MARK: - Host and port (review fix)
+    // MARK: - Host and port
 
     /// A saved host on another port is another endpoint, chosen explicitly: no match, by address or by name.
     @Test func theSameHostOnAnotherPortIsntAMatch() {
@@ -157,10 +159,10 @@ import Testing
         #expect(exact.awaited(at: 0) == .withinGrace(0), "a saved endpoint: the fast race")
     }
 
-    // MARK: - Second review: IPv6 spellings, an explicit custom port
+    // MARK: - IPv6 spellings, an explicit custom port
 
-    /// Every spelling of a saved IPv6 endpoint is that endpoint (review: `2001:db8:0:0:0:0:0:89` typed for a saved
-    /// `2001:db8::89` missed it and was dialed on trust on first use). Its `%scope` and port still count.
+    /// Every spelling of a saved IPv6 endpoint is that endpoint (`2001:db8:0:0:0:0:0:89` typed for a saved
+    /// `2001:db8::89`). Its `%scope` and port still count.
     @Test func everySpellingOfASavedIPv6EndpointIsIt() throws {
         let saved = HostAddress(kind: .lan, host: "2001:db8::89")
         let linkLocal = HostAddress(kind: .lan, host: "fe80::1%en0")
@@ -177,11 +179,12 @@ import Testing
         #expect(find("2001:db8:0:0:0:0:0:89", port: 4434, among: [v6]) == nil, "nor another port")
         let one = HostRecordV1(fp: Self.studioFP, name: "Studio", addrs: [saved], editedAt: Self.studio.editedAt)
         let alone = try #require(find("2001:db8:0::89", among: [one]))
-        #expect(alone.withoutRace() == .pinned(saved), "alone, dialed at once pinned to the Mac's key")
+        #expect(alone.target(.unanswered, typedPresentedAnotherKey: false) == .pinned(saved),
+                "alone, dialed at once pinned to the Mac's key")
     }
 
     /// A custom port is the user's explicit choice of endpoint: a Mac's saved Tailscale endpoint on 5000, typed, races
-    /// only the Mac's addresses on 5000 (review: it raced the LAN address on 4433 and could open that). Alone on its
+    /// only the Mac's addresses on 5000. Alone on its
     /// port it is dialed at once, pinned to the Mac's key.
     @Test func anExplicitCustomPortIsntRacedAway() throws {
         let tailnet5000 = HostAddress(kind: .tailscale, host: "100.69.33.52", port: 5000)
@@ -192,7 +195,8 @@ import Testing
         let plan = ConnectPlan(typed: match, lastWorking: Self.lan.pinKey, networks: Self.home, sightings: [sighting])
         #expect(plan.race == [tailnet5000], "only the typed endpoint's port")
         #expect(!plan.needsRace(relay: false, link: false))
-        #expect(match.withoutRace() == .pinned(tailnet5000), "dialed at once, pinned to the Mac's key")
+        #expect(match.target(.unanswered, typedPresentedAnotherKey: false) == .pinned(tailnet5000),
+                "dialed at once, pinned to the Mac's key")
         // The Mac's other addresses on 5000 still race, LAN first.
         let lan5000 = HostAddress(kind: .lan, host: "192.168.50.89", port: 5000)
         let both = HostRecordV1(fp: Self.studioFP, name: "Studio", addrs: [tailnet5000, lan5000, Self.lan],
@@ -281,7 +285,7 @@ import Testing
                 "a name never proved the Mac: the fallback keeps this device's own pin rules")
     }
 
-    /// The live review case: `studio.other.ts.net` typed for a Mac saved as `studio.home.ts.net`. The Mac's LAN
+    /// `studio.other.ts.net` typed for a Mac saved as `studio.home.ts.net`. The Mac's LAN
     /// address answers with its key at once; the typed name doesn't prove it (it fails, or the deadline comes): no
     /// silent redirect to the LAN address, what was typed is dialed as typed. Once it proves the key, the LAN-first
     /// race stands.
@@ -354,7 +358,7 @@ import Testing
         #expect(AddressProbeRule.verdictAtDeadline([true, nil], awaiting: typed) == .dial(0))
     }
 
-    /// A name's proof (review fix): nothing is dialed until the typed address answered with the key, however long
+    /// A name's proof: nothing is dialed until the typed address answered with the key, however long
     /// the grace; its failure, or the deadline without it, is nothing answered. Once it did, dial order decides.
     @Test func aProofIsWaitedForBeforeAnythingIsDialed() {
         let typed = AddressProbeRule.Awaited.proof(1)

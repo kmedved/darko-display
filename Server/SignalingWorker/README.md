@@ -319,8 +319,8 @@ or `ALLOW_ANY_HOST=1` to admit any key, in `.dev.vars` (git-ignored). `ALLOW_ANY
 only as the exact string `1`, and only while `ALLOWED_HOST_FPS` is empty. Never set it on a
 deployed Worker.
 
-`test/vectors/swift-p256.json` holds Swift-generated golden signatures. When it exists, it's
-verified automatically; see `test/vectors/README.md`. `test/auth.test.ts` also checks
+`test/vectors/swift-p256.json` holds Swift-made golden signatures, a frozen fixture (see
+`test/vectors/README.md`). `test/auth.test.ts` also checks
 `SPKI_PREFIX` byte for byte against `vendor/glassact/Sources/GlassActTransport/Identity.swift`,
 when the submodule is present.
 

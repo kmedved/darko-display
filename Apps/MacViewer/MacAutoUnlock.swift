@@ -1,9 +1,8 @@
-// Darko Viewer: Auto-Unlock on the Mac (extras blueprint §2.2). A saved Mac's password lives in this Mac's Keychain
-// (`MacPasswordVault`: this device only, behind user presence, never in iCloud or the directory), keyed by the Host's
-// key. The Mac Viewer has no app lock of its own, so Touch ID (or this Mac's password) is asked at the moment of use,
-// once per lock of the Host: its evaluated context reads the password for the one request
-// (`AutoUnlockController.appLockPassed`) and is invalidated at once. Nothing is sent over a relayed path
-// (`AutoUnlockRules.allowOnRelay`), to a key other than the one it was saved for, or on a trust-on-first-use dial.
+// Darko Viewer: Auto-Unlock on the Mac. A saved Mac's password lives in this Mac's Keychain (`MacPasswordVault`: this
+// device only, behind user presence, never in iCloud or the directory), keyed by the Host's key. The Mac Viewer has no
+// app lock of its own, so Touch ID (or this Mac's password) is asked at the moment of use, once per lock of the Host:
+// its evaluated context reads the password for the one request and is invalidated at once. Nothing is sent over a
+// relayed path, to a key other than the one it was saved for, or on a trust-on-first-use dial.
 
 import AppKit
 import DarkoCore

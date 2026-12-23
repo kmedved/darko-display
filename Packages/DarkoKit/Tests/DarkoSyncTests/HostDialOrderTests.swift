@@ -1,11 +1,12 @@
-import DarkoSync
+@testable import DarkoSync
 import Foundation
 import Testing
 
-/// The dial order (Wave 6A-1): a LAN address verified on this device's link beats a sticky Tailscale "last worked"
+/// The dial order: a LAN address verified on this device's link beats a sticky Tailscale "last worked"
 /// address; everything else keeps its old order, and nothing is dropped.
 @Suite struct HostDialOrderTests {
-    /// This device on 192.168.50.0/24 (en0) and a ULA 2001:db8:50::/64; a Tailscale tunnel isn't listed (point-to-point).
+    /// This device on 192.168.50.0/24 (en0) and a ULA 2001:db8:50::/64; a Tailscale tunnel isn't listed
+    /// (point-to-point).
     static let home = OnLinkNetworks(networks: [
         .init(address: [192, 168, 50, 139], mask: [255, 255, 255, 0], interface: "en0"),
         .init(address: [0x20, 0x01, 0x0d, 0xb8, 0, 0x50] + [UInt8](repeating: 0, count: 9) + [7],

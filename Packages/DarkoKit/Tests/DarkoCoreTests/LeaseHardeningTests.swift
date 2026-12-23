@@ -1,14 +1,13 @@
-import DarkoCore
+@testable import DarkoCore
 import Testing
 
-/// Fable review §2 (input lease): slow links, bounded held sets, View Only before tracking, and a rebuild's pointer.
-/// `slowLinkEverOpens` and `heldMapsAreBounded` are ported from the review's `ReviewLeaseTests.swift`.
+/// Slow links, bounded held sets, View Only before tracking, and a rebuild's pointer.
 @MainActor
 @Suite("Input lease hardening")
 struct LeaseHardeningTests {
     // MARK: Slow links
 
-    /// A healthy but slow link: the round trip alone is past the old 800 ms ceiling. 30 s of simulated time, a picture
+    /// A healthy but slow link: the round trip alone is past 800 ms. 30 s of simulated time, a picture
     /// every 100 ms and a tap every 500 ms: the gate opens, and once open nearly every tap reaches the Mac.
     @Test(arguments: [100_000, 400_000, 600_000, 700_000, 800_000, 900_000, 1_200_000] as [UInt64])
     func slowLinkEverOpens(rttUS: UInt64) {
@@ -104,65 +103,43 @@ struct LeaseHardeningTests {
         #expect(ContinuousMonotonicClock.continuous(fromUptimeUS: 11_000, uptimeNowUS: 10_000,
                                                     continuousNowUS: 50_000) == 50_000)
         #expect(ContinuousMonotonicClock.continuous(fromUptimeUS: 0, uptimeNowUS: 10_000, continuousNowUS: 5) == 0)
-        let carried = ContinuousMonotonicClock.continuous(fromUptimeUS: ContinuousMonotonicClock.uptimeUS)
-        #expect(carried <= ContinuousMonotonicClock.nowUS)
     }
 
     /// Ages measured across a sleep: a token issued before the Mac slept 10 s is 10 s old when it wakes, past any
     /// limit (on the uptime clock it would have looked a few ms old).
     @Test func tokensAgeAcrossSleep() {
-        var gate = HostInputLeaseGate()
-        let first = gate.issueLease(nowUS: ms(0))
-        _ = gate.acceptResync(DarkoInputResync(generation: 1, token: first.token, surfacePresentedSeq: 1), nowUS: ms(1))
-        let lease = gate.issueLease(nowUS: ms(2))
-        gate.stageStamp(DarkoInputStamp(generation: 1, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: 0, nowUS: ms(3)).isAllowed)
+        var (gate, lease) = openGate()
+        #expect(gate.input(lease.token, DarkoInputKind.buttonDown, a: 1, at: ms(3)) == .allow)
         // The Mac sleeps 10 s; the continuous clock moved 10 s on, so the held press is overdue at once.
         #expect(gate.isHeldInputOverdue(nowUS: ms(10_003)))
-        gate.stageStamp(DarkoInputStamp(generation: 1, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.move, x: 2, y: 2, a: 0, b: 0, nowUS: ms(10_004)).dropReason
-                == .expired)
+        #expect(gate.input(lease.token, DarkoInputKind.move, at: ms(10_004)).dropReason == .expired)
     }
 
     // MARK: Held sets
 
     /// A held key under any i32 key code is tracked, bounded, and the presses past the bound are refused, never
-    /// injected. A held button is one of three whatever number the INPUT carries (`b` is an i32 on the wire): 1 right,
-    /// 2 other, anything else left, as the Host posts it (`HostInputLeaseGate.button`, Wave 10B review), so the
-    /// button map can't grow past three (`maxHeldButtons` stays as a guard).
+    /// injected. A held button is one of three whatever number the INPUT carries (`HostInputLeaseGate.button`), so the
+    /// button map can't grow past three.
     @Test func heldMapsAreBounded() {
-        var gate = HostInputLeaseGate()
-        let first = gate.issueLease(nowUS: ms(0))
-        #expect(gate.acceptResync(DarkoInputResync(generation: first.generation, token: first.token,
-                                                   surfacePresentedSeq: 1), nowUS: ms(1)).isAccepted)
-        let lease = gate.issueLease(nowUS: ms(2))
+        var (gate, lease) = openGate()
         let n = 20_000
-        var refusedButtons = 0, refusedKeys = 0
+        var refusedKeys = 0
         for i in 0 ..< n {
-            gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-            let down = gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: 1000 + i, nowUS: ms(3))
-            gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-            let key = gate.evaluateInput(kind: DarkoInputKind.keyDown, x: 100_000 + i, y: 0, a: 0, b: 0, nowUS: ms(3))
-            if i == 0 { #expect(down.isAllowed && key.isAllowed) }
-            if down.dropReason == .tooManyHeld { refusedButtons += 1 }
+            #expect(gate.input(lease.token, DarkoInputKind.buttonDown, a: 1, b: 1000 + i, at: ms(3)) == .allow)
+            let key = gate.input(lease.token, DarkoInputKind.keyDown, x: 100_000 + i, at: ms(3))
             if key.dropReason == .tooManyHeld { refusedKeys += 1 }
         }
         #expect(gate.heldButtons == [0], "every out-of-range number is the left button")
-        #expect(refusedButtons == 0)
         #expect(gate.heldKeys.count == HostInputLeaseGate.maxHeldKeys)
         #expect(refusedKeys == n - HostInputLeaseGate.maxHeldKeys)
-        // A refused key press is never tracked, so a repeat of a key already down is no new key; the left button's up,
-        // under any out-of-range number, lets it go.
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.keyDown, x: 100_000, y: 0, a: 0, b: 0, nowUS: ms(3)).isAllowed)
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token, isRelease: true))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonUp, x: 1, y: 1, a: 1, b: 1000 + n - 1,
-                                   nowUS: ms(3)).isAllowed)
+        // A repeat of a key already down is no new key; the left button's up, under any out-of-range number, lets it
+        // go.
+        #expect(gate.input(lease.token, DarkoInputKind.keyDown, x: 100_000, at: ms(3)) == .allow)
+        #expect(gate.input(lease.token, DarkoInputKind.buttonUp, a: 1, b: 1000 + n - 1, at: ms(3)) == .allow)
         #expect(gate.heldButtons.isEmpty)
         // The three buttons, each held once.
         for b in [0, 1, 2, 7, -1] {
-            gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-            #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 1, y: 1, a: 1, b: b, nowUS: ms(3)).isAllowed)
+            #expect(gate.input(lease.token, DarkoInputKind.buttonDown, a: 1, b: b, at: ms(3)) == .allow)
         }
         #expect(gate.heldButtons.count == 3)
         #expect(gate.releaseAll().count == 3 + HostInputLeaseGate.maxHeldKeys)
@@ -173,16 +150,11 @@ struct LeaseHardeningTests {
     /// A View Only peer's input is refused before the gate tracks it: no held button or key, no pointer, its stamp
     /// used up. What the session held from before the peer became View Only is let go of, once.
     @Test func viewOnlyIsRefusedBeforeTracking() {
-        var gate = HostInputLeaseGate()
-        let first = gate.issueLease(nowUS: ms(0))
-        _ = gate.acceptResync(DarkoInputResync(generation: 1, token: first.token, surfacePresentedSeq: 1), nowUS: ms(1))
-        let lease = gate.issueLease(nowUS: ms(2))
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 7, y: 8, a: 1, b: 0, nowUS: ms(3)).isAllowed)
+        var (gate, lease) = openGate()
+        #expect(gate.input(lease.token, DarkoInputKind.buttonDown, x: 7, y: 8, a: 1, at: ms(3)) == .allow)
         // The key turns View Only mid-press: the next input lets go of the held button, at the last pointer.
         gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-        #expect(gate.refuseViewOnly() == .drop(.viewOnly, syntheticReleases: [.buttonUp(button: 0, x: 7, y: 8,
-                                                                                         clicks: 1)]))
+        #expect(gate.refuseViewOnly() == .drop(.viewOnly, syntheticReleases: [.up(7, 8)]))
         for _ in 0 ..< 1000 {
             gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
             #expect(gate.refuseViewOnly() == .drop(.viewOnly, syntheticReleases: []))
@@ -198,25 +170,16 @@ struct LeaseHardeningTests {
     /// A drag held across an in-session rebuild at another size is let go of where it was, carried into the new
     /// picture's pixels, never at the old picture's coordinates read in the new one.
     @Test func rebuildRemapsTheReleasePoint() {
-        var gate = HostInputLeaseGate()
-        let first = gate.issueLease(nowUS: ms(0))
-        _ = gate.acceptResync(DarkoInputResync(generation: 1, token: first.token, surfacePresentedSeq: 1), nowUS: ms(1))
-        let lease = gate.issueLease(nowUS: ms(2))
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.buttonDown, x: 250, y: 100, a: 1, b: 0, nowUS: ms(3)).isAllowed)
-        gate.stageStamp(DarkoInputStamp(generation: lease.generation, token: lease.token))
-        #expect(gate.evaluateInput(kind: DarkoInputKind.move, x: 255, y: 100, a: 0, b: 0, nowUS: ms(4)).isAllowed)
+        var (gate, lease) = openGate()
+        #expect(gate.input(lease.token, DarkoInputKind.buttonDown, x: 250, y: 100, a: 1, at: ms(3)) == .allow)
+        #expect(gate.input(lease.token, DarkoInputKind.move, x: 255, y: 100, at: ms(4)) == .allow)
         // 1000×500 → 2000×1000 (a scale back to native): (255, 100) is (510, 200) now.
         gate.remapPointer(fromWidth: 1000, fromHeight: 500, toWidth: 2000, toHeight: 1000)
-        #expect(gate.invalidateGeneration(reason: .reconnect) == [.buttonUp(button: 0, x: 510, y: 200, clicks: 1)])
+        #expect(gate.invalidateGeneration() == [.up(510, 200)])
 
         // The same size changes nothing; a point past the new edge is kept inside it; size 0 forgets it.
-        var same = HostInputLeaseGate()
-        let l = same.issueLease(nowUS: ms(0))
-        _ = same.acceptResync(DarkoInputResync(generation: 1, token: l.token, surfacePresentedSeq: 1), nowUS: ms(1))
-        let l2 = same.issueLease(nowUS: ms(2))
-        same.stageStamp(DarkoInputStamp(generation: 1, token: l2.token))
-        _ = same.evaluateInput(kind: DarkoInputKind.move, x: 999, y: 499, a: 0, b: 0, nowUS: ms(3))
+        var (same, other) = openGate()
+        #expect(same.input(other.token, DarkoInputKind.move, x: 999, y: 499, at: ms(3)) == .allow)
         same.remapPointer(fromWidth: 1000, fromHeight: 500, toWidth: 1000, toHeight: 500)
         #expect(same.lastPointer?.x == 999 && same.lastPointer?.y == 499)
         same.remapPointer(fromWidth: 1000, fromHeight: 500, toWidth: 500, toHeight: 250)

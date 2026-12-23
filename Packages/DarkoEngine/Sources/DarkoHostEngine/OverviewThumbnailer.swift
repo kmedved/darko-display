@@ -1,37 +1,28 @@
-// DarkoEngine — the All Screens overview's snapshots (extras blueprint §3.1). Derived in approach from Duo Desktop's
+// DarkoEngine — the All Screens overview's snapshots. Derived in approach from Duo Desktop's
 // `sendDisplaySnapshots` (app/DuoDesktop at 8249be0; MIT, Copyright (c) 2026 Ben Thompson): one-shot screenshots of
 // each display, JPEG, one round at a time. darko-display's own code; no Duo code copied.
 
 #if os(macOS)
-public import Foundation
+import Foundation
 public import CoreGraphics
-public import DarkoCore
+import DarkoCore
 import CoreVideo
 import ImageIO
 import ScreenCaptureKit
 import os
 
 /// One display's snapshot, encoded.
-public struct OverviewCapture: Equatable, Sendable {
-    public var image: Data
-    public var width: UInt16
-    public var height: UInt16
-    public var format: OverviewImageFormat
+struct OverviewCapture: Equatable, Sendable {
+    var image: Data
+    var width: UInt16
+    var height: UInt16
+    var format: OverviewImageFormat = .jpeg
     /// The Host's clock (µs) at the capture.
-    public var capturedAtUS: UInt64
-
-    public init(image: Data, width: UInt16, height: UInt16, format: OverviewImageFormat = .jpeg,
-                capturedAtUS: UInt64) {
-        self.image = image
-        self.width = width
-        self.height = height
-        self.format = format
-        self.capturedAtUS = capturedAtUS
-    }
+    var capturedAtUS: UInt64
 }
 
 /// Where snapshots come from: ScreenCaptureKit (`ScreenCaptureOverviewCapturer`), or a stand-in in tests.
-public protocol OverviewCapturing: Sendable {
+protocol OverviewCapturing: Sendable {
     /// The displays the overview shows, without `excluded` (Glass Act's virtual display, the Aa stage).
     func displayIDs(excluding excluded: Set<UInt32>) async throws -> [UInt32]
     /// One snapshot of `displayID`, its longer side at most `maxSide` pixels, JPEG at `quality` (0…1), without the
@@ -40,7 +31,7 @@ public protocol OverviewCapturing: Sendable {
                  excludingWindows excludedWindows: Set<CGWindowID>) async throws -> OverviewCapture
 }
 
-public enum OverviewCaptureError: Error, Equatable, Sendable {
+enum OverviewCaptureError: Error, Equatable, Sendable {
     case noSuchDisplay(UInt32)
     case encodeFailed
 }
@@ -49,8 +40,8 @@ public enum OverviewCaptureError: Error, Equatable, Sendable {
 /// `SCStream`: BGRA, sRGB, no cursor, even dimensions, encoded as JPEG through `CGImageDestination` (macOS writes
 /// neither WebP nor AVIF). The display list is cached for `contentCacheSeconds`; a window to leave out that the cached
 /// list doesn't have yet (a curtain window just made) has it read again at once.
-public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked Sendable {   // cache under `cache`
-    public static let contentCacheSeconds: Double = 2
+final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked Sendable {   // cache under `cache`
+    static let contentCacheSeconds: Double = 2
 
     private struct Cached {
         var content: SCShareableContent
@@ -58,7 +49,7 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
     }
     private let cache = OSAllocatedUnfairLock<Cached?>(uncheckedState: nil)
 
-    public init() {}
+    init() {}
 
     private func shareable(fresh: Bool = false) async throws -> SCShareableContent {
         let now = ProcessInfo.processInfo.systemUptime
@@ -70,11 +61,11 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
         return content
     }
 
-    public func displayIDs(excluding excluded: Set<UInt32>) async throws -> [UInt32] {
+    func displayIDs(excluding excluded: Set<UInt32>) async throws -> [UInt32] {
         try await shareable().displays.map { UInt32($0.displayID) }.filter { !excluded.contains($0) }
     }
 
-    public func capture(displayID: UInt32, maxSide: Int, quality: Double,
+    func capture(displayID: UInt32, maxSide: Int, quality: Double,
                         excludingWindows excludedWindows: Set<CGWindowID>) async throws -> OverviewCapture {
         var content = try await shareable()
         if !excludedWindows.isSubset(of: Set(content.windows.map(\.windowID))) {
@@ -100,7 +91,7 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
     }
 
     /// `width`×`height` scaled to fit `maxSide` (never up), each even and at least 2.
-    public static func scaledSize(width: Int, height: Int, maxSide: Int) -> (width: Int, height: Int) {
+    static func scaledSize(width: Int, height: Int, maxSide: Int) -> (width: Int, height: Int) {
         let longer = max(width, height, 1)
         let scale = min(1, Double(max(maxSide, 2)) / Double(longer))
         func even(_ v: Int) -> Int { max(2, Int((Double(v) * scale).rounded()) & ~1) }
@@ -108,7 +99,7 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
     }
 
     /// `image` as JPEG at `quality` (0…1).
-    public static func jpeg(_ image: CGImage, quality: Double) -> Data? {
+    static func jpeg(_ image: CGImage, quality: Double) -> Data? {
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
             return nil
@@ -133,15 +124,8 @@ public final class ScreenCaptureOverviewCapturer: OverviewCapturing, @unchecked 
 @MainActor
 public final class OverviewThumbnailer {
     /// What happened to one display of a request: its status and, for `.sending`, its chunks.
-    public typealias Deliver = @MainActor (_ seq: UInt16, _ displayID: UInt32, _ status: OverviewStatus,
+    typealias Deliver = @MainActor (_ seq: UInt16, _ displayID: UInt32, _ status: OverviewStatus,
                                            _ chunks: [OverviewThumbChunk]) -> Void
-
-    public struct Counters: Equatable, Sendable {
-        public var roundsRun = 0
-        public var capturesMade = 0
-        public var refusals = 0
-        public var coalesced = 0
-    }
 
     private struct Pending {
         var request: DarkoOverviewRequest
@@ -157,43 +141,35 @@ public final class OverviewThumbnailer {
     private var roundCancelled = false
     /// Bumped by `reset()`: a round of an older generation delivers nothing more.
     private var generation: UInt64 = 0
-    public private(set) var counters = Counters()
 
     /// Context the session supplies for each round: the screen locked now, and the displays never to show.
-    public var isLocked: @MainActor () -> Bool = { false }
-    public var excludedDisplayIDs: @MainActor () -> Set<UInt32> = { [] }
+    var isLocked: @MainActor () -> Bool = { false }
+    var excludedDisplayIDs: @MainActor () -> Set<UInt32> = { [] }
     /// The windows every snapshot leaves out, read at each capture: the Privacy Curtain's (the Host app's
     /// `HostCurtain` sets it), so All Screens shows the screens as the Viewer's picture does, never black.
     public var excludedWindowIDs: @MainActor () -> Set<CGWindowID> = { [] }
 
-    public init(capturer: any OverviewCapturing = ScreenCaptureOverviewCapturer(),
-                screenRecordingAllowed: @escaping @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() }) {
+    init(capturer: any OverviewCapturing, screenRecordingAllowed: @escaping @MainActor () -> Bool) {
         self.capturer = capturer
         self.screenRecordingAllowed = screenRecordingAllowed
     }
 
-    /// A capture round is running.
-    public var isBusy: Bool { running }
-
     /// One `OVERVIEW_REQUEST`. `deliver` gets each display's outcome, in order.
-    public func request(_ request: DarkoOverviewRequest, deliver: @escaping Deliver) {
-        if let i = pending.firstIndex(where: { $0.request.displayID == request.displayID }) {
-            pending.remove(at: i)
-            counters.coalesced += 1
-        }
+    func request(_ request: DarkoOverviewRequest, deliver: @escaping Deliver) {
+        pending.removeAll { $0.request.displayID == request.displayID }
         pending.append(Pending(request: request, deliver: deliver))
         runNextIfIdle()
     }
 
     /// `OVERVIEW_CANCEL`: drops request `seq` (0: every request), pending or in progress.
-    public func cancel(seq: UInt16) {
+    func cancel(seq: UInt16) {
         let all = seq == DarkoOverviewCancel.all
         pending.removeAll { all || $0.request.seq == seq }
         if let runningSeq, all || runningSeq == seq { roundCancelled = true }
     }
 
     /// The session ended: nothing pending, and the round in progress delivers nothing more.
-    public func reset() {
+    func reset() {
         generation &+= 1
         pending.removeAll()
         roundCancelled = true
@@ -205,7 +181,6 @@ public final class OverviewThumbnailer {
         running = true
         runningSeq = next.request.seq
         roundCancelled = false
-        counters.roundsRun += 1
         let generation = generation
         Task { @MainActor [weak self] in
             await self?.run(next, generation: generation)
@@ -220,7 +195,6 @@ public final class OverviewThumbnailer {
         let request = job.request
         func deliver(_ displayID: UInt32, _ status: OverviewStatus, _ chunks: [OverviewThumbChunk] = []) {
             guard generation == self.generation, !roundCancelled else { return }
-            if status != .sending { counters.refusals += 1 }
             job.deliver(request.seq, displayID, status, chunks)
         }
         if isLocked() { return deliver(request.displayID, .locked) }
@@ -253,7 +227,6 @@ public final class OverviewThumbnailer {
                 deliver(displayID, .failed)
                 continue
             }
-            counters.capturesMade += 1
             guard shot.image.count <= Int(OverviewThumbChunk.maxTotalBytes) else {
                 deliver(displayID, .tooLarge)
                 continue

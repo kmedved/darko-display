@@ -1,11 +1,11 @@
 // Adapted from Duo Desktop app/DuoDesktop/AutoUnlock.swift (`AutoUnlockRules`, `AutoUnlockFailures`) at 8249be0.
 // MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §2.2, §2.3): per Host key fingerprint instead of a Mac id; the decision
-// reads darko's `LOCK_STATE` (lock epoch, `canUnlock` and its reason) instead of Duo's "available" message; two more
-// reasons not to send, `.relayPath` (until the relayed path is fixed, `allowOnRelay = false`) and `.pinMismatch` (the
-// password goes only to the exact key it was saved for); one request per lock epoch; `stopAfter` tightened from 2 to
-// 1 and counting only a confirmed `wrongPassword` (a timeout or "not ready" typed nothing, or proves nothing);
-// `unlockWait` 14 s (longer than the Host's own 12 s check, Fable review §2); darko's local keys; pure notice texts.
+// darko-display changes: per Host key fingerprint instead of a Mac id; the decision reads darko's `LOCK_STATE` (lock
+// epoch, `canUnlock` and its reason) instead of Duo's "available" message; two more reasons not to send, `.relayPath`
+// (until the relayed path is fixed, `allowOnRelay = false`) and `.pinMismatch` (the password goes only to the exact key
+// it was saved for); one request per lock epoch; `stopAfter` tightened from 2 to 1 and counting only a confirmed
+// `wrongPassword` (a timeout or "not ready" typed nothing, or proves nothing); `unlockWait` 14 s (longer than the
+// Host's own 12 s check); darko's local keys; pure notice texts.
 import DarkoCore
 import Foundation
 
@@ -20,7 +20,7 @@ public enum AutoUnlockRules {
     /// From `typed` to `unlocked` / `wrongPassword`: longer than the Host's own 12 s check
     /// (`HostUnlockService.checkMarks`), so a slow but correct unlock is never cut short here.
     public static let unlockWait: TimeInterval = 14
-    /// Auto-unlock over a relayed path stays off until the relayed path's fix lands (blueprint §2.1).
+    /// Auto-unlock over a relayed path stays off until the relayed path's fix lands.
     public static let allowOnRelay = false
 
     /// How this session reaches the Host.

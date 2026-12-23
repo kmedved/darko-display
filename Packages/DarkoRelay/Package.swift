@@ -1,13 +1,13 @@
 // swift-tools-version: 6.4
-// DarkoRelay — darko-display's zero-VPN internet path (Milestone 2, Option B) (MIT).
+// DarkoRelay — darko-display's zero-VPN internet path (MIT).
 //
 // - DarkoICE (binary): Pion ICE v4.4.10 as a Go c-archive (Go/DarkoICE, built into Binaries/ by
 //   scripts/build-ice.sh). Its module map names the Clang module `DarkoICEC` and autolinks resolv, Security and
 //   CoreFoundation, so no linker settings are needed here.
 // - DarkoRelay: the signaling client (Server/SignalingWorker), the ICE packet path under Glass Act's QUIC
 //   (`ICEPacketTransport: PacketTransport`), one ICE negotiation (`ICESession`), the Host's relay coordinator
-//   (`RelayHost`, macOS), and the Viewer's path race (`ConnectionPathSelector`), which also tries the nearby links
-//   of DarkoDirect (USB, Direct Wireless) in their place in the order (Milestone 3).
+//   (`RelayHost`, macOS), and the Viewers' path race (`ConnectionPathSelector`), which ranks DarkoDirect's Direct
+//   Wireless links among the saved addresses.
 //
 // The xcframework must exist before package resolution (SwiftPM validates binary targets then), so run
 // `just ice` / `scripts/build-ice.sh --if-needed` first. vendor/glassact links its Rust static library from
@@ -56,6 +56,7 @@ let package = Package(
             name: "DarkoRelayTests",
             dependencies: [
                 "DarkoRelay",
+                .product(name: "DarkoTestSupport", package: "DarkoDirect"),
                 .product(name: "GlassActViewer", package: "glassact"),
                 .product(name: "DarkoSync", package: "DarkoKit"),
                 .product(name: "DarkoDirect", package: "DarkoDirect"),

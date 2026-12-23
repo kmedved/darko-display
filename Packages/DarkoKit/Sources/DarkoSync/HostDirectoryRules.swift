@@ -1,8 +1,8 @@
 // Adapted from Duo Desktop app/DuoDesktop/ComputerSync.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (UI blueprint §13): the rules re-keyed to the Host key fingerprint (`recordName`), so there
-// is no first-join matching by address; removal is a tombstone record with a 30-day garbage-collection window;
-// a pin check that never re-pins a changed key by itself; the merge goes field by field on `HostFieldStamps` (M3
-// review F) rather than taking the newest whole record. No CloudKit here, so the tests run the rules directly.
+// darko-display changes: the rules re-keyed to the Host key fingerprint (`recordName`), so there is no first-join
+// matching by address; removal is a tombstone record with a 30-day garbage-collection window; a pin check that never
+// re-pins a changed key by itself; the merge goes field by field on `HostFieldStamps` rather than taking the newest
+// whole record. No CloudKit here, so the tests run the rules directly.
 import Foundation
 
 /// How a directory entry's key compares with this device's own pin for an address.
@@ -32,31 +32,18 @@ public enum HostDirectoryRules {
     /// The smallest step between two stamps (the JSON date's precision).
     static let tick: TimeInterval = 0.001
 
-    /// `.keepLocal` when the merge isn't the remote copy (send it again), else `.takeRemote`.
-    public static func decide(local: HostRecordV1?, remote: HostRecordV1) -> MergeDecision {
-        guard let local else { return .insertRemote }
-        return merged(local: local, remote: remote).isIdentical(to: remote) ? .takeRemote : .keepLocal
-    }
-
-    /// The record both sides agree on, field by field (M3 review F): each of the name, the prefs, the relay
-    /// overrides, the curtain choice and the address order from the side that changed it last; the addresses as a
-    /// union, less those removed after they were added (or added before the Host's latest removal); removed while a removal is newer than the last re-add on a
-    /// device that held the tombstone (a live copy alone, however new, never brings a Host back). A tie between
-    /// different values goes to the same one on every device. Commutative and idempotent, so devices converge
-    /// whatever order the copies meet in. The result is one of the two when it says the same as it.
+    /// The record both sides agree on, field by field: each of the name, the prefs, the relay overrides, the curtain
+    /// choice and the address order from the side that changed it last; the addresses as a union, less those removed
+    /// after they were added (or added before the Host's latest removal); removed while a removal is newer than the
+    /// last re-add on a device that held the tombstone (a live copy alone, however new, never brings a Host back). A
+    /// tie between different values goes to the same one on every device. Commutative and idempotent, so devices
+    /// converge whatever order the copies meet in. The result is one of the two when it says the same as it.
     public static func merged(local: HostRecordV1?, remote: HostRecordV1) -> HostRecordV1 {
         guard let local, !local.isIdentical(to: remote) else { return remote }
         let m = join(local, remote)
         if m.isIdentical(to: remote) { return remote }
         if m.isIdentical(to: local) { return local }
         return m
-    }
-
-    /// Two directories merged, record by record.
-    public static func merge(_ local: [HostRecordV1], _ remote: [HostRecordV1]) -> [HostRecordV1] {
-        var byName: [String: HostRecordV1] = [:]
-        for r in local + remote { byName[r.recordName] = merged(local: byName[r.recordName], remote: r) }
-        return byName.values.sorted(by: displayOrder)
     }
 
     /// A removal at `time`: addresses, prefs, relay overrides and the curtain choice cleared, `removed` set. The
@@ -136,16 +123,6 @@ public enum HostDirectoryRules {
     /// edit worth keeping.
     public static func isGarbageCollectable(_ r: HostRecordV1, now: Date) -> Bool {
         r.removed && now.timeIntervalSince(r.resolvedStamps.removed ?? r.editedAt) >= tombstoneLifetime
-    }
-
-    /// Splits records into those to keep and the tombstones to delete.
-    public static func garbageCollect(_ records: [HostRecordV1], now: Date)
-        -> (kept: [HostRecordV1], purged: [HostRecordV1]) {
-        var kept: [HostRecordV1] = [], purged: [HostRecordV1] = []
-        for r in records {
-            if isGarbageCollectable(r, now: now) { purged.append(r) } else { kept.append(r) }
-        }
-        return (kept, purged)
     }
 
     // MARK: Merge
@@ -248,17 +225,13 @@ public enum HostDirectoryRules {
         return local == directory ? .matches : .keyChanged(localFP: local, directoryFP: directory)
     }
 
-    /// Each of a record's addresses against the local pins (`localPin(address)` returns the pinned fingerprint).
-    public static func pinChecks(for record: HostRecordV1, localPin: (HostAddress) -> String?)
-        -> [(address: HostAddress, check: PinCheck)] {
-        record.addrs.map { ($0, checkPin(localFingerprint: localPin($0), directoryFingerprint: record.fp)) }
-    }
-
-    /// The addresses whose pins may be seeded into `KnownHosts` without asking: only those with no pin yet. A
-    /// changed key is never among them.
+    /// The addresses whose pins may be seeded into `KnownHosts` without asking: only those with no pin yet
+    /// (`localPin(address)`). A changed key is never among them.
     public static func seedablePins(for record: HostRecordV1, localPin: (HostAddress) -> String?) -> [HostAddress] {
         guard !record.removed else { return [] }
-        return pinChecks(for: record, localPin: localPin).compactMap { $0.check == .newHost ? $0.address : nil }
+        return record.addrs.filter {
+            checkPin(localFingerprint: localPin($0), directoryFingerprint: record.fp) == .newHost
+        }
     }
 
     /// Visible Hosts first by name (case-insensitively), then by record name for a stable order.

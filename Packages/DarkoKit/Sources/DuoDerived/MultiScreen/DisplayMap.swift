@@ -1,14 +1,11 @@
-// Adapted from Duo Desktop app/DuoDesktop/MacScreens.swift (`MacScreen`, `ScreenOverviewLayout`, `RememberedScreen`,
-// `EdgeCrossing`) at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §3.2): pure geometry only, with no GlassActWire or UIKit import (the app
-// maps `WireDisplay` to `ScreenInfo` and decodes thumbnails itself); `ScreenInfo` keeps the display's pixel density;
+// Adapted from Duo Desktop app/DuoDesktop/MacScreens.swift (`MacScreen`, `ScreenOverviewLayout`, `EdgeCrossing`)
+// at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
+// darko-display changes: pure geometry only, with no GlassActWire or UIKit import (the app maps `WireDisplay` to
+// `ScreenInfo` and decodes thumbnails itself); `ScreenInfo` keeps the display's pixel density;
 // `DisplayMapLayout.hitTest` for taps on the All Screens map; `EdgeCrossingResolver.neighbor(of:in:direction:)` for
-// the Mac Viewer's Next/Previous Screen commands; `pixel` kept inside the picture; the remembered screen keyed by
-// Host key fingerprint; no `@MainActor` needed (value types). Edge-crossing rules unchanged: sideways first, 1 pt
-// counts as touching, a gap is a wall.
+// the Mac Viewer's Next/Previous Screen commands; `pixel` kept inside the picture; no `@MainActor` needed (value
+// types). Edge-crossing rules unchanged: sideways first, 1 pt counts as touching, a gap is a wall.
 import CoreGraphics
-import DarkoCore
-import Foundation
 
 /// One of the Mac's screens, from the Host's screen list (`DISPLAY_LIST`). Place and size in global points (the main
 /// screen's top-left is 0,0; others may be negative); a rotated display's frame is already rotated.
@@ -34,8 +31,6 @@ public struct ScreenInfo: Identifiable, Equatable, Hashable, Sendable {
 
     /// The middle of the screen, in global points: where the Host puts the pointer on a switch.
     public var middle: (x: Int32, y: Int32) { (Int32(frame.midX.rounded(.down)), Int32(frame.midY.rounded(.down))) }
-
-    public var pixelsPerPoint: Double { Double(max(1, pixelsPerPoint100)) / 100 }
 }
 
 /// The All Screens map: every screen placed and sized as on the Mac, scaled together to fit the area.
@@ -64,46 +59,6 @@ public enum DisplayMapLayout {
     /// placed rectangles share an edge, the lower id wins, so the answer is stable.
     public static func hitTest(_ point: CGPoint, in placed: [UInt32: CGRect]) -> UInt32? {
         placed.filter { $0.value.contains(point) }.map(\.key).min()
-    }
-}
-
-/// The last screen used on each Mac, kept by name and place rather than by number (macOS can renumber screens after
-/// a restart or replug). If that screen is gone, the main screen.
-public struct RememberedScreen: Codable, Equatable, Sendable {
-    public var name: String
-    public var x: Int
-    public var y: Int
-
-    public init(_ s: ScreenInfo) {
-        name = s.name
-        x = Int(s.frame.minX)
-        y = Int(s.frame.minY)
-    }
-
-    /// `darko.screen.<fp>`, one per Host key fingerprint.
-    public static func storageKey(fingerprint: String) -> String {
-        "darko.screen." + HostFingerprint.canonical(fingerprint)
-    }
-
-    public static func stored(fingerprint: String, in defaults: UserDefaults = .standard) -> RememberedScreen? {
-        defaults.data(forKey: storageKey(fingerprint: fingerprint))
-            .flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
-    }
-
-    public func store(fingerprint: String, in defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(self) {
-            defaults.set(data, forKey: Self.storageKey(fingerprint: fingerprint))
-        }
-    }
-
-    /// The screen to open on: the same name and place; else the same name; else main; else the first.
-    public static func resolve(_ remembered: RememberedScreen?, in screens: [ScreenInfo]) -> ScreenInfo? {
-        if let r = remembered {
-            if let s = screens.first(where: { $0.name == r.name && Int($0.frame.minX) == r.x
-                    && Int($0.frame.minY) == r.y }) { return s }
-            if let s = screens.first(where: { $0.name == r.name }) { return s }
-        }
-        return screens.first(where: \.isMain) ?? screens.first
     }
 }
 

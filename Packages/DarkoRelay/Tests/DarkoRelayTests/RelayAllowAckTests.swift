@@ -2,6 +2,7 @@
 // `waitForAllowAck` tells a revocation that took effect at the relay ("acked") from one still pending (offline,
 // unposted, or unacked within the timeout).
 import DarkoRelay
+import DarkoTestSupport
 import Foundation
 import Testing
 
@@ -9,14 +10,13 @@ import Testing
     static let base = URL(string: "wss://relay.test")!
 
     static func host(in room: FakeRelayRoom, reconnect: SignalingReconnectPolicy = .never) -> RelayHost {
-        RelayHost(configuration: .init(baseURL: base, deviceName: "Test Mac", reconnect: reconnect,
-                                       connector: room.connector),
-                  signer: EphemeralRelaySigner()) { $0.cancel() }
+        RelayHost(baseURL: base, signer: .ephemeral(), deviceName: "Test Mac", reconnect: reconnect,
+                  connector: room.connector) { $0.cancel() }
     }
 
     @Test func publishedAndAckedVersionsTrackTheWorker() async throws {
         let room = FakeRelayRoom()
-        let viewers = [EphemeralRelaySigner(), EphemeralRelaySigner()].map(\.fingerprint)
+        let viewers = [RelaySigner.ephemeral(), RelaySigner.ephemeral()].map(\.fingerprint)
         let relayHost = Self.host(in: room)
         #expect(relayHost.publishedAllowVersion == 0 && relayHost.ackedAllowVersion == 0)
         #expect(await relayHost.waitForAllowAck(minVersion: 1, timeout: .seconds(5)) == false, "offline: at once")
@@ -55,7 +55,7 @@ import Testing
 
     @Test func aDropOrStopEndsTheWaitAsPending() async throws {
         let room = FakeRelayRoom()
-        let viewer = EphemeralRelaySigner().fingerprint
+        let viewer = RelaySigner.ephemeral().fingerprint
         let relayHost = Self.host(in: room)
         relayHost.start(allowedViewers: [viewer])
         #expect(await eventually { relayHost.ackedAllowVersion > 0 })
@@ -79,7 +79,7 @@ import Testing
     @Test func stopResolvesAParkedWaiter() async throws {
         let room = FakeRelayRoom()
         let relayHost = Self.host(in: room)
-        relayHost.start(allowedViewers: [EphemeralRelaySigner().fingerprint])
+        relayHost.start(allowedViewers: [RelaySigner.ephemeral().fingerprint])
         #expect(await eventually { relayHost.ackedAllowVersion > 0 })
         await room.holdAllowAcks()
         relayHost.setAllowedViewers([])

@@ -3,7 +3,7 @@ import DarkoSync
 import Foundation
 import Testing
 
-/// DEC-05 / DEC-06: the directory file's writers take `<file>.lock` for each read-modify-write; its owner (the
+/// the directory file's writers take `<file>.lock` for each read-modify-write; its owner (the
 /// Viewer, or the fleet command line after a handoff) holds `directory.lock`; and a Viewer back from a handoff takes
 /// the file as the command line left it, never its own pre-pause copy.
 @Suite("Fleet directory locks", .serialized)

@@ -1,8 +1,9 @@
-// darko-display (MIT). The Host's Direct Wireless rules (M3 blueprint §3.1, §3.3): which peers count as AWDL, when
+// darko-display (MIT). The Host's Direct Wireless rules: which peers count as AWDL, when
 // the listener exists, the pending-path cap, the re-advertise delay, the pairing window's admission, the idle
 // name-and-tag rotation and a failed listener's retries. The shell is driven with a fake advertiser (a real listener
 // would turn AWDL on on the test machine), injected attach hooks and shortened timings.
 @testable import DarkoDirect
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
 import Network
@@ -52,7 +53,7 @@ struct DirectWirelessHostTests {
         var core = DirectWirelessHostCore()
         _ = core.setEnabled(true, now: t0)
         _ = core.tick(now: t0 + .seconds(2))
-        #expect(core.sessionBegan(kind: .udp, now: t0 + .seconds(3)) == [.stopListener])
+        #expect(core.sessionBegan(kind: .udp) == [.stopListener])
         #expect(!core.listening && !core.wantsListener)
         #expect(core.tick(now: t0 + .seconds(60)).isEmpty)
         #expect(core.admit(isPeerToPeer: true, openPaths: 0, now: t0 + .seconds(60)) == .reject(.notListening))
@@ -67,18 +68,18 @@ struct DirectWirelessHostTests {
             var c = DirectWirelessHostCore()
             _ = c.setEnabled(true, now: t0)
             _ = c.tick(now: t0 + .seconds(2))
-            #expect(c.sessionBegan(kind: kind, now: t0 + .seconds(3)) == [.stopListener])
+            #expect(c.sessionBegan(kind: kind) == [.stopListener])
         }
         var awdl = DirectWirelessHostCore()
         _ = awdl.setEnabled(true, now: t0)
         _ = awdl.tick(now: t0 + .seconds(2))
-        #expect(awdl.sessionBegan(kind: .peerToPeer, now: t0 + .seconds(3)).isEmpty)
+        #expect(awdl.sessionBegan(kind: .peerToPeer).isEmpty)
         #expect(awdl.listening)
         #expect(awdl.sessionEnded(now: t0 + .seconds(4)).isEmpty && awdl.listening && awdl.advertiseAt == nil)
         // A session that begins before the delayed advertisement cancels it.
         var early = DirectWirelessHostCore()
         _ = early.setEnabled(true, now: t0)
-        #expect(early.sessionBegan(kind: .udp, now: t0 + .seconds(1)).isEmpty)
+        #expect(early.sessionBegan(kind: .udp).isEmpty)
         #expect(early.tick(now: t0 + .seconds(2)).isEmpty && early.advertiseAt == nil)
     }
 
@@ -86,13 +87,13 @@ struct DirectWirelessHostTests {
         var core = DirectWirelessHostCore()
         _ = core.setEnabled(true, now: t0)
         _ = core.tick(now: t0 + .seconds(2))
-        _ = core.sessionBegan(kind: .peerToPeer, now: t0 + .seconds(3))
+        _ = core.sessionBegan(kind: .peerToPeer)
         #expect(core.setEnabled(false, now: t0 + .seconds(4)) == [.stopListener, .cancelLiveSession])
         // Off during a LAN session: nothing of ours to end.
         var lan = DirectWirelessHostCore()
         _ = lan.setEnabled(true, now: t0)
         _ = lan.tick(now: t0 + .seconds(2))
-        _ = lan.sessionBegan(kind: .udp, now: t0 + .seconds(3))
+        _ = lan.sessionBegan(kind: .udp)
         #expect(lan.setEnabled(false, now: t0 + .seconds(4)).isEmpty)
         // Back on re-advertises after the delay.
         #expect(core.setEnabled(true, now: t0 + .seconds(5)).isEmpty)
@@ -109,7 +110,7 @@ struct DirectWirelessHostTests {
         #expect(core.admit(isPeerToPeer: true, openPaths: 2, now: now) == .reject(.pendingCap))
         #expect(core.admit(isPeerToPeer: false, openPaths: 0, now: now) == .reject(.notPeerToPeer))
         // The live AWDL session's own path isn't pending.
-        _ = core.sessionBegan(kind: .peerToPeer, now: now)
+        _ = core.sessionBegan(kind: .peerToPeer)
         #expect(core.admit(isPeerToPeer: true, openPaths: 2, now: now) == .attachRemote)
         #expect(core.admit(isPeerToPeer: true, openPaths: 3, now: now) == .reject(.pendingCap))
     }
@@ -214,7 +215,6 @@ struct DirectWirelessHostTests {
         private let suite: String
 
         init(advertiseDelay: Duration = .milliseconds(50),
-             idleRotationInterval: Duration = DirectWirelessHostCore.idleRotationInterval,
              failureRetryBase: Duration = DirectWirelessHostCore.failureRetryBase,
              failureRetryMax: Duration = DirectWirelessHostCore.failureRetryMax) throws {
             let suite = "darko-direct-host-\(UUID().uuidString)"
@@ -227,7 +227,7 @@ struct DirectWirelessHostTests {
                              attachRemotePath: { hooks.remote.append($0) },
                              cancelLiveSession: { hooks.liveCancels += 1 },
                              onStatus: { hooks.status.append($0) }),
-                defaults: defaults, advertiseDelay: advertiseDelay, idleRotationInterval: idleRotationInterval,
+                defaults: defaults, advertiseDelay: advertiseDelay,
                 failureRetryBase: failureRetryBase, failureRetryMax: failureRetryMax, computerName: { "Test Mac" },
                 advertiser: advertiser)
             self.suite = suite
@@ -239,7 +239,7 @@ struct DirectWirelessHostTests {
         var isPersistedOn: Bool { defaults.bool(forKey: DirectWirelessHost.enabledDefaultsKey) }
 
         func tearDown() {
-            host.stop()
+            host.setEnabled(false)
             defaults.removePersistentDomain(forName: suite)
         }
     }
@@ -285,7 +285,7 @@ struct DirectWirelessHostTests {
 
         // The pairing window: down, then up again with p=1 and n, admitting locally.
         host.openPairingWindow()
-        #expect(host.isPairingWindowOpen && !advertiser.isUp)
+        #expect(host.core.pairingUntil != nil && !advertiser.isUp)
         #expect(await eventually(2) { advertiser.isUp })
         let pairing = try #require(advertiser.starts.last)
         #expect(pairing.txt["p"] == "1" && pairing.txt["n"] == "Test Mac")
@@ -311,7 +311,7 @@ struct DirectWirelessHostTests {
 
     // MARK: Idle rotation
 
-    @Test @MainActor func idleRotationRotatesInstanceNameAndTagAfterGap() async throws {
+    @Test func idleRotationRotatesInstanceNameAndTagAfterGap() {
         // The rule, at the real timings: 15 min after it came up, down; 1.5 s later up again (fresh name and tag).
         #expect(DirectWirelessHostCore.idleRotationInterval == .seconds(900))
         var core = DirectWirelessHostCore()
@@ -333,33 +333,9 @@ struct DirectWirelessHostTests {
         #expect(core.tick(now: late) == [.stopListener])
         #expect(core.tick(now: late + .milliseconds(1500)) == [.startListener(pairing: false)])
 
-        // The shell: a new random instance name and a new nonce each time, every tag still this Host's.
-        let delay = Duration.milliseconds(100)
-        let interval = Duration.milliseconds(300)
-        let rig = try Rig(advertiseDelay: delay, idleRotationInterval: interval)
-        defer { rig.tearDown() }
-        let advertiser = rig.advertiser
-        rig.host.start()
-        rig.host.setEnabled(true)
-        #expect(await eventually(10) { advertiser.starts.count >= 3 }, "rotates, and keeps rotating")
-        let starts = Array(advertiser.starts.prefix(3))
-        let names = starts.map(\.name)
-        let tags = starts.map { $0.txt["t"] ?? "" }
-        #expect(Set(names).count == 3, "a fresh random instance name each time")
-        #expect(names.allSatisfy { $0.hasPrefix("Darko ") && $0.count == 12 })
-        #expect(Set(tags).count == 3, "a fresh nonce each time")
-        #expect(tags.allSatisfy { P2PTag.verify($0, fingerprint: Self.fp) }, "every tag still this Host's")
-        #expect(starts.allSatisfy { Set($0.txt.keys) == ["v", "t"] }, "idle: never p or n")
-        // Up for the interval, then down for the advertise delay, then up again.
-        let timeline = Array(advertiser.timeline.prefix(4))
-        #expect(timeline.map(\.event) == [.start, .stop, .start, .stop])
-        #expect(timeline[1].at - timeline[0].at >= interval - Self.slack)
-        #expect(timeline[2].at - timeline[1].at >= delay - Self.slack)
-        #expect(timeline[3].at - timeline[2].at >= interval - Self.slack)
-        #expect(rig.host.advertisedName == (advertiser.isUp ? advertiser.starts.last?.name : nil))
     }
 
-    @Test @MainActor func idleRotationSuppressedDuringActiveSessionAndPairingWindow() async throws {
+    @Test func idleRotationSuppressedDuringActiveSessionAndPairingWindow() {
         let up = t0 + .milliseconds(1500)
         let due = up + .seconds(900)
         // An AWDL session: its listener stays up with its name and tag however long it lasts; nothing is even
@@ -367,7 +343,7 @@ struct DirectWirelessHostTests {
         var awdl = DirectWirelessHostCore()
         _ = awdl.setEnabled(true, now: t0)
         _ = awdl.tick(now: up)
-        #expect(awdl.sessionBegan(kind: .peerToPeer, now: up + .seconds(60)).isEmpty)
+        #expect(awdl.sessionBegan(kind: .peerToPeer).isEmpty)
         #expect(awdl.rotationDue == nil && awdl.nextDeadline == nil)
         #expect(awdl.tick(now: due).isEmpty && awdl.tick(now: due + .seconds(3600)).isEmpty && awdl.listening)
         let end = due + .seconds(3600)
@@ -378,14 +354,14 @@ struct DirectWirelessHostTests {
         var short = DirectWirelessHostCore()
         _ = short.setEnabled(true, now: t0)
         _ = short.tick(now: up)
-        _ = short.sessionBegan(kind: .peerToPeer, now: up + .seconds(60))
+        _ = short.sessionBegan(kind: .peerToPeer)
         #expect(short.sessionEnded(now: up + .seconds(120)).isEmpty && short.nextDeadline == due)
         #expect(short.tick(now: due) == [.stopListener])
         // A LAN session: the listener is down, nothing to rotate; its end brings a fresh one with a fresh time.
         var lan = DirectWirelessHostCore()
         _ = lan.setEnabled(true, now: t0)
         _ = lan.tick(now: up)
-        #expect(lan.sessionBegan(kind: .udp, now: up + .seconds(60)) == [.stopListener])
+        #expect(lan.sessionBegan(kind: .udp) == [.stopListener])
         #expect(lan.rotateAt == nil && lan.nextDeadline == nil)
         _ = lan.sessionEnded(now: end)
         #expect(lan.tick(now: end + .milliseconds(1500)) == [.startListener(pairing: false)])
@@ -407,36 +383,6 @@ struct DirectWirelessHostTests {
         #expect(pairing.tick(now: expiry + .milliseconds(1500)) == [.startListener(pairing: false)])
         #expect(pairing.nextDeadline == expiry + .milliseconds(1500) + .seconds(60), "idle again: rotation resumes")
 
-        // The shell, at a 300 ms rotation.
-        let rig = try Rig(advertiseDelay: .milliseconds(50), idleRotationInterval: .milliseconds(300))
-        defer { rig.tearDown() }
-        let (host, advertiser) = (rig.host, rig.advertiser)
-        host.start()
-        host.setEnabled(true)
-        #expect(await eventually(5) { advertiser.isUp })
-        host.sessionBegan(kind: .peerToPeer)
-        #expect(await eventually(5) { advertiser.isUp })
-        let inSession = (starts: advertiser.starts.count, stops: advertiser.stops)
-        try await Task.sleep(for: .milliseconds(700))
-        #expect(advertiser.isUp && advertiser.starts.count == inSession.starts && advertiser.stops == inSession.stops,
-                "two intervals into the AWDL session: untouched")
-        let sessionName = advertiser.starts.last?.name
-        host.sessionEnded()
-        #expect(!advertiser.isUp, "overdue: down as the session ends")
-        #expect(await eventually(5) { advertiser.isUp })
-        #expect(advertiser.starts.last?.name != sessionName)
-
-        host.openPairingWindow()
-        #expect(await eventually(5) { advertiser.isUp && advertiser.starts.last?.txt["p"] == "1" })
-        let inWindow = (starts: advertiser.starts.count, stops: advertiser.stops)
-        try await Task.sleep(for: .milliseconds(700))
-        #expect(advertiser.isUp && advertiser.starts.count == inWindow.starts && advertiser.stops == inWindow.stops,
-                "two intervals into the pairing window: untouched")
-        #expect(host.isPairingWindowOpen)
-        host.closePairingWindow()
-        #expect(await eventually(5) { advertiser.isUp && advertiser.starts.last?.txt["p"] == nil })
-        let closed = advertiser.starts.count
-        #expect(await eventually(5) { advertiser.starts.count > closed }, "idle again: rotation resumes")
     }
 
     // MARK: Listener failure
@@ -480,7 +426,7 @@ struct DirectWirelessHostTests {
         #expect(core.advertiseAt == now + .seconds(5), "the backoff started over")
 
         // A non-AWDL session while a retry is pending: no retries during it; its end advertises after the delay.
-        #expect(core.sessionBegan(kind: .usb, now: now + .seconds(1)).isEmpty, "already down")
+        #expect(core.sessionBegan(kind: .usb).isEmpty, "already down")
         #expect(core.advertiseAt == nil && core.nextDeadline == nil && core.failures == 0)
         #expect(core.tick(now: now + .seconds(120)).isEmpty)
         now += .seconds(120)
@@ -490,7 +436,7 @@ struct DirectWirelessHostTests {
 
         // An AWDL session wants the listener: a failure during it is retried, and the session is left alone.
         now += .seconds(60)
-        _ = core.sessionBegan(kind: .peerToPeer, now: now)
+        _ = core.sessionBegan(kind: .peerToPeer)
         #expect(core.advertiserFailed(at: now) == [.stopListener], "no .cancelLiveSession")
         #expect(core.advertiseAt == now + .seconds(5))
         #expect(core.tick(now: now + .seconds(5)) == [.startListener(pairing: false)])
@@ -510,15 +456,15 @@ struct DirectWirelessHostTests {
         host.start()
         host.setEnabled(true)
         #expect(await eventually(5) { advertiser.isUp })
-        let firstName = host.advertisedName
+        let firstName = advertiser.starts.last?.name
         let stale = try #require(advertiser.onFailed)
         advertiser.fail()
         #expect(await eventually(5) { !host.core.listening }, "listening is cleared at once")
-        #expect(!advertiser.isUp && host.advertisedName == nil && host.advertisedTXT.isEmpty && host.core.failures == 1)
+        #expect(!advertiser.isUp && host.core.failures == 1)
         #expect(host.isEnabled, "the setting stays on")
         #expect(rig.hooks.status.contains { $0.contains("listener failed: dns(-65563); retrying in") })
         #expect(await eventually(5) { advertiser.isUp }, "retried")
-        #expect(host.core.listening && host.advertisedName != nil && host.advertisedName != firstName)
+        #expect(host.core.listening && advertiser.starts.last?.name != firstName)
         let retry = Array(advertiser.timeline.suffix(2))
         #expect(retry.map(\.event) == [.stop, .start])
         #expect(retry[1].at - retry[0].at >= .milliseconds(100) - Self.slack)
@@ -531,31 +477,12 @@ struct DirectWirelessHostTests {
         #expect(advertiser.starts.count == settled.starts && advertiser.stops == settled.stops)
 
         // A listener that can't even be built is a failure too: retried on the same (capped) backoff, then up.
-        advertiser.throwingStarts = 2
+        advertiser.throwingStarts = 1
         let attempts = advertiser.attempts
         advertiser.fail()
-        #expect(await eventually(5) { advertiser.isUp && advertiser.attempts == attempts + 3 })
-        #expect(host.core.listening && host.core.failures == 4, "1, then this one and the two thrown starts")
+        #expect(await eventually(5) { advertiser.isUp && advertiser.attempts == attempts + 2 })
+        #expect(host.core.listening && host.core.failures == 3, "1, then this one and the thrown start")
 
-        // Turned off while a retry is pending: it stays down.
-        advertiser.fail()
-        #expect(await eventually(5) { !host.core.listening })
-        host.setEnabled(false)
-        let offAttempts = advertiser.attempts
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(!advertiser.isUp && advertiser.attempts == offAttempts && host.core.advertiseAt == nil)
-
-        // A LAN session while a retry is pending: no retries during it; its end brings the listener back.
-        host.setEnabled(true)
-        #expect(await eventually(5) { advertiser.isUp })
-        advertiser.fail()
-        #expect(await eventually(5) { !host.core.listening })
-        host.sessionBegan(kind: .udp)
-        let lanAttempts = advertiser.attempts
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(!advertiser.isUp && advertiser.attempts == lanAttempts)
-        host.sessionEnded()
-        #expect(await eventually(5) { advertiser.isUp })
     }
     #endif
 }

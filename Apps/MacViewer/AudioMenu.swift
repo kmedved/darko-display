@@ -1,6 +1,5 @@
-// Darko Viewer: the Mac's sound (UI blueprint §11) in Settings › Picture and the View menu. On and its source are
-// asked of the Host (`AUDIO_SET`); mute is local only, so unmuting is instant. The View menu's darko-display items
-// live here too: the connection's path, round trip and pauses, and All Screens with Next / Previous Screen.
+// Darko Viewer: the Mac's sound in Settings › Picture, and the View menu's darko-display items. On and its source are
+// asked of the Host (`AUDIO_SET`); mute is local only, so unmuting is instant.
 
 import AppKit
 import DarkoCore
@@ -90,157 +89,97 @@ struct AudioStatus: Equatable {
 
 // MARK: - View menu
 
-/// The View menu's darko-display items (fidelity, sound, the connection, the Privacy Curtain, All Screens): the
-/// target of their actions, which sets their checkmarks and status lines as the menu opens.
-@MainActor
-final class DarkoViewMenu: NSObject, NSMenuItemValidation {
-    let settings: DarkoViewerSettings
-    let live: DarkoLiveConnection
-    let screens: AllScreensPanel
-    let curtain: PrivacyCurtainControl
-    /// What Auto-Unlock has to say for the session in progress (nil: nothing).
-    let autoUnlockNotice: () -> String?
-
-    init(settings: DarkoViewerSettings, live: DarkoLiveConnection, screens: AllScreensPanel,
-         curtain: PrivacyCurtainControl, autoUnlockNotice: @escaping () -> String?) {
-        self.settings = settings
-        self.live = live
-        self.screens = screens
-        self.curtain = curtain
-        self.autoUnlockNotice = autoUnlockNotice
-        super.init()
-    }
-
-    /// Built once, at launch (the View menu's end).
-    func items() -> [NSMenuItem] {
-        [NSMenuItem.separator()] + fidelityItems() + [NSMenuItem.separator()] + audioItems()
-            + [NSMenuItem.separator()] + connectionItems() + [NSMenuItem.separator()] + curtainItems()
-            + [NSMenuItem.separator()] + screenItems()
-    }
-
-    private func audioItems() -> [NSMenuItem] {
-        let play = NSMenuItem(title: "Play Audio", action: #selector(toggleAudio(_:)), keyEquivalent: "")
-        play.target = self
-        let mute = NSMenuItem(title: "Mute Audio", action: #selector(toggleMute(_:)), keyEquivalent: "")
-        mute.target = self
-        let sources = NSMenu(title: "Audio From")
-        for source in AudioRequestSource.allCases {
-            let item = NSMenuItem(title: source.title, action: #selector(chooseAudioSource(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = Int(source.rawValue)
-            item.toolTip = source.explanation
-            sources.addItem(item)
+extension DarkoViewerExtension {
+    /// Built once, at launch (the View menu's end); each item brings itself up to date as the menu opens.
+    func viewMenuItems() -> [NSMenuItem] {
+        let settings = settings, live = live, screens = screens, curtain = curtain
+        let session = settings.session
+        let audioFrom = NSMenuItem(title: "Audio From", action: nil, keyEquivalent: "")
+        audioFrom.submenu = NSMenu(title: "Audio From")
+        audioFrom.submenu?.items = AudioRequestSource.allCases.map { source in
+            ActionMenuItem(source.title, toolTip: source.explanation) {
+                settings.audioSource = source
+            } refresh: { item in
+                item.isOn = settings.audioSource == source
+                return settings.audioEnabled
+            }
         }
-        let from = NSMenuItem(title: "Audio From", action: nil, keyEquivalent: "")
-        from.submenu = sources
-        return [.sectionHeader(title: "Audio"), play, mute, from]
-    }
-
-    // MARK: Connection
-
-    /// Status lines, refreshed as the menu opens (`validateMenuItem`): the path and round trip, the input lease while
-    /// it holds input back, and Auto-Unlock's notice. Hidden while there is nothing to say.
-    private func connectionItems() -> [NSMenuItem] {
-        let path = NSMenuItem(title: "Not Connected", action: #selector(connectionStatus(_:)), keyEquivalent: "")
-        path.target = self
-        path.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: nil)
-        let lease = NSMenuItem(title: "Connection Paused", action: #selector(inputLeaseStatus(_:)), keyEquivalent: "")
-        lease.target = self
-        lease.image = NSImage(systemSymbolName: "pause.circle", accessibilityDescription: nil)
-        let unlock = NSMenuItem(title: "Auto-Unlock", action: #selector(autoUnlockStatus(_:)), keyEquivalent: "")
-        unlock.target = self
-        unlock.image = NSImage(systemSymbolName: "lock", accessibilityDescription: nil)
-        return [.sectionHeader(title: "Connection"), path, lease, unlock]
-    }
-
-    @objc private func connectionStatus(_ sender: NSMenuItem) {}
-    @objc private func inputLeaseStatus(_ sender: NSMenuItem) {}
-    @objc private func autoUnlockStatus(_ sender: NSMenuItem) {}
-
-    // MARK: Screens
-
-    private func screenItems() -> [NSMenuItem] {
-        let all = NSMenuItem(title: "All Screens…", action: #selector(showAllScreens(_:)), keyEquivalent: "")
-        all.target = self
-        let next = NSMenuItem(title: "Next Screen", action: #selector(nextScreen(_:)),
-                              keyEquivalent: String(Character(UnicodeScalar(NSRightArrowFunctionKey)!)))
-        next.keyEquivalentModifierMask = [.control, .option, .command]
-        next.target = self
-        let previous = NSMenuItem(title: "Previous Screen", action: #selector(previousScreen(_:)),
-                                  keyEquivalent: String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!)))
-        previous.keyEquivalentModifierMask = [.control, .option, .command]
-        previous.target = self
-        return [.sectionHeader(title: "Screens"), all, next, previous]
-    }
-
-    @objc private func showAllScreens(_ sender: NSMenuItem) {
-        screens.open()
-    }
-
-    @objc private func nextScreen(_ sender: NSMenuItem) {
-        screens.step(forward: true)
-    }
-
-    @objc private func previousScreen(_ sender: NSMenuItem) {
-        screens.step(forward: false)
-    }
-
-    // MARK: Actions
-
-    @objc private func toggleAudio(_ sender: NSMenuItem) {
-        settings.audioEnabled.toggle()
-    }
-
-    @objc private func toggleMute(_ sender: NSMenuItem) {
-        settings.audioMuted.toggle()
-    }
-
-    @objc private func chooseAudioSource(_ sender: NSMenuItem) {
-        guard let raw = UInt8(exactly: sender.tag), let source = AudioRequestSource(rawValue: raw) else { return }
-        settings.audioSource = source
-    }
-
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        switch item.action {
-        case #selector(chooseFidelity(_:)):
-            validateFidelity(item)
-            return true
-        case #selector(toggleAudio(_:)):
-            item.state = settings.audioEnabled ? .on : .off
-            return true
-        case #selector(toggleMute(_:)):
-            item.state = settings.audioMuted ? .on : .off
-            return settings.audioEnabled
-        case #selector(chooseAudioSource(_:)):
-            item.state = item.tag == Int(settings.audioSource.rawValue) ? .on : .off
-            return settings.audioEnabled
-        case #selector(connectionStatus(_:)):
-            item.title = live.pathText ?? "Not Connected"
-            item.subtitle = live.rttText.map { "Round trip \($0)" }
-            item.image = NSImage(systemSymbolName: live.pathSymbol, accessibilityDescription: nil)
-            return false
-        case #selector(inputLeaseStatus(_:)):
-            let session = settings.session
-            item.isHidden = !session.inputLeasePaused
-            item.title = session.inputLeasePauseReason ?? "Connection Paused"
-            item.subtitle = "Input is held back until the Mac catches up"
-            return false
-        case #selector(autoUnlockStatus(_:)):
-            let notice = autoUnlockNotice()
-            item.isHidden = notice == nil
-            item.title = "Auto-Unlock"
-            item.subtitle = notice
-            return false
-        case #selector(toggleCurtain(_:)), #selector(curtainStatus(_:)):
-            return validateCurtain(item)
-        case #selector(showAllScreens(_:)):
-            return screens.canPick
-        case #selector(nextScreen(_:)):
-            return screens.canPick && screens.neighbor(forward: true) != nil
-        case #selector(previousScreen(_:)):
-            return screens.canPick && screens.neighbor(forward: false) != nil
-        default:
-            return true
+        func step(_ title: String, key: Int, forward: Bool) -> NSMenuItem {
+            ActionMenuItem(title, key: String(Character(UnicodeScalar(key)!)),
+                           modifiers: [.control, .option, .command]) {
+                screens.step(forward: forward)
+            } refresh: { _ in
+                screens.canPick && screens.neighbor(forward: forward) != nil
+            }
         }
+        return [
+            .separator(),
+            .sectionHeader(title: "Picture Fidelity"),
+        ] + FidelityMode.allCases.map { mode in
+            ActionMenuItem(mode.title, toolTip: mode.explanation) {
+                settings.fidelityMode = mode
+            } refresh: { item in
+                item.isOn = settings.fidelityMode == mode
+                return true
+            }
+        } + [
+            .separator(),
+            .sectionHeader(title: "Audio"),
+            ActionMenuItem("Play Audio") {
+                settings.audioEnabled.toggle()
+            } refresh: { item in
+                item.isOn = settings.audioEnabled
+                return true
+            },
+            ActionMenuItem("Mute Audio") {
+                settings.audioMuted.toggle()
+            } refresh: { item in
+                item.isOn = settings.audioMuted
+                return settings.audioEnabled
+            },
+            audioFrom,
+
+            // Status lines, hidden while there is nothing to say.
+            .separator(),
+            .sectionHeader(title: "Connection"),
+            ActionMenuItem("Not Connected", refresh: { item in
+                item.title = live.pathText ?? "Not Connected"
+                item.subtitle = live.rttText.map { "Round trip \($0)" }
+                item.image = NSImage(systemSymbolName: live.pathSymbol, accessibilityDescription: nil)
+                return false
+            }),
+            ActionMenuItem("Connection Paused", symbol: "pause.circle",
+                           subtitle: "Input is held back until the Mac catches up", refresh: { item in
+                item.isHidden = !session.inputLeasePaused
+                item.title = session.inputLeasePauseReason ?? "Connection Paused"
+                return false
+            }),
+            ActionMenuItem("Auto-Unlock", symbol: "lock", refresh: { [weak self] item in
+                item.subtitle = self?.autoUnlock?.notice
+                item.isHidden = item.subtitle == nil
+                return false
+            }),
+
+            .separator(),
+            .sectionHeader(title: "Privacy"),
+            ActionMenuItem("Curtain the Mac’s Screen", toolTip: "Darken the Mac’s own screens while you work on it "
+                + "from here. The picture here stays as it is.") {
+                curtain.set(!curtain.isOn)
+            } refresh: { item in
+                item.isOn = curtain.isOn
+                return curtain.isOffered
+            },
+            ActionMenuItem("", symbol: "eye.slash", refresh: { item in
+                item.title = curtain.statusText ?? ""
+                item.isHidden = curtain.statusText == nil
+                return false
+            }),
+
+            .separator(),
+            .sectionHeader(title: "Screens"),
+            ActionMenuItem("All Screens…") { screens.open() } refresh: { _ in screens.canPick },
+            step("Next Screen", key: NSRightArrowFunctionKey, forward: true),
+            step("Previous Screen", key: NSLeftArrowFunctionKey, forward: false),
+        ]
     }
 }

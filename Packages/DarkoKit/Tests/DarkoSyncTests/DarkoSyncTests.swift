@@ -1,5 +1,5 @@
 import DarkoCore
-import DarkoSync
+@testable import DarkoSync
 import Foundation
 import Testing
 
@@ -29,7 +29,7 @@ struct HostRecordTests {
         #expect(HostRecordV1.recordName(fingerprint: "") == "h-c0ad5c27a9ee612a2437867c9d284ee5")
     }
 
-    @Test func blueprintJSONDecodes() throws {
+    @Test func theDocumentedJSONDecodes() throws {
         let json = """
         { "v": 1, "fp": "\(fpA)", "keyAlg": "p256-spki-sha256",
           "name": "Studio",
@@ -84,9 +84,7 @@ struct HostDirectoryRulesTests {
     @Test func newestEditWins() {
         let old = studio(editedAt: t0, name: "Old")
         let new = studio(editedAt: t0 + 10, name: "New")
-        #expect(HostDirectoryRules.decide(local: old, remote: new) == .takeRemote)
-        #expect(HostDirectoryRules.decide(local: new, remote: old) == .keepLocal)
-        #expect(HostDirectoryRules.decide(local: nil, remote: old) == .insertRemote)
+        #expect(HostDirectoryRules.merged(local: nil, remote: old).name == "Old")
         #expect(HostDirectoryRules.merged(local: new, remote: old).name == "New")
         #expect(HostDirectoryRules.merged(local: old, remote: new).name == "New")
         // A tie between two values goes to the same one on every device, whichever side holds it.
@@ -95,29 +93,20 @@ struct HostDirectoryRulesTests {
         #expect(HostDirectoryRules.merged(local: tie, remote: old).name == "Remote")
     }
 
-    @Test func mergeDirectories() {
-        let a1 = studio(editedAt: t0, name: "A1")
-        let a2 = studio(editedAt: t0 + 5, name: "A2")
-        let b = HostRecordV1(fp: fpB, name: "Basement", editedAt: t0)
-        let merged = HostDirectoryRules.merge([a2, b], [a1])
-        #expect(merged.map(\.name) == ["A2", "Basement"])
-        #expect(HostDirectoryRules.merge([a1], [a2, b]).map(\.name) == ["A2", "Basement"])
-    }
-
     @Test func tombstones() {
         let r = studio()
         let t = HostDirectoryRules.tombstone(r, at: t0 + 60)
         #expect(t.removed && t.addrs.isEmpty && t.prefs == .empty)
         #expect(t.recordName == r.recordName && t.fp == r.fp && t.name == "Studio")
         #expect(t.editedAt == t0 + 60)
-        // A live copy from a device that never saw the removal can't bring it back, however new (M3 review F).
-        #expect(HostDirectoryRules.decide(local: t, remote: studio(editedAt: t0 + 30)) == .keepLocal)
-        #expect(HostDirectoryRules.decide(local: t, remote: studio(editedAt: t0 + 90)) == .keepLocal)
+        // A live copy from a device that never saw the removal can't bring it back, however new.
+        #expect(HostDirectoryRules.merged(local: t, remote: studio(editedAt: t0 + 30)).removed)
+        #expect(HostDirectoryRules.merged(local: t, remote: studio(editedAt: t0 + 90)).removed)
         #expect(HostDirectoryRules.merged(local: studio(editedAt: t0 + 90), remote: t).removed)
         // Adding it back on a device that held the tombstone does.
         let back = HostDirectoryRules.edited(t, to: studio(editedAt: t0 + 90))
-        #expect(back?.removed == false && back?.effectiveStamps.restored == t0 + 90)
-        #expect(HostDirectoryRules.decide(local: t, remote: back!) == .takeRemote)
+        #expect(back?.removed == false && back?.resolvedStamps.restored == t0 + 90)
+        #expect(HostDirectoryRules.merged(local: t, remote: back!) == back)
         #expect(HostDirectoryRules.edited(t, to: studio(editedAt: t0 + 90), restoringRemoved: false) == nil)
     }
 
@@ -128,8 +117,6 @@ struct HostDirectoryRulesTests {
         #expect(!HostDirectoryRules.isGarbageCollectable(t, now: t0 + 29 * day))
         #expect(HostDirectoryRules.isGarbageCollectable(t, now: t0 + 30 * day))
         #expect(!HostDirectoryRules.isGarbageCollectable(live, now: t0 + 1000 * day)) // only tombstones
-        let split = HostDirectoryRules.garbageCollect([t, live], now: t0 + 31 * day)
-        #expect(split.kept == [live] && split.purged == [t])
 
         var snapshot = HostDirectorySnapshot(records: [t, live])
         let early = snapshot.garbageCollect(now: t0 + day)
@@ -148,8 +135,6 @@ struct HostDirectoryRulesTests {
 
         let r = studio()
         let localPins = ["studio.local:4433": fpA, "100.64.1.2:4433": fpB]
-        let checks = HostDirectoryRules.pinChecks(for: r) { localPins[$0.pinKey] }
-        #expect(checks.map(\.check) == [.matches, .keyChanged(localFP: fpB, directoryFP: fpA), .newHost])
         // Only the address with no pin may be seeded; the changed key needs confirmation on this device.
         let seed = HostDirectoryRules.seedablePins(for: r) { localPins[$0.pinKey] }
         #expect(seed.map(\.host) == ["studio.tailnet.ts.net"])
@@ -261,110 +246,56 @@ struct CloudPayloadTests {
 }
 #endif
 
-// MARK: - M2 relay overrides (transport blueprint §3.5)
+// MARK: - Fields added since the first build
 
-/// Today's M1 record shape (a copy of the M1 `CodingKeys` and decoder), to prove an M1 build reads M2 records.
-struct M1HostRecord: Codable, Equatable {
-    var v: Int
-    var fp: String
-    var keyAlg: String
-    var name: String
-    var addrs: [HostAddress]
-    var prefs: HostPrefs
-    var editedAt: Date
-    var removed: Bool
-
-    private enum CodingKeys: String, CodingKey {
-        case v, fp, keyAlg, name, addrs, prefs, editedAt, removed
-    }
-
-    init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        v = try c.decode(Int.self, forKey: .v)
-        fp = try c.decode(String.self, forKey: .fp)
-        keyAlg = try c.decodeIfPresent(String.self, forKey: .keyAlg) ?? HostRecordV1.keyAlgorithm
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        addrs = try c.decodeIfPresent([HostAddress].self, forKey: .addrs) ?? []
-        prefs = try c.decodeIfPresent(HostPrefs.self, forKey: .prefs) ?? .empty
-        editedAt = try c.decode(Date.self, forKey: .editedAt)
-        removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
-    }
-}
-
-@Suite("HostRecordV1 relay (M2)")
-struct HostRecordRelayTests {
-    /// Exactly what an M1 build writes for `studio()`: sorted keys, millisecond dates, no `relay`.
-    static let m1Fixture = #"{"addrs":[{"host":"studio.local","kind":"lan","port":4433},"#
-        + #"{"host":"100.64.1.2","kind":"tailscale","port":4433},"#
-        + #"{"host":"studio.tailnet.ts.net","kind":"magicdns","port":4433}],"#
-        + #""editedAt":"2026-12-03T12:00:00.000Z","fp":"\#(fpA)","keyAlg":"p256-spki-sha256","name":"Studio","#
-        + #""prefs":{"aa":1,"audio":true,"fidelity":0,"source":"display","view":"fit"},"removed":false,"v":1}"#
-
+@Suite("HostRecordV1 relay and curtainOnConnect")
+struct HostRecordAddedFieldTests {
     static let relay = RelayConfig(url: "https://signal.example.net/v1", room: "room-1", enabled: false)
 
-    static var m2Fixture: String {
-        m1Fixture.replacingOccurrences(of: #","removed":false"#, with: #","relay":{"enabled":false,"#
-            + #""room":"room-1","url":"https://signal.example.net/v1"},"removed":false"#)
+    static func with(relay: RelayConfig? = nil, curtain: Bool? = nil) -> HostRecordV1 {
+        var record = studio()
+        record.relay = relay
+        record.curtainOnConnect = curtain
+        return record
     }
 
-    @Test func m1JSONDecodesWithoutRelayAndReencodesByteForByte() throws {
-        let r = try HostRecordV1.decode(json: Data(Self.m1Fixture.utf8))
-        #expect(r.relay == nil)
-        #expect(r == studio())
-        #expect(String(decoding: try r.jsonData(), as: UTF8.self) == Self.m1Fixture)
-        #expect(try studio().jsonData() == Data(Self.m1Fixture.utf8)) // nil relay writes no key
+    /// What a build writes for `studio()`: sorted keys, millisecond dates, each added key only when set. The first is
+    /// an older build's record.
+    static func json(relay: String = "", curtain: String = "") -> String {
+        #"{"addrs":[{"host":"studio.local","kind":"lan","port":4433},"#
+            + #"{"host":"100.64.1.2","kind":"tailscale","port":4433},"#
+            + #"{"host":"studio.tailnet.ts.net","kind":"magicdns","port":4433}],\#(curtain)"#
+            + #""editedAt":"2026-12-03T12:00:00.000Z","fp":"\#(fpA)","keyAlg":"p256-spki-sha256","name":"Studio","#
+            + #""prefs":{"aa":1,"audio":true,"fidelity":0,"source":"display","view":"fit"},\#(relay)"removed":false,"v":1}"#
     }
 
-    @Test func m2JSONRoundTrips() throws {
-        var expected = studio()
-        expected.relay = Self.relay
-        let r = try HostRecordV1.decode(json: Data(Self.m2Fixture.utf8))
-        #expect(r == expected && r.relay == Self.relay)
-        #expect(String(decoding: try r.jsonData(), as: UTF8.self) == Self.m2Fixture)
-        #expect(try HostRecordV1.decode(json: r.jsonData()) == r)
-        // Partial overrides: each nil field stays absent.
-        var partial = studio()
-        partial.relay = RelayConfig(enabled: true)
-        let text = String(decoding: try partial.jsonData(), as: UTF8.self)
-        #expect(text.contains(#""relay":{"enabled":true}"#))
-        #expect(try HostRecordV1.decode(json: Data(text.utf8)).relay == RelayConfig(enabled: true))
-        let empty = try HostRecordV1.decode(json: Data(Self.m1Fixture.replacingOccurrences(
-            of: #""removed":false"#, with: #""relay":{},"removed":false"#).utf8))
-        #expect(empty.relay == RelayConfig())
-        // The initializer takes it too.
-        let made = HostRecordV1(fp: fpA, name: "Studio", editedAt: t0, relay: Self.relay)
-        #expect(made.relay == Self.relay)
+    static let fixtures: [(String, HostRecordV1)] = [
+        (json(), with()),
+        (json(relay: #""relay":{"enabled":false,"room":"room-1","url":"https://signal.example.net/v1"},"#),
+         with(relay: relay)),
+        (json(relay: #""relay":{"enabled":true},"#), with(relay: RelayConfig(enabled: true))),
+        (json(relay: #""relay":{},"#), with(relay: RelayConfig())),
+        (json(curtain: #""curtainOnConnect":true,"#), with(curtain: true)),
+        (json(curtain: #""curtainOnConnect":false,"#), with(curtain: false)),
+    ]
+
+    @Test(arguments: fixtures)
+    func decodesAndReencodesByteForByte(json: String, record: HostRecordV1) throws {
+        #expect(try HostRecordV1.decode(json: Data(json.utf8)) == record)
+        #expect(String(decoding: try record.jsonData(), as: UTF8.self) == json)
     }
 
-    @Test func anM1BuildReadsAnM2Record() throws {
-        let m1 = try HostRecordV1.makeDecoder().decode(M1HostRecord.self, from: Data(Self.m2Fixture.utf8))
-        #expect(m1.fp == fpA && m1.name == "Studio" && m1.addrs.count == 3 && m1.editedAt == t0 && !m1.removed)
-        // An M1 device that edits the record writes it back without `relay`.
-        let rewritten = try HostRecordV1.makeEncoder().encode(m1)
-        #expect(String(decoding: rewritten, as: UTF8.self) == Self.m1Fixture)
-    }
-
-    /// F8: an M1 device that edits an M2 record drops `relay`; the newest edit wins, and nil means the defaults,
-    /// so nothing breaks.
-    @Test func mergeWhenAnM1EditDropsRelay() throws {
-        var mine = studio(editedAt: t0)
-        mine.relay = Self.relay
-        // The M1 device reads it, renames the Host later, and writes it back.
-        var m1 = try HostRecordV1.makeDecoder().decode(M1HostRecord.self, from: mine.jsonData())
-        m1.name = "Renamed"
-        m1.editedAt = t0 + 10
-        let fromM1 = try HostRecordV1.decode(json: HostRecordV1.makeEncoder().encode(m1))
-        #expect(fromM1.relay == nil)
-        #expect(HostDirectoryRules.decide(local: mine, remote: fromM1) == .takeRemote)
-        let merged = HostDirectoryRules.merged(local: mine, remote: fromM1)
-        #expect(merged.name == "Renamed" && merged.relay == nil && merged.addrs == mine.addrs)
-        #expect(HostDirectoryRules.merge([mine], [fromM1]).map(\.relay) == [nil])
-        // An older M1 edit loses to the M2 record, relay and all.
-        m1.editedAt = t0 - 10
-        let stale = try HostRecordV1.decode(json: HostRecordV1.makeEncoder().encode(m1))
-        #expect(HostDirectoryRules.merged(local: mine, remote: stale).relay == Self.relay)
-        // A tombstone drops the overrides with the addresses.
-        #expect(HostDirectoryRules.tombstone(mine, at: t0 + 60).relay == nil)
+    /// An older build that edits the record drops the added fields; the newest edit wins, and nil means the defaults.
+    @Test func mergeTombstoneAndEqualityCarryThem() {
+        let mine = Self.with(relay: Self.relay, curtain: true)
+        #expect(mine != studio()) // a change other devices pick up
+        let newer = HostDirectoryRules.merged(local: mine, remote: studio(editedAt: t0 + 10, name: "Renamed"))
+        #expect(newer.name == "Renamed" && newer.relay == nil && newer.curtainOnConnect == nil)
+        #expect(newer.addrs == mine.addrs)
+        let older = HostDirectoryRules.merged(local: mine, remote: studio(editedAt: t0 - 10, name: "Renamed"))
+        #expect(older.relay == Self.relay && older.curtainOnConnect == true)
+        let removed = HostDirectoryRules.tombstone(mine, at: t0 + 60)
+        #expect(removed.relay == nil && removed.curtainOnConnect == nil)
     }
 
     @Test func fingerprintSpellingIsShared() {

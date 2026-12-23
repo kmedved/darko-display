@@ -19,16 +19,16 @@ public protocol DarkoAudioPlayback: AnyObject, Sendable {
     /// App Lock locked (`true`) or opened: locked, nothing is heard (in front or in Picture in Picture), at once
     /// with no fade.
     func setAppLocked(_ locked: Bool)
-    /// The path became WAN or relayed (`true`), or local again: the jitter target's floor (Carbon B.2).
+    /// The path became WAN or relayed (`true`), or local again: the jitter target's floor.
     func setAway(_ on: Bool)
     /// The panel's refresh period, seconds.
     func setRefresh(_ seconds: Double)
-    /// The stream's frame rate.
-    func setStreamFPS(_ fps: Int)
     /// The link's median round trip, milliseconds (nil: unknown): rule 13's clock-step threshold.
     func rtt(median ms: Int?)
     /// A picture flipped: its Host capture stamps and the Viewer's time at the flip (lip sync).
     func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64)
+    /// Called when the output mutes itself (iOS: headphones taken out), so its owner's mute can say so.
+    @MainActor var onRouteMuted: (() -> Void)? { get set }
     /// One message of the darko stream and when it arrived (Viewer mach µs).
     func receive(_ message: AudioStreamMessage, arrivalUS: UInt64?)
 }

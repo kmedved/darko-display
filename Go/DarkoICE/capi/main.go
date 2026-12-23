@@ -29,19 +29,11 @@ static inline void darko_ice_call_readable(darko_ice_callbacks_t cb) {
 import "C"
 
 import (
-	"runtime"
 	"runtime/cgo"
-	"time"
 	"unsafe"
 
 	"github.com/kmedved/darko-display/Go/DarkoICE/session"
 )
-
-// Version is DarkoICE's own version; darko_ice_version adds pion's and Go's.
-const Version = "1.0.0"
-
-var versionString = C.CString("DarkoICE " + Version + " (pion/ice " + session.PionICEVersion + "; " +
-	runtime.Version() + ")")
 
 func main() {}
 
@@ -70,14 +62,11 @@ func (c *cCallbacks) OnReadable() {
 }
 
 func fillPath(out *C.darko_ice_path_t, path session.Path) {
-	out.route = C.uint32_t(path.Route)
-	out.relay_protocol = C.uint32_t(path.RelayProtocol)
-	out.local_is_ipv6 = 0
-	if path.LocalIsIPv6 {
-		out.local_is_ipv6 = 1
+	out.relayed = 0
+	if path.Relayed {
+		out.relayed = 1
 	}
-	out.rtt_us = C.uint64_t(path.RTT / time.Microsecond)
-	copyCString(out.local_addr[:], path.LocalAddr)
+	out.relay_protocol = C.uint32_t(path.RelayProtocol)
 	copyCString(out.remote_addr[:], path.RemoteAddr)
 }
 
@@ -143,14 +132,10 @@ func darko_ice_new(cfg *C.darko_ice_config_t, cb C.darko_ice_callbacks_t, errBuf
 		return fail("darko_ice_new: cfg is NULL")
 	}
 	s, err := session.New(session.Config{
-		ICEServersJSON:      goString(cfg.ice_servers_json),
-		Role:                uint32(cfg.role),
-		MaxPacket:           int(cfg.max_packet),
-		Flags:               uint32(cfg.flags),
-		CheckInterval:       time.Duration(cfg.check_interval_ms) * time.Millisecond,
-		DisconnectedTimeout: time.Duration(cfg.disconnected_timeout_ms) * time.Millisecond,
-		FailedTimeout:       time.Duration(cfg.failed_timeout_ms) * time.Millisecond,
-		KeepaliveInterval:   time.Duration(cfg.keepalive_ms) * time.Millisecond,
+		ICEServersJSON: goString(cfg.ice_servers_json),
+		Role:           uint32(cfg.role),
+		MaxPacket:      int(cfg.max_packet),
+		Flags:          uint32(cfg.flags),
 	}, &cCallbacks{cb: cb})
 	if err != nil {
 		return fail(err.Error())
@@ -248,15 +233,6 @@ func darko_ice_selected_path(h C.darko_ice_t, out *C.darko_ice_path_t) C.int {
 	return 0
 }
 
-//export darko_ice_restart
-func darko_ice_restart(h C.darko_ice_t, iceServersJSON *C.char) C.int {
-	s := lookup(h)
-	if s == nil || s.Restart(goString(iceServersJSON)) != nil {
-		return -1
-	}
-	return 0
-}
-
 //export darko_ice_close
 func darko_ice_close(h C.darko_ice_t) {
 	s := lookup(h)
@@ -265,9 +241,4 @@ func darko_ice_close(h C.darko_ice_t) {
 	}
 	s.Close() // waits for in-flight callbacks; concurrent closes all wait for completion
 	deleteHandle(h)
-}
-
-//export darko_ice_version
-func darko_ice_version() *C.char {
-	return versionString
 }

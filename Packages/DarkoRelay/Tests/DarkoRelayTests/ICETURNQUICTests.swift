@@ -3,6 +3,7 @@
 // run with the DEBUG-only `insecureTurnTLS`.
 #if DEBUG
 @testable import DarkoRelay
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
 import Testing
@@ -10,10 +11,6 @@ import Testing
 /// A running `turnd`: built once per test run from Go/DarkoICE, one process per test.
 final class TURNServer: @unchecked Sendable {
     struct Info: Decodable {
-        let host: String
-        let udp: Int
-        let tcp: Int
-        let tls: Int
         let ice_servers: [String: String]
     }
 
@@ -109,9 +106,9 @@ struct ICETURNQUICTests {
         defer { turn.stop() }
         let servers = try turn.servers(transport)
         #expect(!servers.isEmpty)
-        var options = ICESession.Options(connectTimeout: .seconds(15), relayOnly: true, includeLoopback: true,
-                                         ipv4Only: true)
-        options.insecureTurnTLS = true
+        var options = ICESession.Options(connectTimeout: .seconds(15),
+                                         agent: .init(relayOnly: true, includeLoopback: true, ipv4Only: true))
+        options.agent.insecureTurnTLS = true
         let h = try RelayQUICHarness(room: FakeRelayRoom(viewerICE: servers, hostICE: servers), options: options)
         defer { h.teardown() }
         #expect(await h.start())
@@ -127,7 +124,7 @@ struct ICETURNQUICTests {
         #expect(host.pathInfo.kind == .ice && host.pathInfo.isRemotePath)
         #expect(host.pathInfo.route == .relayed)
         #expect(host.pathInfo.relayProtocol == expected)
-        #expect(h.attachedPaths.get().first?.selectedPair?.route == .relayed)
+        #expect(h.attachedPaths.get().first?.pathInfo.route == .relayed)
         #expect(RelayPathLabel.text(for: dial.client.pathInfo).hasPrefix("Internet · Relayed ("))
 
         // Datagrams end to end through the relay, both ways, at the 1200-byte ceiling.

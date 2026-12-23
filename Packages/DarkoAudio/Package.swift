@@ -4,9 +4,9 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE). Portions derived from Sill
 // (https://github.com/Saffsanity/sill @16a7d44), Copyright 2026 Noah Saffer (see NOTICE).
 //
-// Independent of vendor/glassact on purpose: no GlassAct import, no Rust link, no unsafeFlags. DarkoCore
-// bridges the two (its DarkoStreamMessage wraps `AudioStreamMessage`; `AudioPacketSink` is implemented
-// over `QUICTransport.sendDarkoStream`).
+// Independent of vendor/glassact on purpose: no GlassAct import, no Rust link, no unsafeFlags. DarkoEngine
+// bridges the two (its AudioStreamSender is the `AudioPacketSink`, over `QUICTransport.sendDarkoStream`). DarkoKit's
+// DarkoCore (MIT, no dependencies) has the byte reader and writer and the stream's TLV framing.
 import PackageDescription
 
 // The same bar as vendor/glassact: Swift 6 language mode, Swift 7-track features, and every warning an
@@ -28,22 +28,26 @@ let package = Package(
     products: [
         .library(name: "DarkoAudioWire", targets: ["DarkoAudioWire"]),
         .library(name: "DarkoAudioCodec", targets: ["DarkoAudioCodec"]),
-        // Pure parts (packetizer, pipeline, test tone) build everywhere; ScreenCaptureKit capture and
-        // the lock monitor are macOS only (`#if os(macOS)`).
+        // Pure parts (packetizer, pipeline) build everywhere; ScreenCaptureKit capture and the lock monitor
+        // are macOS only (`#if os(macOS)`).
         .library(name: "DarkoAudioHost", targets: ["DarkoAudioHost"]),
         .library(name: "DarkoAudioPlayout", targets: ["DarkoAudioPlayout"]),
     ],
+    dependencies: [
+        .package(path: "../DarkoKit"),
+    ],
     targets: [
         // AUDIO_FORMAT / AUDIO_PACKETS on the darko stream: binary, little-endian, strictly bounded.
-        // Foundation only.
-        .target(name: "DarkoAudioWire", swiftSettings: strictLibrary),
+        .target(name: "DarkoAudioWire", dependencies: [.product(name: "DarkoCore", package: "DarkoKit")],
+                swiftSettings: strictLibrary),
         // AAC-ELD through AudioToolbox: the Host's encoder and the Viewer's decoder. Knows nothing of
         // the wire.
         .target(name: "DarkoAudioCodec", swiftSettings: strictLibrary),
         .target(name: "DarkoAudioHost", dependencies: ["DarkoAudioWire", "DarkoAudioCodec"], swiftSettings: strictLibrary),
         .target(name: "DarkoAudioPlayout", dependencies: ["DarkoAudioWire", "DarkoAudioCodec"], swiftSettings: strictLibrary),
         .testTarget(name: "DarkoAudioTests",
-                    dependencies: ["DarkoAudioWire", "DarkoAudioCodec", "DarkoAudioHost", "DarkoAudioPlayout"],
+                    dependencies: ["DarkoAudioWire", "DarkoAudioCodec", "DarkoAudioHost", "DarkoAudioPlayout",
+                                   .product(name: "DarkoCore", package: "DarkoKit")],
                     swiftSettings: strict),
     ],
     swiftLanguageModes: [.v6]

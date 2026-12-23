@@ -2,20 +2,8 @@
 //
 // Derived in part from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/SillHost/LockPolicy.swift
 // (the notification names and the reading of CGSessionCopyCurrentDictionary). Copyright 2026 Noah Saffer.
-// Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE). Modifications Copyright 2026
-// darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - A small main-actor monitor (Sill's LockPolicy is a full multi-witness gate for every stream): locked while
-//   the screen is locked or the session is off the console, unlocked otherwise, with the three states told
-//   apart (`ScreenLockState`: unlocked, locked, off console).
-// - No notification is believed for what it says: any local process may post loginwindow's names, and
-//   `sessionDidMoveOnConsole` (Fast User Switching back) can land on a login window still locked. Each only
-//   makes the monitor read CGSessionCopyCurrentDictionary again, at once and every 100 ms for up to 2 s while
-//   the dictionary has yet to show what the notification claims (it can lag the notification by tens of
-//   milliseconds); only a change of that reading is reported.
-// - The pure reading (`ScreenLockReading`, `ScreenLockState`) builds for every platform; the monitor is macOS
-//   only. Its session dictionary and its clock can be injected (tests).
+// Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE). Modified by darko-display
+// contributors. Modifications Copyright 2026 darko-display contributors, under the same license.
 
 #if os(macOS)
 public import Foundation
@@ -98,11 +86,6 @@ public enum ScreenLockReading {
         return state(onConsole: onConsole, screenIsLocked: screen, hasDictionary: true)
     }
 
-    /// `state(…).isLocked`: locked or off the console.
-    public static func locked(onConsole: Bool?, screenIsLocked: Bool?, hasDictionary: Bool) -> Bool {
-        state(onConsole: onConsole, screenIsLocked: screenIsLocked, hasDictionary: hasDictionary).isLocked
-    }
-
     /// A CFBoolean / NSNumber (the dictionary's) or a Swift Bool (a test's).
     private static func bool(_ value: Any?) -> Bool? {
         if let b = value as? Bool { return b }
@@ -123,14 +106,7 @@ import CoreGraphics
 /// User Switching back (`sessionDidMoveOnConsole`) lands on a login window still locked. The dictionary can
 /// lag a real notification by tens of milliseconds, so a notification whose claim the dictionary does not
 /// show yet starts a bounded recheck (`recheckInterval` × `recheckLimit`: every 100 ms for up to 2 s), over
-/// as soon as it does, at the next notification, or at `stop`. Only a change of the dictionary's reading is
-/// reported.
-///
-///     let lock = ScreenLockMonitor()
-///     lock.onChange = { locked in locked ? pipeline.follow(.none, reason: "the screen is locked", make: make)
-///                                         : pipeline.follow(wantedKey(), make: make) }
-///     lock.onStateChange = { state in curtain.screenLock(state) }
-///     lock.start()
+/// as soon as it does, or at the next notification. Only a change of the dictionary's reading is reported.
 @MainActor
 public final class ScreenLockMonitor: NSObject {
     /// Reads the session dictionary (CGSessionCopyCurrentDictionary; nil: none for this process).
@@ -149,8 +125,6 @@ public final class ScreenLockMonitor: NSObject {
     public private(set) var state: ScreenLockState = .unlocked
     /// Locked or off the console, as last read (`state.isLocked`).
     public var isLocked: Bool { state.isLocked }
-    /// The session owns the console, as last read (`state.isOnConsole`).
-    public var isOnConsole: Bool { state.isOnConsole }
     /// Every change of `isLocked`, on the main actor (`state` already reads the new value).
     public var onChange: ((Bool) -> Void)?
     /// Every change of `state` (locked and off console told apart), on the main actor, after `onChange`.
@@ -198,14 +172,6 @@ public final class ScreenLockMonitor: NSObject {
             center.addObserver(self, selector: #selector(note(_:)), name: Notification.Name(name), object: nil,
                                suspensionBehavior: .deliverImmediately)
         }
-    }
-
-    /// Stops listening, and any recheck. Idempotent.
-    public func stop() {
-        guard started else { return }
-        started = false
-        endRecheck()
-        if listens { DistributedNotificationCenter.default().removeObserver(self) }
     }
 
     /// One of loginwindow's notifications, by name (the observer's, and tests'): the session dictionary is

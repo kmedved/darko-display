@@ -4,12 +4,13 @@
 // Two products, kept apart so an iOS app never links the Host's macOS-only half:
 // - DarkoHostEngine (macOS): DarkoHostSession (3-mode fidelity on the engine queue, Mac audio over the darko
 //   stream, the M2 extras: input freshness lease, Auto-Unlock, All Screens thumbnails on the bulk stream, the
-//   per-window Aa bridge), BitrateCeilingEncoder, AudioStreamSender, AudioSourcePolicy, HostUnlockService,
+//   per-window Aa bridge), AudioStreamSender, AudioSourcePolicy, HostUnlockService,
 //   OverviewThumbnailer, DarkoStreamBulkPacer. Built on the GlassAct product, which is macOS only, so the dependency
 //   is conditional and every source is `#if os(macOS)`. DuoDerived (MIT) brings the unlock typing gate and rate
 //   limiter. Never SillDerived (Apache-2.0): the per-window Aa resizer is the Host app's, behind
 //   `DarkoHostSession.onWindowAaSet`.
-// - DarkoViewerEngine (macOS + iOS): DarkoViewerSession, attached to a ViewerController before `start()`.
+// - DarkoViewerEngine (macOS + iOS): DarkoViewerSession, attached to a ViewerController before `start()`, and the
+//   models both Viewers share: the Mac's screens (MultiScreenModel) and the Privacy Curtain (PrivacyCurtainControl).
 //
 // vendor/glassact links its Rust static library from `.build/rust` (run `scripts/build-rust` there first). Its
 // `unsafeFlags` are accepted because every dependency here is by local path. iOS builds take the library from the
@@ -58,6 +59,7 @@ let package = Package(
             dependencies: [
                 .product(name: "GlassActViewer", package: "glassact"),
                 .product(name: "DarkoCore", package: "DarkoKit"),
+                .product(name: "DuoDerived", package: "DarkoKit"),
                 .product(name: "DarkoAudioWire", package: "DarkoAudio"),
                 .product(name: "DarkoAudioPlayout", package: "DarkoAudio"),
             ],

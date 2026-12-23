@@ -5,6 +5,7 @@ import AppKit
 import DarkoAudioHost
 import DarkoCore
 import DarkoHostEngine
+import DarkoRelay
 
 @MainActor
 func makeHostExtensions() -> [any HostExtension] { [DarkoHostExtension()] }
@@ -13,14 +14,11 @@ func makeHostExtensions() -> [any HostExtension] { [DarkoHostExtension()] }
 /// exits with its code; anything else launches the Host.
 @MainActor
 func handleHostCLI(_ args: [String]) -> Int32? {
-    FleetCLIRunner.fleetArguments(args).map(HostFleetCLI.run)
+    FleetCLI.arguments(args).map(HostFleetCLI.cli.run)
 }
 
-/// darko-display on the Host: the session bridge (`DarkoHostBridge`), per-window Aa's resizer and its crash safety
-/// (`HostWindowAa`), AAC-ELD warmed at launch, the screen lock and wake for the sound, the input lease and per-window
-/// Aa, Auto-Unlock (`HostUnlockService`), the Zero-VPN relay (`HostRelay`), Direct Wireless (`HostDirect`), the Mac's
-/// menu bar on the device (`HostMenuBar`), the Privacy Curtain (`HostCurtain`), what the status menu says about all
-/// of it, and the fleet command line's live half (`HostApprovalsWatcher`, `HostStatusWriter`).
+/// darko-display on the Host: makes its parts at launch, wires them to Glass Act's hooks and to each other, and builds
+/// their status menu.
 @MainActor
 final class DarkoHostExtension: HostExtension {
     /// "Allow Darko Devices to Unlock This Mac" (default on).
@@ -34,7 +32,7 @@ final class DarkoHostExtension: HostExtension {
     private let menuBar = HostMenuBar()
     private let curtain = HostCurtain()
     private var approvalsWatcher: HostApprovalsWatcher?
-    private var statusWriter: HostStatusWriter?
+    private var statusWriter: StatusFileWriter<HostFleetFiles.Status>?
     private var observers: [any NSObjectProtocol] = []
     private var workspaceObservers: [any NSObjectProtocol] = []
 
@@ -85,9 +83,8 @@ final class DarkoHostExtension: HostExtension {
         }
         lockMonitor = monitor
 
-        // The M3 extras. The mirror and the curtain read the lock now (and from the monitor after); Direct Wireless
-        // advertises when its setting is on (the key is loaded by now: `HostController.loadIdentity`).
-        // Live View Only check for Mac Menu Bar (mirrors Auto-Unlock & Curtain): fails closed if controller is gone.
+        // The mirror and the curtain read the lock now (and from the monitor after); Direct Wireless advertises when
+        // its setting is on (the key is loaded by now: `HostController.loadIdentity`).
         darko.isPeerViewOnly = { _ in !peerHasControl() }
         menuBar.start(controls: controller, darko: darko, locked: monitor.isLocked, peerMayUseMenus: peerHasControl,
                       log: log)
@@ -172,9 +169,10 @@ final class DarkoHostExtension: HostExtension {
 
     private func startFleet(_ controller: HostController) {
         let watcher = HostApprovalsWatcher(controller: controller, relay: relay)
-        let writer = HostStatusWriter(controller: controller, relay: relay,
-                                      session: { [weak self] in self?.fleetSession() ?? .idle },
-                                      appliedRevision: { [weak watcher] in watcher?.appliedRevision })
+        let writer = StatusFileWriter<HostFleetFiles.Status>(HostFleetFiles.statusURL) { [weak self, weak controller] in
+            guard let self, let controller else { return nil }
+            return HostFleetFiles.Status(controller: controller, relay: self.relay, session: self.fleetSession())
+        }
         watcher.onApplied = { [weak writer] in writer?.poke() }
         controller.addApprovalsObserver { [weak writer] in writer?.poke() }
         let phaseChanged = controller.onPhase
@@ -184,7 +182,7 @@ final class DarkoHostExtension: HostExtension {
         }
         approvalsWatcher = watcher
         statusWriter = writer
-        writer.start()
+        writer.write(every: 5)
         watcher.start()
     }
 
@@ -209,100 +207,65 @@ final class DarkoHostExtension: HostExtension {
         var items: [NSMenuItem] = [
             .separator(),
             .sectionHeader(title: "Darko Display"),
-            Self.item(status.fidelityTitle, symbol: status.fidelitySymbol, subtitle: status.fidelityDetail),
-            Self.item(status.soundTitle, symbol: status.soundSymbol, subtitle: status.soundDetail),
+            ActionMenuItem(status.fidelityTitle, symbol: status.fidelitySymbol, subtitle: status.fidelityDetail),
+            ActionMenuItem(status.soundTitle, symbol: status.soundSymbol, subtitle: status.soundDetail),
         ]
         if let aa = windowAa?.menuStatus {
-            items.append(Self.item(aa.title, symbol: "textformat.size", subtitle: aa.detail))
+            items.append(ActionMenuItem(aa.title, symbol: "textformat.size", subtitle: aa.detail))
         }
         if let lease = darko.inputLeaseStatus, bridge.inSession, lease.awaitingResync {
-            items.append(Self.item("Input: Paused", symbol: "pause.circle",
-                                   subtitle: "Waiting for the viewer to catch up (generation \(lease.generation))"))
+            items.append(ActionMenuItem("Input: Paused", symbol: "pause.circle", subtitle: "Waiting for the viewer to "
+                + "catch up (generation \(lease.generation))"))
         }
 
         let relayStatus = relay.menuStatus
-        items.append(Self.item(relayStatus.title, symbol: relayStatus.symbol, subtitle: relayStatus.detail))
-        items.append(ActionMenuItem(title: "Use Zero-VPN Relay", isOn: HostRelay.deviceSettingOn) { [relay] in
-            HostRelay.setDeviceSetting(!HostRelay.deviceSettingOn)
+        let relayOn = RelayDefaults.isOnForDevice()
+        items.append(ActionMenuItem(relayStatus.title, symbol: relayStatus.symbol, subtitle: relayStatus.detail))
+        items.append(ActionMenuItem("Use Zero-VPN Relay", isOn: relayOn) { [relay] in
+            UserDefaults.standard.set(!relayOn, forKey: RelayDefaults.relayEnabledKey)
             relay.settingsChanged()
         })
-        items.append(ActionMenuItem(title: "Set Signaling Server URL…") { [relay] in
-            relay.promptForSignalingURL()
-        })
+        items.append(ActionMenuItem("Set Signaling Server URL…") { [relay] in relay.promptForSignalingURL() })
 
         // Direct Wireless (default off): the checkmark, then, while it is on, the 5-minute window for new devices.
         let directOn = direct.isEnabled
-        let directItem = ActionMenuItem(title: "Direct Wireless Connection", isOn: directOn) { [direct] in
-            direct.setEnabled(!directOn)
-        }
-        directItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: nil)
-        directItem.subtitle = direct.menuDetail
-        directItem.toolTip = "Approved devices nearby connect straight to this Mac over Wi-Fi, with no network or "
-            + "router between them. Off by default: while it is on, other connections can stutter."
-        items.append(directItem)
+        items.append(ActionMenuItem(
+            "Direct Wireless Connection", symbol: "dot.radiowaves.left.and.right", subtitle: direct.menuDetail,
+            toolTip: "Approved devices nearby connect straight to this Mac over Wi-Fi, with no network or router "
+                + "between them. Off by default: while it is on, other connections can stutter.",
+            isOn: directOn) { [direct] in direct.setEnabled(!directOn) })
         if directOn, direct.host != nil {
             let pairingOpen = direct.pairingRemaining != nil
-            let pairing = ActionMenuItem(title: direct.pairingTitle, isOn: pairingOpen) { [direct] in
-                if pairingOpen { direct.cancelPairingWindow() } else { direct.startPairingWindow() }
-            }
-            pairing.toolTip = "For 5 minutes, a new device nearby can ask to connect over Direct Wireless; you approve "
-                + "it here as usual. Choose it again to stop early."
-            items.append(pairing)
+            items.append(ActionMenuItem(
+                direct.pairingTitle,
+                toolTip: "For 5 minutes, a new device nearby can ask to connect over Direct Wireless; you approve it "
+                    + "here as usual. Choose it again to stop early.",
+                isOn: pairingOpen) { [direct] in
+                    if pairingOpen { direct.cancelPairingWindow() } else { direct.startPairingWindow() }
+                })
         }
 
         let unlockOn = UserDefaults.standard.bool(forKey: Self.allowUnlockKey)
-        let unlock = ActionMenuItem(title: "Allow Darko Devices to Unlock This Mac", isOn: unlockOn) { [weak darko] in
-            UserDefaults.standard.set(!unlockOn, forKey: DarkoHostExtension.allowUnlockKey)
-            // `LOCK_STATE.canUnlock` follows the setting at the next lock reading.
-            darko?.unlockService?.refresh()
-        }
-        unlock.toolTip = "Lets a Darko device you approved type this Mac’s password at its lock screen. Never for "
-            + "view-only keys or agents."
-        items.append(unlock)
+        items.append(ActionMenuItem(
+            "Allow Darko Devices to Unlock This Mac",
+            toolTip: "Lets a Darko device you approved type this Mac’s password at its lock screen. Never for "
+                + "view-only keys or agents.",
+            isOn: unlockOn) { [weak darko] in
+                UserDefaults.standard.set(!unlockOn, forKey: DarkoHostExtension.allowUnlockKey)
+                // `LOCK_STATE.canUnlock` follows the setting at the next lock reading.
+                darko?.unlockService?.refresh()
+            })
 
         if let windowAa {
-            let stage = ActionMenuItem(title: "Per-Window Aa on a Separate Display", isOn: windowAa.prefersStage) {
-                [weak windowAa] in
-                guard let windowAa else { return }
-                windowAa.prefersStage.toggle()
-            }
-            stage.toolTip = "A shared window sized for the viewer moves to a display of its own, so this Mac’s own "
-                + "windows stay as they are. Off: the window is resized where it is."
-            items.append(stage)
+            items.append(ActionMenuItem(
+                "Per-Window Aa on a Separate Display",
+                toolTip: "A shared window sized for the viewer moves to a display of its own, so this Mac’s own "
+                    + "windows stay as they are. Off: the window is resized where it is.",
+                isOn: windowAa.prefersStage) { [weak windowAa] in windowAa?.prefersStage.toggle() })
         }
 
         items += curtain.menuItems()
         return items
-    }
-
-    /// A line of status: no action, so clicking it does nothing.
-    private static func item(_ title: String, symbol: String, subtitle: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        item.subtitle = subtitle
-        return item
-    }
-}
-
-/// A menu item that runs a closure, optionally with a checkmark.
-@MainActor
-final class ActionMenuItem: NSMenuItem {
-    private let handler: @MainActor () -> Void
-
-    init(title: String, isOn: Bool? = nil, handler: @escaping @MainActor () -> Void) {
-        self.handler = handler
-        super.init(title: title, action: #selector(ActionMenuItem.fire(_:)), keyEquivalent: "")
-        target = self
-        if let isOn { state = isOn ? .on : .off }
-    }
-
-    @available(*, unavailable)
-    required init(coder: NSCoder) {
-        fatalError("ActionMenuItem is made in code")
-    }
-
-    @objc private func fire(_ sender: Any?) {
-        handler()
     }
 }
 

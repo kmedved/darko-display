@@ -3,31 +3,19 @@
 // network: challenge → signed hello (verified with CryptoKit) → ready / welcome + incoming, `allow` versions,
 // `sig` forwarding, `bye` / close → `peer-gone`, and the runtime's "ping" → "pong".
 import CryptoKit
-import DarkoRelay
+@testable import DarkoRelay
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
-import Network
-import Security
 
-/// A value behind a lock, for counters and boxes shared with callback queues.
-final class Locked<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Value
-    init(_ value: Value) { self.value = value }
-    func get() -> Value { lock.withLock { value } }
-    func set(_ newValue: Value) { lock.withLock { value = newValue } }
-    func mutate<R>(_ body: (inout Value) -> R) -> R { lock.withLock { body(&value) } }
-}
-
-/// Polls `condition` (on the caller's actor) until it holds or `seconds` pass.
-func eventually(_ seconds: Double = 10, isolation: isolated (any Actor)? = #isolation,
-                _ condition: () async -> Bool) async -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(20))
+extension RelaySigner {
+    /// A CryptoKit P-256 key in memory.
+    static func ephemeral() -> RelaySigner {
+        let key = P256.Signing.PrivateKey()
+        return try! RelaySigner(publicKeyX963: key.publicKey.x963Representation) {
+            try key.signature(for: $0).derRepresentation
+        }
     }
-    return await condition()
 }
 
 /// FIFO of text frames with a close.
@@ -245,7 +233,7 @@ actor FakeRelayRoom {
         let id = nextID
         let nonce = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
         conns[id] = Conn(socket: server, room: room, nonce: nonce)
-        try? await server.send(SignalingMessage.challenge(nonce: nonce, exp: nowMS() + 30_000).encoded())
+        try? await server.send(SignalingMessage.challenge(nonce: nonce, exp: Date.nowMS + 30_000).encoded())
         Task {
             while let text = try? await server.receive() { await self.onText(id, text) }
             await self.onClose(id)
@@ -359,35 +347,9 @@ actor FakeRelayRoom {
             if survivor == s.viewer { conns[survivor]?.socket.close() }
         }
     }
-
-    private func nowMS() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
-}
-
-/// A Glass Act identity, as the apps make them (PKCS#12, memory-only import).
-func makeIdentity(_ name: String) throws -> (identity: SecIdentity, fingerprint: String) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("darko-relay-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let identity = try QUICIdentity.loadOrCreate(directory: dir, name: name, commonName: "darko-relay-test")
-    return (identity, try QUICIdentity.fingerprint(of: identity))
 }
 
 /// The repository root (…/Packages/DarkoRelay/Tests/DarkoRelayTests/<file> → five components up).
 let repositoryRoot: URL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
-
-/// lo0, as Network.framework reports it: a `LinkCandidate` pins its dial to an `NWInterface`, which has no public
-/// initializer.
-func loopbackInterface() async -> NWInterface? {
-    let monitor = NWPathMonitor(requiredInterfaceType: .loopback)
-    let pending = Locked<CheckedContinuation<NWInterface?, Never>?>(nil)
-    return await withCheckedContinuation { continuation in
-        pending.set(continuation)
-        monitor.pathUpdateHandler = { path in
-            guard let continuation = pending.mutate({ c in defer { c = nil }; return c }) else { return }
-            monitor.cancel()
-            continuation.resume(returning: path.availableInterfaces.first { $0.type == .loopback })
-        }
-        monitor.start(queue: DispatchQueue(label: "test.loopback.monitor"))
-    }
-}

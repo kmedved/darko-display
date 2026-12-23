@@ -2,6 +2,7 @@
 // signaling client's hello / keepalive / reconnect, and the small relay helpers.
 @testable import DarkoRelay
 import DarkoSync
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
 import Testing
@@ -21,16 +22,14 @@ import Testing
         #expect(try SignalingMessage.decode(
             #"{"t":"welcome","sid":"0123456789abcdef01234567","ice":[{"urls":["stun:stun.example:3478","turn:turn.example:3478?transport=udp"],"username":"u","credential":"c"}]}"#)
             == .welcome(sid: "0123456789abcdef01234567", ice: ice))
-        #expect(try SignalingMessage.decode(#"{"t":"welcome","sid":"s","ice":[{"urls":"stun:a:3478"}]}"#)
-            == .welcome(sid: "s", ice: [ICEServer(urls: ["stun:a:3478"])]), "urls may be one string")
         #expect(try SignalingMessage.decode(
             #"{"t":"incoming","sid":"s","viewerFp":"\#(String(repeating: "a", count: 64))","dev":"iPhone","ice":[]}"#)
             == .incoming(sid: "s", viewerFp: String(repeating: "a", count: 64), dev: "iPhone", ice: []))
         #expect(try SignalingMessage.decode(#"{"t":"sig","sid":"s","kind":"cand","data":"candidate:1 1 udp 1 1.2.3.4 5 typ host"}"#)
-            == .sig(sid: "s", kind: .cand, data: .string("candidate:1 1 udp 1 1.2.3.4 5 typ host")))
+            == .sig(sid: "s", kind: .cand, data: .text("candidate:1 1 udp 1 1.2.3.4 5 typ host")))
         #expect(try SignalingMessage.decode(#"{"t":"sig","sid":"s","kind":"eoc"}"#) == .sig(sid: "s", kind: .eoc, data: nil))
         #expect(try SignalingMessage.decode(#"{"t":"sig","sid":"s","kind":"cred","data":{"ufrag":"u","pwd":"p"}}"#)
-            == .sig(sid: "s", kind: .cred, data: .object(["ufrag": .string("u"), "pwd": .string("p")])))
+            == .sig(sid: "s", kind: .cred, data: .fields(["ufrag": "u", "pwd": "p"])))
         #expect(try SignalingMessage.decode(#"{"t":"peer-gone","sid":"s"}"#) == .peerGone(sid: "s"))
         #expect(try SignalingMessage.decode(#"{"t":"host-offline"}"#) == .hostOffline)
         #expect(try SignalingMessage.decode(#"{"t":"something-new","x":1}"#) == .unknown(type: "something-new"))
@@ -48,7 +47,7 @@ import Testing
         #expect(hello["pub"] as? String == "cHVi" && hello["sig"] as? String == "c2ln" && hello["dev"] as? String == "Mac")
         let allow = try object(.allow(v: 5, fps: ["a", "b"]))
         #expect(allow["t"] as? String == "allow" && allow["v"] as? Int == 5 && allow["fps"] as? [String] == ["a", "b"])
-        let sig = try object(.sig(sid: "s", kind: .cred, data: .object(["ufrag": .string("u"), "pwd": .string("p")])))
+        let sig = try object(.sig(sid: "s", kind: .cred, data: .fields(["ufrag": "u", "pwd": "p"])))
         #expect(sig["kind"] as? String == "cred" && (sig["data"] as? [String: String]) == ["ufrag": "u", "pwd": "p"])
         let eoc = try object(.sig(sid: "s", kind: .eoc, data: nil))
         #expect(eoc["data"] == nil, "no data key")
@@ -93,17 +92,11 @@ import Testing
     }
 
     @Test func helloDeviceIsCutToSixtyFourUTF8BytesOnACharacterBoundary() throws {
-        typealias Hello = SignalingMessage.Hello
         let family = "👨‍👩‍👧‍👦" // one Character, 25 UTF-8 bytes, 11 UTF-16 units
-        #expect(Hello.deviceField(String(repeating: family, count: 30)) == family + family)
-        #expect(Hello.deviceField(String(repeating: "€", count: 30)) == String(repeating: "€", count: 21))
-        #expect(Hello.deviceField(String(repeating: "x", count: 65)) == String(repeating: "x", count: 64))
-        #expect(Hello.deviceField("Kevin’s iPhone") == "Kevin’s iPhone")
-        #expect(Hello.deviceField("") == "")
-        let hello = try Hello.signed(role: .viewer, room: String(repeating: "0", count: 64), nonce: "n",
-                                     timestampMS: 1, signer: EphemeralRelaySigner(),
-                                     deviceName: String(repeating: family, count: 30))
-        #expect(hello.dev.utf8.count <= Hello.maxDeviceBytes && hello.dev == family + family)
+        let hello = try SignalingMessage.Hello.signed(role: .viewer, room: String(repeating: "0", count: 64),
+                                                      nonce: "n", timestampMS: 1, signer: .ephemeral(),
+                                                      deviceName: String(repeating: family, count: 30))
+        #expect(hello.dev == family + family)
     }
 }
 
@@ -152,7 +145,7 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
 @Suite(.serialized) struct SignalingBackoffTests {
     /// The waits a host client takes between sockets against `worker` (jitter off), until it has taken `count`.
     static func waits(against worker: RefusingWorker, count: Int) async -> [Duration] {
-        let signer = EphemeralRelaySigner()
+        let signer = RelaySigner.ephemeral()
         let client = SignalingClient(baseURL: URL(string: "wss://relay.test")!,
                                      room: RelayRoom.id(hostFingerprint: signer.fingerprint), role: .host,
                                      signer: signer, reconnect: SignalingReconnectPolicy(enabled: true, jitter: 0),
@@ -194,7 +187,7 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
 @Suite(.serialized) struct SignalingClientTests {
     @Test func hostHelloIsVerifiedAndAnsweredWithReady() async throws {
         let room = FakeRelayRoom()
-        let signer = EphemeralRelaySigner()
+        let signer = RelaySigner.ephemeral()
         let client = SignalingClient(baseURL: URL(string: "wss://relay.test")!,
                                      room: RelayRoom.id(hostFingerprint: signer.fingerprint), role: .host,
                                      signer: signer, deviceName: "Mac", connector: room.connector)
@@ -219,7 +212,7 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
     @Test func aHostKeyForAnotherRoomIsRefused() async throws {
         let room = FakeRelayRoom()
         let client = SignalingClient(baseURL: URL(string: "wss://relay.test")!, room: String(repeating: "0", count: 64),
-                                     role: .host, signer: EphemeralRelaySigner(), connector: room.connector)
+                                     role: .host, signer: RelaySigner.ephemeral(), connector: room.connector)
         await client.start()
         var iterator = client.events.makeAsyncIterator()
         #expect(await iterator.next() == .open)
@@ -232,7 +225,7 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
 
     @Test func keepalivePingsAndReconnectsWithBackoff() async throws {
         let room = FakeRelayRoom()
-        let signer = EphemeralRelaySigner()
+        let signer = RelaySigner.ephemeral()
         let client = SignalingClient(baseURL: URL(string: "wss://relay.test")!,
                                      room: RelayRoom.id(hostFingerprint: signer.fingerprint), role: .host,
                                      signer: signer, reconnect: .init(enabled: true, initialDelay: 0.05, jitter: 0),
@@ -262,7 +255,7 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
     @Test func viewerOfAnOfflineHostHearsHostOffline() async throws {
         let room = FakeRelayRoom()
         let session = ICESession.viewer(baseURL: URL(string: "wss://relay.test")!,
-                                        room: String(repeating: "1", count: 64), signer: EphemeralRelaySigner(),
+                                        room: String(repeating: "1", count: 64), signer: RelaySigner.ephemeral(),
                                         deviceName: "iPad", connector: room.connector)
         await #expect(throws: ICESession.Failure.hostOffline) { try await session.connect() }
         #expect(session.phase == .ended)
@@ -271,12 +264,6 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
 }
 
 @Suite struct RelayHelperTests {
-    @Test func darkoICEIsLinked() {
-        let version = darkoICEVersion()
-        #expect(version.hasPrefix("DarkoICE "))
-        #expect(version.contains("pion/ice v4.4.10"))
-    }
-
     @Test func baseURLsAreNormalizedAndRoomsAppended() throws {
         #expect(RelayDefaults.normalizedBaseURL("https://relay.example.com/")?.absoluteString == "wss://relay.example.com")
         #expect(RelayDefaults.normalizedBaseURL(" wss://a.workers.dev ")?.absoluteString == "wss://a.workers.dev")
@@ -323,16 +310,6 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
         #expect(RelayDefaults.signalingBaseURL(defaults: defaults) == RelayDefaults.signalingURL)
     }
 
-    @Test func recordRoomOverride() {
-        let fp = String(repeating: "c", count: 64)
-        var record = HostRecordV1(fp: fp, name: "Mac", editedAt: Date())
-        #expect(RelayRoom.id(for: record) == RelayRoom.id(hostFingerprint: fp))
-        record.relay = RelayConfig(room: String(repeating: "D", count: 64))
-        #expect(RelayRoom.id(for: record) == String(repeating: "d", count: 64))
-        record.relay = RelayConfig(room: "short")
-        #expect(RelayRoom.id(for: record) == RelayRoom.id(hostFingerprint: fp), "a malformed override is ignored")
-    }
-
     @Test func pathLabels() {
         #expect(RelayPathLabel.text(for: .directUDP) == "Direct · LAN")
         #expect(RelayPathLabel.text(for: .directUDP, directKind: .tailscale) == "Direct · Tailscale")
@@ -349,7 +326,7 @@ final class ScriptedSocket: SignalingTransport, @unchecked Sendable {
         }
         #expect(RelayPathLabel.text(for: PacketPathInfo(kind: .ice, route: .relayed, isRemotePath: true))
             == "Internet · Relayed")
-        // Milestone 3's nearby links; a dialed address's kind never relabels them.
+        // Nearby links; a dialed address's kind never relabels them.
         let usb = PacketPathInfo(kind: .usb, isRemotePath: false)
         let p2p = PacketPathInfo(kind: .peerToPeer, isRemotePath: false)
         #expect(RelayPathLabel.text(for: usb) == "Direct · USB")

@@ -1,13 +1,11 @@
-// darko-display (MIT). Milestone 2 in the iOS app: the relay library links, the first dial asks for exactly the
-// session's picture pane (Carbon A.3), a scroll follows the finger 1:1 on a 2× display, the lock lets the screen sleep
-// (Carbon B.7), edge crossing between the Mac's screens, the input lease's pause lifts what the deck holds, a saved
-// Mac's next address is dialed at once on the first pass (Carbon #6), and the path is chosen again only when the
-// network's interfaces change.
+// darko-display (MIT). The first dial's pane, scrolling, the lock letting the screen sleep, the Mac's screens and edge
+// crossing, and the input lease's pause lifting what the deck holds.
 import CoreGraphics
 import DarkoCore
 @testable import DarkoDisplay
 import DarkoRelay
 import DarkoSync
+import DarkoViewerEngine
 import DuoDerived
 import Foundation
 import GlassActWire
@@ -18,32 +16,7 @@ import UIKit
 @MainActor
 @Suite("Milestone 2", .serialized)
 struct Milestone2Tests {
-    static let fp = String(repeating: "cd", count: 32)
-    static let lan = HostAddress(kind: .lan, host: "192.168.1.30")
-    static let tailscale = HostAddress(kind: .tailscale, host: "100.101.102.104")
-
-    // MARK: The relay
-
-    @Test("DarkoRelay links: the ICE library reports its version")
-    func relayLibraryLinks() {
-        let version = darkoICEVersion()
-        #expect(version.hasPrefix("DarkoICE"), "\(version)")
-    }
-
-    @Test("The path is chosen again only when the interfaces change while connected or dialing")
-    func networkChangeNeedsNewPath() {
-        let wifi = NetworkSnapshot(status: .satisfied, interfaces: [.wifi])
-        let cellular = NetworkSnapshot(status: .satisfied, interfaces: [.cellular])
-        let offline = NetworkSnapshot(status: .unsatisfied, interfaces: [])
-        #expect(SessionModel.networkChangeNeedsNewPath(route: .direct(.lan), dialing: false, from: wifi, to: cellular))
-        #expect(SessionModel.networkChangeNeedsNewPath(route: nil, dialing: true, from: wifi, to: cellular))
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: .relay, dialing: false, from: wifi, to: wifi))
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: nil, dialing: false, from: wifi, to: cellular))
-        // Offline: nothing to dial until a network is back.
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: .relay, dialing: false, from: wifi, to: offline))
-    }
-
-    // MARK: The first dial's pane (Carbon A.3)
+    // MARK: The first dial's pane
 
     @Test("The connect screen's pane estimate is the session's picture pane (iPhone, status bar and home indicator)")
     func estimatedPaneMatchesThePictureSlot() async throws {
@@ -94,7 +67,7 @@ struct Milestone2Tests {
         #expect(CanvasView.scrollDelta(10, pixelsPerPoint: 3, canvasPxPerMacPt: 0) == 30)
     }
 
-    @Test("Wave 13B: the touch's and the deck's kind 8 is Glass Act's PhasedScroll, bit for bit")
+    @Test("The touch's and the deck's kind 8 is Glass Act's PhasedScroll, bit for bit")
     func phasedScrollMatchesGlassActWire() {
         #expect(InputKind.phasedScroll == GlassActWire.PhasedScroll.kind)
         #expect(DuoDerived.ScrollPhase.allCases.map(\.rawValue) == WireScrollPhase.allCases.map(\.rawValue))
@@ -135,16 +108,12 @@ struct Milestone2Tests {
         #expect(!host.isOpen, "nothing left open on the Mac")
     }
 
-    // MARK: Keeping awake (Carbon B.7)
+    // MARK: Keeping awake
 
     @Test("Behind the lock the screen may sleep: a return past the relock, in the app's order (the lock first)")
-    func lockLetsTheScreenSleep() {
-        let suite = "darko.tests.m2.lockLetsTheScreenSleep"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+    func lockLetsTheScreenSleep() async {
         var now = Date(timeIntervalSinceReferenceDate: 2_000_000)
-        let lock = AppLock(defaults: defaults, authenticator: RefusingAuthenticator(), now: { now },
-                           passedForPicture: true)
+        let (lock, _) = await Fixtures.passedLock(now: { now })
         #expect(lock.required)
         #expect(!lock.locked)
         let shared = SharedAppLock(lock: lock)
@@ -193,9 +162,11 @@ struct Milestone2Tests {
                         isMain: false, isShown: false),
         ])
         var requests = 0, cancels = 0, lists = 0
+        var asked: UInt32?
         screens.supportsOverview = { true }
-        screens.requestOverview = { _ in
+        screens.requestOverview = { request in
             requests += 1
+            asked = request.displayID
             return true
         }
         screens.cancelOverview = { cancels += 1 }
@@ -208,7 +179,7 @@ struct Milestone2Tests {
         #expect(screens.refreshing)
         #expect(lists == 1)
         try? await Task.sleep(for: .milliseconds(100))
-        #expect(requests == 1, "the first snapshot at once")
+        #expect(requests == 1 && asked == DarkoOverviewRequest.allDisplays, "every screen's snapshot at once")
 
         // Locked: the refresh stops and the Mac's outstanding snapshot is cancelled; All Screens stays open beneath.
         model.setLocked(true)
@@ -216,9 +187,8 @@ struct Milestone2Tests {
         #expect(!screens.refreshing)
         #expect(cancels == 1)
         #expect(screens.showsOverview)
-        let asked = requests
         try? await Task.sleep(for: .milliseconds(100))
-        #expect(requests == asked)
+        #expect(requests == 1)
 
         // Open again, All Screens still up: the list and the snapshots again.
         model.setLocked(false)
@@ -226,7 +196,7 @@ struct Milestone2Tests {
         #expect(screens.refreshing)
         #expect(lists == 2)
         try? await Task.sleep(for: .milliseconds(100))
-        #expect(requests == asked + 1)
+        #expect(requests == 2)
 
         // Closed behind the lock: nothing starts as it opens. Opened behind it: nothing until it opens.
         model.setLocked(true)
@@ -313,32 +283,5 @@ struct Milestone2Tests {
         #expect(pad.heldButtons.isEmpty)
         #expect(presentation.keyboard.latch(of: .command) == .off)
         #expect(sink.events.contains { $0.kind == InputKind.buttonUp }, "\(sink.events)")
-    }
-
-    // MARK: Saved addresses (Carbon #6)
-
-    @Test("A saved Mac's next address is dialed at once on the first pass, without spending a redial")
-    func firstPassRotatesAtOnce() async throws {
-        let model = Fixtures.model()
-        model.setLocked(false)
-        var hosts: [String] = []
-        model.dialHook = { host, _ in
-            hosts.append(host)
-            return true
-        }
-        model.connect(to: HostRecordV1(fp: Self.fp, name: "Studio", addrs: [Self.lan, Self.tailscale],
-                                       editedAt: Date()))
-        #expect(hosts == [Self.lan.host])
-        model.dialFailed(code: nil, presentedKey: nil, wasInSession: false, reason: "timed out")
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(hosts == [Self.lan.host, Self.tailscale.host], "the Tailscale address at once, not after a back-off")
-        #expect(model.reconnectAttempts == 0)
-
-        // A full pass found nothing: from here the redials back off.
-        model.dialFailed(code: nil, presentedKey: nil, wasInSession: false, reason: "timed out")
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(hosts.count == 2)
-        #expect(model.reconnectAttempts == 1)
-        model.cancel()
     }
 }

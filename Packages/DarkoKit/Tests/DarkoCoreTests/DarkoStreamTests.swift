@@ -111,7 +111,7 @@ struct DarkoStreamTests {
                 for f in deframer.drain() {
                     frames.append(f)
                     if f.type == DarkoStreamType.overviewThumb.rawValue, let c = OverviewThumbChunk.decode(body: f.body),
-                       let t = assembler.receive(c, now: 0) {
+                       let t = assembler.receive(c) {
                         whole.append(t)
                     }
                 }
@@ -172,7 +172,10 @@ struct DarkoStreamTests {
                                                         app: "Pages", bundleID: "com.apple.iWork.Pages",
                                                         items: items))
         #expect(big.flags.contains(.truncatedByBytes))
-        let tlv = try #require(big.encodeTLV())
+        guard case let .bulk(tlv)? = big.route() else {
+            Issue.record("a 60 KiB tree goes bulk")
+            return
+        }
         #expect(tlv.first == 0x20 && tlv.count > 60_000)
         let thumb = Self.chunks(Self.image(9_000))
         var stream = Data()
@@ -224,110 +227,41 @@ struct DarkoStreamTests {
     @Test func resetMidThumbnailDiscardsIt() {
         var a = OverviewThumbAssembler()
         let c = Self.chunks(Self.image(20_000))
-        #expect(a.receive(c[0], now: 0) == nil)
-        #expect(a.receive(c[1], now: 0.1) == nil)
+        #expect(a.receive(c[0]) == nil)
+        #expect(a.receive(c[1]) == nil)
         a.reset()
-        #expect(a.pendingKeys.isEmpty && a.currentSeq == nil)
-        #expect(a.drops.last?.reason == .reset)
-        #expect(a.receive(c[2], now: 0.2) == nil) // its start is gone
+        #expect(a.dropCount == 1)
+        #expect(a.receive(c[2]) == nil && a.dropCount == 1) // its start is gone
         // The whole thumbnail sent again after the reset arrives.
-        var last: OverviewThumbAssembler.Thumbnail?
-        for chunk in c { last = a.receive(chunk, now: 1) }
-        #expect(last?.image.count == 20_000)
+        #expect(c.compactMap { a.receive($0) }.map(\.image) == [Self.image(20_000)])
+        a.reset()
+        #expect(a.dropCount == 1) // nothing in progress
     }
 
-    @Test func newerSeqSupersedesAndOlderIsIgnored() {
-        var a = OverviewThumbAssembler()
-        let old = Self.chunks(Self.image(20_000, seed: 1), seq: 7)
-        let new = Self.chunks(Self.image(9_000, seed: 2), seq: 8)
-        _ = a.receive(old[0], now: 0)
-        _ = a.receive(new[0], now: 0.1)
-        #expect(a.drops.map(\.reason) == [.superseded])
-        #expect(a.pendingKeys == [OverviewThumbAssembler.Key(seq: 8, displayID: 2)])
-        #expect(a.receive(old[1], now: 0.2) == nil) // stale: ignored, doesn't disturb the new one
-        #expect(a.receive(new[1], now: 0.3)?.image == Self.image(9_000, seed: 2))
-        // Serial order wraps: 0 is newer than 0xFFFF.
-        #expect(OverviewThumbAssembler.isNewer(0, than: 0xFFFF))
-        #expect(!OverviewThumbAssembler.isNewer(0xFFFF, than: 0))
-        #expect(!OverviewThumbAssembler.isNewer(5, than: 5))
-        var w = OverviewThumbAssembler()
-        let before = Self.chunks(Self.image(9_000), seq: 0xFFFF)
-        let after = Self.chunks(Self.image(100), seq: 0)
-        _ = w.receive(before[0], now: 0)
-        #expect(w.receive(after[0], now: 0)?.image.count == 100)
-        #expect(w.drops.map(\.reason) == [.superseded])
-    }
-
-    @Test func idleForFiveSecondsTimesOut() {
-        var a = OverviewThumbAssembler()
-        let c = Self.chunks(Self.image(20_000))
-        _ = a.receive(c[0], now: 10)
-        _ = a.receive(c[1], now: 14.5) // 4.5 s idle: still fine
-        #expect(a.expire(now: 19.25).isEmpty)
-        #expect(a.expire(now: 19.5) == [OverviewThumbAssembler.Key(seq: 1, displayID: 2)]) // 5 s since the last chunk
-        #expect(a.drops.last?.reason == .timedOut)
-        #expect(a.receive(c[2], now: 20) == nil)
-        // A late chunk itself triggers the expiry.
-        var b = OverviewThumbAssembler()
-        _ = b.receive(c[0], now: 0)
-        _ = b.receive(c[1], now: 0.25)
-        #expect(b.receive(c[2], now: 5.25) == nil)
-        #expect(b.drops.map(\.reason) == [.timedOut])
-        #expect(OverviewThumbAssembler.timeout == 5)
-    }
-
-    @Test func outOfOrderOrMismatchedChunksDropTheThumbnail() throws {
-        let c = Self.chunks(Self.image(20_000))
-        var skip = OverviewThumbAssembler()
-        _ = skip.receive(c[0], now: 0)
-        #expect(skip.receive(c[2], now: 0) == nil)
-        #expect(skip.drops.map(\.reason) == [.outOfOrder] && skip.pendingKeys.isEmpty)
-
-        var mismatch = OverviewThumbAssembler()
-        _ = mismatch.receive(c[0], now: 0)
-        var other = c[1]
-        other.capturedAtUS += 1 // a different capture
-        #expect(mismatch.receive(other, now: 0) == nil)
-        #expect(mismatch.drops.map(\.reason) == [.mismatched])
-
-        // A restart at index 0 replaces the partial.
-        var restart = OverviewThumbAssembler()
-        _ = restart.receive(c[0], now: 0)
-        _ = restart.receive(c[0], now: 0)
-        _ = restart.receive(c[1], now: 0)
-        #expect(restart.receive(c[2], now: 0)?.image.count == 20_000)
-        #expect(restart.drops.map(\.reason) == [.outOfOrder])
-
-        // Chunks whose sizes don't add up to totalBytes never complete.
-        let short = try #require(OverviewThumbChunk(seq: 1, displayID: 9, chunkIndex: 0, chunkCount: 2,
-                                                    totalBytes: 10_000, width: 1, height: 1, format: .jpeg,
-                                                    capturedAtUS: 0, data: Data(count: 100)))
-        let tail = try #require(OverviewThumbChunk(seq: 1, displayID: 9, chunkIndex: 1, chunkCount: 2,
-                                                   totalBytes: 10_000, width: 1, height: 1, format: .jpeg,
-                                                   capturedAtUS: 0, data: Data(count: 100)))
-        var sum = OverviewThumbAssembler()
-        _ = sum.receive(short, now: 0)
-        #expect(sum.receive(tail, now: 0) == nil)
-        #expect(sum.drops.map(\.reason) == [.mismatched] && sum.pendingKeys.isEmpty)
-    }
-
-    @Test func severalDisplaysOfOneSeq() {
-        var a = OverviewThumbAssembler()
-        let one = Self.chunks(Self.image(9_000, seed: 1), display: 1)
-        let two = Self.chunks(Self.image(9_000, seed: 2), display: 2)
-        _ = a.receive(one[0], now: 0)
-        _ = a.receive(two[0], now: 0)
-        #expect(a.pendingKeys.count == 2)
-        #expect(a.receive(two[1], now: 0)?.displayID == 2)
-        #expect(a.receive(one[1], now: 0)?.displayID == 1)
-        #expect(a.drops.isEmpty)
-        // No more than `maxPartials` at once: the stalest goes.
-        var many = OverviewThumbAssembler()
-        for d in 0 ... UInt32(OverviewThumbAssembler.maxPartials) {
-            _ = many.receive(Self.chunks(Self.image(9_000), display: d)[0], now: Double(d) / 8)
+    /// Chunk 0 replaces the partial, of the same thumbnail or another.
+    @Test func aNewStartReplacesThePartial() {
+        let first = Self.chunks(Self.image(20_000))
+        let second = Self.chunks(Self.image(9_000, seed: 2), seq: 2, display: 5)
+        for next in [first, second] {
+            var a = OverviewThumbAssembler()
+            _ = a.receive(first[0])
+            let whole = next.compactMap { a.receive($0) }
+            #expect(whole.count == 1 && whole.first?.displayID == next[0].displayID && a.dropCount == 1)
         }
-        #expect(many.pendingKeys.count == OverviewThumbAssembler.maxPartials)
-        #expect(!many.pendingKeys.contains(OverviewThumbAssembler.Key(seq: 1, displayID: 0)))
-        #expect(many.drops.map(\.reason) == [.tooManyPartials])
+    }
+
+    /// The wrong index, another thumbnail's chunk, a different header, and sizes that don't add up.
+    @Test func outOfStepChunksDropTheThumbnail() throws {
+        let c = Self.chunks(Self.image(20_000))
+        var otherCapture = c[1]
+        otherCapture.capturedAtUS += 1
+        var short = c[2]
+        short.data.removeLast()
+        for wrong in [[c[0], c[2]], [c[0], c[1], c[1]], [c[0], Self.chunks(Self.image(20_000), display: 3)[1]],
+                      [c[0], Self.chunks(Self.image(20_000), seq: 2)[1]], [c[0], otherCapture], [c[0], c[1], short]] {
+            var a = OverviewThumbAssembler()
+            #expect(wrong.compactMap { a.receive($0) }.isEmpty && a.dropCount == 1)
+            #expect(a.receive(c[2]) == nil && a.dropCount == 1, "nothing is left of it")
+        }
     }
 }

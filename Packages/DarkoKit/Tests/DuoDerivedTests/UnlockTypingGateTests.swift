@@ -8,13 +8,13 @@ struct UnlockTypingGateTests {
     typealias Step = UnlockTypingGate.Step
 
     func run(_ screen: (Double) -> UnlockLockScreen, until: Double = 15)
-        -> (types: [(Double, Bool)], wakes: [Double], end: Step?) {
+        -> (types: [Double], wakes: [Double], end: Step?) {
         var gate = UnlockTypingGate(now: 0)
-        var types: [(Double, Bool)] = [], wakes: [Double] = [], end: Step?
+        var types: [Double] = [], wakes: [Double] = [], end: Step?
         var t = 0.0
         while t <= until {
             switch gate.step(now: t, screen(t)) {
-            case let .type(seen): types.append((t, seen))
+            case .type: types.append(t)
             case .wakeDisplay: wakes.append(t)
             case .notLocked: end = .notLocked
             case .notReady: end = .notReady
@@ -27,8 +27,7 @@ struct UnlockTypingGateTests {
 
     @Test func timing() {
         #expect(UnlockTypingGate.interval == 0.1 && UnlockTypingGate.settle == 0.4)
-        #expect(UnlockTypingGate.fallbackSettle == 2.5 && UnlockTypingGate.deadline == 10)
-        #expect(UnlockTypingGate.wakeEvery == 2)
+        #expect(UnlockTypingGate.deadline == 10 && UnlockTypingGate.wakeEvery == 2)
     }
 
     /// A lock during a session (the field appears 0.8 s after the lock): nothing is typed before the field is there
@@ -37,8 +36,7 @@ struct UnlockTypingGateTests {
         let r = run { t in UnlockLockScreen(locked: true, displayAwake: true, fieldReady: t >= 0.8) }
         #expect(r.types.count == 1)
         let first = try #require(r.types.first)
-        #expect(abs(first.0 - (0.8 + UnlockTypingGate.settle)) <= 0.11)
-        #expect(first.1, "typed on the field signal")
+        #expect(abs(first - (0.8 + UnlockTypingGate.settle)) <= 0.11)
         #expect(r.wakes.isEmpty)
     }
 
@@ -48,7 +46,7 @@ struct UnlockTypingGateTests {
             UnlockLockScreen(locked: true, displayAwake: true, fieldReady: t >= 0.2 && !(0.4 ... 0.5).contains(t))
         }
         #expect(r.types.count == 1)
-        #expect(try #require(r.types.first).0 >= 0.6 + UnlockTypingGate.settle - 0.01)
+        #expect(try #require(r.types.first) >= 0.6 + UnlockTypingGate.settle - 0.01)
     }
 
     /// A display that is asleep is woken first, and typed into only once it is awake and ready.
@@ -56,11 +54,11 @@ struct UnlockTypingGateTests {
         let r = run { t in UnlockLockScreen(locked: true, displayAwake: t >= 1.0, fieldReady: t >= 1.3) }
         #expect(r.wakes.first == 0)
         #expect(r.types.count == 1)
-        #expect(try #require(r.types.first).0 >= 1.3 + UnlockTypingGate.settle - 0.01)
+        #expect(try #require(r.types.first) >= 1.3 + UnlockTypingGate.settle - 0.01)
     }
 
-    /// With no field signal at all, an awake, locked display is never typed into (Fable review §2: the password
-    /// typed blind could land in whatever has the keyboard): the gate gives up at its deadline, `.notReady`.
+    /// With no field signal at all, an awake, locked display is never typed into (a password typed blind
+    /// could land in whatever has the keyboard): the gate gives up at its deadline, `.notReady`.
     @Test func noFieldSignalNeverTypes() throws {
         let r = run { _ in UnlockLockScreen(locked: true, displayAwake: true, fieldReady: false) }
         #expect(r.types.isEmpty)
@@ -75,7 +73,7 @@ struct UnlockTypingGateTests {
         #expect(answer == .notReady && t >= UnlockTypingGate.deadline)
         // A field that shows late, but in time, is still typed into once it has settled.
         let late = run { t in UnlockLockScreen(locked: true, displayAwake: true, fieldReady: t >= 9.0) }
-        #expect(late.types.count == 1 && late.types.first?.1 == true)
+        #expect(late.types.count == 1)
     }
 
     /// A display that never wakes is never typed into; the gate gives up at its deadline, waking it every 2 s.
@@ -87,7 +85,7 @@ struct UnlockTypingGateTests {
             steps.append(gate.step(now: t, UnlockLockScreen(locked: true, displayAwake: false, fieldReady: false)))
             t += 0.1
         }
-        #expect(!steps.contains { if case .type = $0 { true } else { false } })
+        #expect(!steps.contains(.type))
         #expect(steps.contains(.notReady))
         #expect(steps.filter { $0 == .wakeDisplay }.count > 1, "woken again while it stays asleep")
         #expect(steps.last == .finished)

@@ -1,6 +1,6 @@
 // Adapted from Duo Desktop app/DuoDesktop/OuterScreen.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
 // darko-display changes: only the pure parts (`OuterMode`, `OuterWindow`, `OuterStripLayout` and the strip's
-// measured constants), renamed Cover*; no SwiftUI/UIKit/GlassAct imports. UI blueprint §15 G17: Duo's cover math
+// measured constants), renamed Cover*; no SwiftUI/UIKit/GlassAct imports. Duo's cover math
 // assumed one Mac pixel per phone point (Scale 1920 × 1080 @1). The Mac size is now measured in Mac POINTS, the
 // canvas's pixels divided by `canvasPxPerMacPt`, so a 2× virtual display's dialogs show at 1:1 instead of 2×.
 import CoreGraphics
@@ -65,14 +65,6 @@ public enum CoverWindow {
               mac: mac, display: display)
     }
 
-    /// The dialog spot straight from the negotiated canvas (the G17-safe entry point).
-    public static func dialogSpot(gridWidth: Int, gridHeight: Int, fullWidth: Int?, canvasPxPerMacPt: CGFloat,
-                                  display: CGSize, touchable: CGRect) -> CGPoint {
-        dialogSpot(mac: macSize(gridWidth: gridWidth, gridHeight: gridHeight, fullWidth: fullWidth,
-                                canvasPxPerMacPt: canvasPxPerMacPt),
-                   display: display, touchable: touchable)
-    }
-
     /// Vertical: x fixed at the Mac's centre on the display's centre; y between the Mac screen's top (at the
     /// display's top) and its bottom (at the touchable area's bottom, so the last Mac rows stay tappable). With the
     /// keyboard up the Mac's bottom stops at the keyboard's top instead.
@@ -123,12 +115,6 @@ public enum CoverWindow {
         return CGRect(x: (-origin.x * s).rounded() / s, y: (-origin.y * s).rounded() / s,
                       width: mac.width, height: mac.height)
     }
-
-    /// The part of the Mac screen (Mac points) the whole display shows for a picture frame.
-    public static func shown(picture: CGRect, display: CGSize) -> CGRect {
-        CGRect(x: -picture.minX, y: -picture.minY, width: display.width, height: display.height)
-            .intersection(CGRect(origin: .zero, size: picture.size))
-    }
 }
 
 /// The cover strip's measured sizes (Duo's build-28 screenshot of the 466 × 678 pt cover display).
@@ -140,13 +126,6 @@ public enum CoverStripMetrics {
     public static let button: CGFloat = 44
     public static let padding: CGFloat = 4.5
     public static let width: CGFloat = button + 2 * padding
-    public static let groupHeight: CGFloat = 2 * button + 4 + 2 * padding
-    /// Top of the first group to the bottom of the second.
-    public static let height: CGFloat = 2 * groupHeight + gap
-
-    /// How far the strip's frame moves outward from the safe area's edge so its centre sits `edgeToCentre` from
-    /// the display's edge.
-    public static func offset(strip: CGFloat) -> CGFloat { strip - edgeToCentre + width / 2 }
 }
 
 /// Where the cover strip's controls go, clear of the system's occlusion regions (the status capsule, the camera).
@@ -165,8 +144,6 @@ public enum CoverStripLayout {
     public enum Arrangement: Equatable, Sendable { case twoGroups, oneGroup, row }
 
     public static let reservedSystemBottom: CGFloat = 190
-    /// The first group's top with the system area at its floor (206).
-    public static let top: CGFloat = reservedSystemBottom + CoverStripMetrics.gap
     public static let margin: CGFloat = 8
     public static let groupLong: CGFloat = 2 * CoverStripMetrics.button + 4 + 2 * CoverStripMetrics.padding // 101
     public static let oneGroupLong: CGFloat = 4 * CoverStripMetrics.button + 3 * 4 + 2 * CoverStripMetrics.padding // 197

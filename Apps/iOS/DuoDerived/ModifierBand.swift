@@ -1,12 +1,7 @@
 // Adapted from Duo Desktop app/DuoDesktop/KeyboardView.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes: the band is one wrapping strip (⌘ ⌥ ⌃ ⇧ esc ⇥ ← ↑ ↓ → … and a "…" page of F-keys, volume
-// and navigation; `SpecialKeysLayout`) laid out by `BandGrid` with every key at least 44 × 44 pt, instead of Duo's
-// 8 × 4 upright grid and `NormalPhoneBand`; keys drive the `@MainActor @Observable` `MacKeyboardEngine` directly
-// (no `KeyboardState` wrapper, no view timers); a locked latch shows a bar under its glyph; `KeyLook` / `KeyFace`
-// keep Duo's flat system-keyboard look; the Paste control, Ctrl Alt Del, Windows faces, glass/clear horizontal-view
-// looks and the Keys sheet's descriptions are not ported. Accessibility identifier `darko.band`. Carbon Tier 3: a key's
-// touch is `@GestureState`, so a touch the system cancels (a notification, Control Center, the app going inactive)
-// lets the key go on the Mac: `onEnded` never comes for a cancelled gesture.
+// darko-display changes: one wrapping strip and a "…" page (`SpecialKeysLayout`, `BandGrid`), every key at least 44 pt.
+// A key's touch is `@GestureState`, so one the system cancels (a notification, Control Center) lets the key go on the
+// Mac: `onEnded` never comes for a cancelled gesture.
 import DarkoCore
 import SwiftUI
 import UIKit
@@ -42,12 +37,9 @@ enum KeyLook {
     static let uiKeyFill = dynamic(light: gray(255), dark: gray(0x44))
     /// light #B8BBC3, dark #6B6B6B.
     static let uiPressedFill = dynamic(light: rgb(0xB8, 0xBB, 0xC3), dark: gray(0x6B))
-    /// light #E2E3E8, dark #202020.
-    static let uiPanel = dynamic(light: rgb(0xE2, 0xE3, 0xE8), dark: gray(0x20))
 
     static var keyFill: Color { Color(uiColor: uiKeyFill) }
     static var pressedFill: Color { Color(uiColor: uiPressedFill) }
-    static var panel: Color { Color(uiColor: uiPanel) }
 }
 
 /// What a key shows: ONE thing — a glyph or short word, or an SF Symbol.
@@ -71,13 +63,10 @@ struct KeyFace: View {
     var locked = false
     /// The finger is on it.
     var pressed = false
-    /// Off for now (the other shortcuts while the app switcher is open): the glyph is faded.
-    var dimmed = false
 
     var body: some View {
         glyph
             .foregroundStyle(lit ? Color.white : Color.primary)
-            .opacity(dimmed ? 0.3 : 1)
             .overlay(alignment: .bottom) {
                 if locked {
                     Capsule().fill(Color.white).frame(width: 14, height: 2.5).offset(y: 9)
@@ -107,10 +96,9 @@ struct KeyFace: View {
 struct KeyButtonStyle: ButtonStyle {
     let content: KeyFaceContent
     var lit = false
-    var dimmed = false
 
     func makeBody(configuration: Configuration) -> some View {
-        KeyFace(content: content, lit: lit, pressed: configuration.isPressed && !dimmed, dimmed: dimmed)
+        KeyFace(content: content, lit: lit, pressed: configuration.isPressed)
     }
 }
 
@@ -168,8 +156,8 @@ struct ModifierBand: View {
 
     var body: some View {
         BandGrid(keyHeight: max(KeyLook.minTouch, keyHeight)) {
-            ForEach(SpecialKeysLayout.cells(more: keyboard.showsMorePage)) { cell in
-                BandKeyCell(keyboard: keyboard, cell: cell)
+            ForEach(SpecialKeysLayout.cells(more: keyboard.showsMorePage)) { key in
+                BandKeyCell(keyboard: keyboard, key: key)
             }
         }
         .accessibilityElement(children: .contain)
@@ -189,18 +177,13 @@ struct ModifierBand: View {
 /// One cell of the band.
 struct BandKeyCell: View {
     let keyboard: MacKeyboardEngine
-    let cell: SpecialKeysLayout.Cell
+    let key: MacKey
 
     var body: some View {
-        switch cell {
-        case let .key(key):
-            switch key.role {
-            case let .modifier(m): LatchKey(keyboard: keyboard, key: key, modifier: m)
-            case .functionBlock: MoreKey(keyboard: keyboard, key: key)
-            case .key: HoldKey(keyboard: keyboard, key: key)
-            }
-        case let .shortcut(s):
-            ShortcutKey(keyboard: keyboard, shortcut: s)
+        switch key.role {
+        case let .modifier(m): LatchKey(keyboard: keyboard, key: key, modifier: m)
+        case .functionBlock: MoreKey(keyboard: keyboard, key: key)
+        case .key: HoldKey(keyboard: keyboard, key: key)
         }
     }
 
@@ -226,9 +209,6 @@ struct BandKeyCell: View {
         case "shift": "Shift"
         case "escape": "Escape"
         case "tab": "Tab"
-        case "return": "Return"
-        case "delete": "Delete"
-        case "space": "Space"
         case "forwarddelete": "Forward Delete"
         case "home": "Home"
         case "end": "End"
@@ -259,8 +239,7 @@ private struct LatchKey: View {
 
     var body: some View {
         let latch = keyboard.latch(of: modifier)
-        // ⌘ also shows held while the Apps key keeps the app switcher open.
-        let lit = latch != .off || (modifier == keyboard.switcherModifier && keyboard.switcherOpen)
+        let lit = latch != .off
         KeyFace(content: BandKeyCell.face(key), lit: lit, locked: latch == .locked, pressed: touching)
             .gesture(DragGesture(minimumDistance: 0).updating($touching) { _, state, _ in state = true })
             .onChange(of: touching) { _, now in
@@ -341,29 +320,5 @@ private struct MoreKey: View {
         .accessibilityHint(keyboard.showsMorePage ? "Shows the modifier keys again."
             : "Shows the function, volume and navigation keys.")
         .accessibilityIdentifier(BandKeyCell.identifier(key))
-    }
-}
-
-/// A one-press Mac shortcut: an SF Symbol, or a short word where a symbol would be ambiguous.
-private struct ShortcutKey: View {
-    let keyboard: MacKeyboardEngine
-    let shortcut: MacShortcut
-
-    var body: some View {
-        let isApps = shortcut == .switchApp
-        // While the app switcher is open, Apps shows held and the other shortcuts are off (Quit would quit the
-        // highlighted app).
-        let disabled = !isApps && keyboard.switcherOpen
-        Button {
-            keyboard.sendShortcut(shortcut)
-        } label: {
-            EmptyView()
-        }
-        .buttonStyle(KeyButtonStyle(content: shortcut.symbol.map(KeyFaceContent.symbol) ?? .text(shortcut.face),
-                                    lit: isApps && keyboard.switcherOpen, dimmed: disabled))
-        .disabled(disabled)
-        .accessibilityLabel(shortcut.title)
-        .accessibilityAddTraits(isApps && keyboard.switcherOpen ? .isSelected : [])
-        .accessibilityIdentifier("darko.shortcut.\(shortcut.id)")
     }
 }

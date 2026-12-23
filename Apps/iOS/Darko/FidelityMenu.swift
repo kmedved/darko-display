@@ -1,7 +1,6 @@
-// darko-display (MIT). Fidelity (UI blueprint §11, engine blueprint §4): Hybrid (Auto), Strict Lossless or Compressed,
-// sent as FIDELITY_SET to a darko Host (which answers FIDELITY_STATE, exact or not). A stock Glass Act Host can't be
-// told: the session falls back (`StockHostFallbackPolicy`), so Strict Lossless there reads "Lossless (best effort)",
-// and a switch that needs other decoders offers to reconnect.
+// darko-display (MIT). Fidelity: Hybrid (Auto), Strict Lossless or Compressed, sent as FIDELITY_SET to a darko Host. A
+// stock Glass Act Host can't be told: the session falls back (`StockHostFallbackPolicy`), so Strict Lossless there
+// reads "Lossless (best effort)", and a switch that needs other decoders offers to reconnect.
 import DarkoCore
 import DarkoViewerEngine
 import SwiftUI

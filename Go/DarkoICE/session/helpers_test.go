@@ -18,13 +18,10 @@ type recorder struct {
 	peer atomic.Pointer[Session]
 
 	readable chan struct{}
-	changed  chan struct{} // a state or path was recorded (see waitFor)
 
 	mu        sync.Mutex
 	states    []State
 	path      Path
-	havePath  bool
-	paths     int // OnSelectedPath calls so far
 	connected chan struct{}
 	failed    chan struct{}
 	pathCh    chan struct{}
@@ -35,7 +32,6 @@ func newRecorder(name string) *recorder {
 	return &recorder{
 		name:      name,
 		readable:  make(chan struct{}, 1),
-		changed:   make(chan struct{}, 1),
 		connected: make(chan struct{}),
 		failed:    make(chan struct{}),
 		pathCh:    make(chan struct{}),
@@ -52,7 +48,6 @@ func (r *recorder) OnState(state State) {
 	r.mu.Lock()
 	r.states = append(r.states, state)
 	r.mu.Unlock()
-	r.signal()
 	switch state {
 	case StateConnected, StateCompleted:
 		r.once.connected.Do(func() { close(r.connected) })
@@ -64,37 +59,9 @@ func (r *recorder) OnState(state State) {
 
 func (r *recorder) OnSelectedPath(path Path) {
 	r.mu.Lock()
-	r.path, r.havePath = path, true
-	r.paths++
+	r.path = path
 	r.mu.Unlock()
-	r.signal()
 	r.once.path.Do(func() { close(r.pathCh) })
-}
-
-func (r *recorder) signal() {
-	select {
-	case r.changed <- struct{}{}:
-	default:
-	}
-}
-
-// waitFor waits until cond holds, re-checking it whenever a state or path is recorded.
-func (r *recorder) waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.After(timeout)
-	for !cond() {
-		select {
-		case <-r.changed:
-		case <-deadline:
-			t.Fatalf("%s: no %s after %v (states %v)", r.name, what, timeout, r.statesSnapshot())
-		}
-	}
-}
-
-func (r *recorder) pathCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.paths
 }
 
 func (r *recorder) OnReadable() {
@@ -104,10 +71,10 @@ func (r *recorder) OnReadable() {
 	}
 }
 
-func (r *recorder) selectedPath() (Path, bool) {
+func (r *recorder) selectedPath() Path {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.path, r.havePath
+	return r.path
 }
 
 // pair is a connected viewer (controlling) and host (controlled).
@@ -184,9 +151,7 @@ func (p *pair) waitConnected(t *testing.T, timeout time.Duration) (viewer, host 
 			}
 		}
 	}
-	viewer, _ = p.rViewer.selectedPath()
-	host, _ = p.rHost.selectedPath()
-	return viewer, host
+	return p.rViewer.selectedPath(), p.rHost.selectedPath()
 }
 
 func (r *recorder) statesSnapshot() []State {

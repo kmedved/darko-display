@@ -1,13 +1,11 @@
 // Adapted from Duo Desktop app/DuoDesktop/ComputerSync.swift at 8249be0 (`SyncedComputer` / `CloudComputer`).
 // MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (UI blueprint §13): one record per Host keyed by its P-256 key fingerprint instead of a
-// sync id; an allow-list of addresses and display prefs only (never a secret, never the viewer identity); removal is
-// a dated tombstone in the same record (`removed`) rather than a nil computer; choices stay raw words so a newer
-// build's values still read. M2 (transport blueprint §3.5) adds `relay`, still `v: 1`: optional overrides only, so
-// an M1 device that edits the record and drops the key does no harm. M3 (M3 blueprint §4.4) adds
-// `curtainOnConnect` the same way: a per-Mac choice that follows the Host to every device, top-level rather than in
-// `prefs` because a connection rewrites `prefs` from the session's own state. The M3 review adds `stamps` the same way
-// (when each part last changed), so the directory merges per field instead of taking the newest whole record.
+// darko-display changes: one record per Host keyed by its P-256 key fingerprint instead of a sync id; an allow-list of
+// addresses and display prefs only (never a secret, never the viewer identity); removal is a dated tombstone in the
+// same record (`removed`) rather than a nil computer; choices stay raw words so a newer build's values still read.
+// `relay`, `curtainOnConnect` and `stamps` came after the first build, still `v: 1`: an older build that edits the
+// record drops their keys, so nil must only ever mean the default. `curtainOnConnect` is top-level rather than in
+// `prefs` because a connection rewrites `prefs` from the session's own state.
 import CryptoKit
 import DarkoCore
 import Foundation
@@ -72,8 +70,7 @@ public struct HostPrefs: Codable, Equatable, Sendable {
     public static let empty = HostPrefs()
 }
 
-/// Relay overrides (transport blueprint §3.5). Every field optional and nil-means-default, because an M1 device that
-/// edits the record re-encodes it without this key (F8): losing it must only ever mean "use the defaults".
+/// Relay overrides, every field nil-means-default.
 public struct RelayConfig: Codable, Equatable, Sendable {
     /// The signaling Worker's URL. Nil: `RelayDefaults.signalingURL`.
     public var url: String?
@@ -89,12 +86,10 @@ public struct RelayConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// When each part of a record last changed, so the directory merges per field (M3 review F): a device that edits one
-/// field never reverts another device's newer edit of a different one, and a removal is undone only by a re-add on a
-/// device that saw it. Every stamp is optional and the whole object is omitted when nil: a record without it (M1–M3,
-/// or a Host not edited since it was added) reads every stamp as its `editedAt`. An older build that edits the record
-/// drops the key, which only ever means "everything as of `editedAt`" (the old whole-record rule), and can't undo a
-/// removal at all.
+/// When each part of a record last changed, so the directory merges per field: a device that edits one field never
+/// reverts another device's newer edit of a different one, and a removal is undone only by a re-add on a device that
+/// saw it. Every stamp is optional and the whole object is omitted when nil: a record without it (an older build's, or
+/// a Host not edited since it was added) reads every stamp as its `editedAt`.
 public struct HostFieldStamps: Codable, Equatable, Sendable {
     public var name: Date?
     public var prefs: Date?
@@ -149,7 +144,7 @@ public struct HostFieldStamps: Codable, Equatable, Sendable {
 /// The synced record (`DarkoHost`, encrypted `payload` field), JSON:
 /// `{"v":1,"fp":…,"keyAlg":"p256-spki-sha256","name":…,"addrs":[…],"prefs":{…},"editedAt":"…Z","removed":false}`,
 /// plus `"relay":{…}` only when an override is set, `"curtainOnConnect":…` only when chosen and `"stamps":{…}` only
-/// once edited (each omitted when nil, so an M1, M2 or M3 record re-encodes byte for byte).
+/// once edited (each omitted when nil, so an older build's record re-encodes byte for byte).
 ///
 /// `==` compares what the record says, not `stamps` (when each part changed); `isIdentical(to:)` compares both.
 public struct HostRecordV1: Codable, Equatable, Sendable {
@@ -168,10 +163,9 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
     public var editedAt: Date
     /// A tombstone: removed from every device at `editedAt` (so an older offline edit cannot bring it back).
     public var removed: Bool
-    /// Relay overrides (M2). Nil: every relay setting at its default.
+    /// Relay overrides. Nil: every relay setting at its default.
     public var relay: RelayConfig?
-    /// "Curtain this Mac's screen while I'm connected" (M3): sent as `CURTAIN_SET` after `EXT_HELLO` when true. Nil:
-    /// the default (off). An M1/M2 device that edits the record drops it, which only ever means the default.
+    /// "Curtain this Mac's screen while I'm connected": sent as `CURTAIN_SET` after `EXT_HELLO` when true. Nil: off.
     public var curtainOnConnect: Bool?
     /// When each part last changed (the per-field merge). Nil: every part as of `editedAt`. Kept by the directory
     /// (`HostDirectorySnapshot`); an edit passed to a save needn't carry it.
@@ -205,9 +199,7 @@ public struct HostRecordV1: Codable, Equatable, Sendable {
         self == other && resolvedStamps == other.resolvedStamps
     }
 
-    /// Every stamp spelled out (a missing one is `editedAt`; `addrsAdded` lists exactly the present addresses).
-    public var effectiveStamps: HostFieldStamps { resolvedStamps.stored }
-
+    /// Every stamp spelled out (a missing one is `editedAt`; `added` lists exactly the present addresses).
     var resolvedStamps: ResolvedStamps {
         let s = stamps, e = editedAt
         var added: [String: Date] = [:]

@@ -3,14 +3,14 @@
 //
 // Allowlist only. Every field is a flag, a count, a duration, a size or a closed enum, plus the build, the OS, the CPU
 // and an abbreviated key ID. The few free-form inputs go through sanitizers that keep a fixed format or drop the
-// value, on the way in and when decoded, so no address, host name, full key, token, credential, clipboard text or log
-// line can reach the text or the JSON. A hint is a closed enum too: its sentence is fixed here.
+// value, so no address, host name, full key, token, credential, clipboard text or log line can reach the text or the
+// JSON. A hint is a closed enum too: its sentence is fixed here.
 import Foundation
 
-public struct RedactedDiagnostics: Codable, Equatable, Sendable {
+public struct RedactedDiagnostics: Encodable, Equatable, Sendable {
     public static let schemaVersion = 1
 
-    public enum App: String, Codable, Sendable, CaseIterable {
+    public enum App: String, Encodable, Sendable {
         case host = "Darko Host"
         case macViewer = "Darko Viewer"
         case iOSViewer = "Darko Display"
@@ -72,7 +72,7 @@ public struct RedactedDiagnostics: Codable, Equatable, Sendable {
     }
 
     /// A short, fixed piece of advice. The JSON carries the code; the text, the sentence.
-    public enum Hint: String, Codable, Sendable, CaseIterable {
+    public enum Hint: String, Encodable, Sendable, CaseIterable {
         case noConsoleUser = "no_console_user"
         case deviceLockedSinceBoot = "device_locked_since_boot"
         case identityMissing = "identity_missing"
@@ -117,11 +117,6 @@ public struct RedactedDiagnostics: Codable, Equatable, Sendable {
     public struct Size: Codable, Equatable, Sendable {
         public var width: Int
         public var height: Int
-
-        public init(width: Int, height: Int) {
-            self.width = width
-            self.height = height
-        }
     }
 
     /// The input lease's drops this session, by why the gate was closed, and its last recovery.
@@ -194,6 +189,16 @@ public struct RedactedDiagnostics: Codable, Equatable, Sendable {
             captureSize = Size(width: Int(state.captureWidth), height: Int(state.captureHeight))
             videoActive = state.videoActive
             rungHalved = state.rungHalved
+        }
+
+        /// The hints a connected session's path and input drops call for.
+        public var hints: [Hint] {
+            guard connected else { return [] }
+            var hints: [Hint] = []
+            if routeClass == .relay { hints.append(.relayedPath) }
+            if (rttMs ?? 0) > 100 { hints.append(.slowLink) }
+            if (inputLease?.totalDropped ?? 0) > 0 { hints.append(.inputLeaseDrops) }
+            return hints
         }
     }
 
@@ -274,53 +279,6 @@ public struct RedactedDiagnostics: Codable, Equatable, Sendable {
         self.host = host
         var seen = Set<Hint>()
         self.hints = hints.filter { seen.insert($0).inserted }
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case schemaVersion, generatedAt, app, build, os, arch, localKeyAbbrev, session, directory, host, hints
-    }
-
-    /// Decoding sanitizes again: a file edited by hand still can't carry anything outside the allowlist.
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let version = try c.decode(Int.self, forKey: .schemaVersion)
-        guard version == Self.schemaVersion else {
-            throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: c,
-                                                   debugDescription: "Unknown schema \(version)")
-        }
-        self.init(generatedAt: try c.decode(Date.self, forKey: .generatedAt),
-                  app: try c.decode(App.self, forKey: .app),
-                  build: try c.decode(String.self, forKey: .build),
-                  os: try c.decode(String.self, forKey: .os),
-                  arch: try c.decode(String.self, forKey: .arch),
-                  localKey: try c.decodeIfPresent(String.self, forKey: .localKeyAbbrev),
-                  session: try c.decode(Session.self, forKey: .session),
-                  directory: try c.decodeIfPresent(Directory.self, forKey: .directory),
-                  host: try c.decodeIfPresent(Host.self, forKey: .host),
-                  hints: try c.decodeIfPresent([Hint].self, forKey: .hints) ?? [])
-    }
-
-    // MARK: JSON
-
-    /// Sorted keys, ISO 8601 dates.
-    public static func makeEncoder(pretty: Bool = true) -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = pretty ? [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-            : [.sortedKeys, .withoutEscapingSlashes]
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
-    }
-
-    public static func makeDecoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
-    }
-
-    public func jsonData(pretty: Bool = true) throws -> Data { try Self.makeEncoder(pretty: pretty).encode(self) }
-
-    public static func decode(json data: Data) throws -> RedactedDiagnostics {
-        try makeDecoder().decode(RedactedDiagnostics.self, from: data)
     }
 
     // MARK: Text

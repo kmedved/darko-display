@@ -27,11 +27,5 @@ public enum ContinuousMonotonicClock {
         let age = uptimeNowUS > stampUS ? uptimeNowUS - stampUS : 0
         return continuousNowUS > age ? continuousNowUS - age : 0
     }
-
-    /// `continuous(fromUptimeUS:…)` with both clocks read now.
-    public static func continuous(fromUptimeUS stampUS: UInt64) -> UInt64 {
-        let uptime = uptimeUS
-        return continuous(fromUptimeUS: stampUS, uptimeNowUS: uptime, continuousNowUS: nowUS)
-    }
 }
 #endif

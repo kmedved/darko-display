@@ -1,8 +1,4 @@
-// darko-display's M3 Mac menu bar sub-ops (M3 blueprint §1.2–§1.3): `0x60 MENUBAR_REQUEST`, `0x61 MENUBAR_TREE`,
-// `0x62 MENUBAR_INVOKE`, `0x63 MENUBAR_RESULT`. Little-endian, written and read with `DarkoByteWriter` /
-// `DarkoByteReader`; `DarkoExtMessage` (DarkoWire.swift) dispatches to them. As for every other sub-op, bytes after
-// the known fields are ignored, and a short payload, an out-of-range enum value, a string over its cap or not UTF-8
-// is malformed. `str8` is a u8 length plus UTF-8.
+// `DARKO_EXT` sub-ops for the Mac's menu bar on the Viewer. `str8` is a u8 length plus UTF-8.
 //
 // Menus are lazy: the top level (≤32 menus), then one menu at a time (≤500 items), never a whole-tree snapshot. A
 // path is the accessibility child indices from the menu bar down: `path[0]` picks a top-level menu and is never 0
@@ -52,26 +48,23 @@ public enum DarkoMenuWire {
     }
 
     static func write(path: [UInt16], into w: inout DarkoByteWriter) {
-        w.u8(UInt8(path.count))
-        for p in path { w.u16(p) }
+        w(UInt8(path.count))
+        for p in path { w(p) }
     }
 
-    static func readPath(_ r: inout DarkoByteReader, lengths: ClosedRange<Int>) -> [UInt16]? {
-        guard let n = r.u8(), lengths.contains(Int(n)), Int(n) <= maxPathLength else { return nil }
-        var path: [UInt16] = []
-        path.reserveCapacity(Int(n))
-        for _ in 0 ..< n {
-            guard let p = r.u16() else { return nil }
-            path.append(p)
-        }
-        return isValidPath(path, lengths: lengths) ? path : nil
+    static func readPath(_ r: inout DarkoByteReader,
+                         lengths: ClosedRange<Int> = 0 ... maxPathLength) throws -> [UInt16] {
+        let count = try r(in: UInt8(lengths.lowerBound) ... UInt8(lengths.upperBound))
+        let path: [UInt16] = try (0 ..< count).map { _ in try r() }
+        guard isValidPath(path, lengths: lengths) else { throw DarkoWireMalformed() }
+        return path
     }
 }
 
 // MARK: - 0x60 MENUBAR_REQUEST
 
 /// `MENUBAR_REQUEST.flags`. Unknown bits are ignored on decode.
-public struct DarkoMenuRequestFlags: OptionSet, Sendable, Hashable {
+public struct DarkoMenuRequestFlags: OptionSet, Sendable, Hashable, DarkoWireField {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     /// Keep sending the top level (token 0) whenever it changes.
@@ -84,7 +77,8 @@ public struct DarkoMenuRequestFlags: OptionSet, Sendable, Hashable {
 /// `0x60 MENUBAR_REQUEST` (Viewer → Host): `token u16 · flags u8 · version u32 · pathLen u8 (0…8) · path u16×n ·
 /// title str8 (≤255 B)`. `pathLen 0` asks for the top level (and subscribes); the Host ignores its `version` and
 /// `title`. A path asks for the items of the menu there: `title` is that menu's opener as shown, never empty.
-public struct DarkoMenuBarRequest: Equatable, Sendable {
+public struct DarkoMenuBarRequest: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x60
     public var token: UInt16
     public var flags: DarkoMenuRequestFlags
     /// The tree version the opener was shown from.
@@ -111,33 +105,28 @@ public struct DarkoMenuBarRequest: Equatable, Sendable {
 
     public var isTopLevel: Bool { path.isEmpty }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(token)
-        w.u8(flags.rawValue)
-        w.u32(version)
-        DarkoMenuWire.write(path: path, into: &w)
-        w.string(title)
+    init(wire r: inout DarkoByteReader) throws {
+        self = try Self(token: r(), flags: r(), version: r(), path: DarkoMenuWire.readPath(&r),
+                        title: r.string(maxBytes: DarkoMenuWire.maxTitleBytes)).orMalformed()
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoMenuBarRequest? {
-        guard let token = r.u16(), let f = r.u8(), let version = r.u32(),
-              let path = DarkoMenuWire.readPath(&r, lengths: 0 ... DarkoMenuWire.maxPathLength),
-              let title = r.string(maxBytes: DarkoMenuWire.maxTitleBytes) else { return nil }
-        return DarkoMenuBarRequest(token: token, flags: DarkoMenuRequestFlags(rawValue: f), version: version,
-                                   path: path, title: title)
+    func put(into w: inout DarkoByteWriter) {
+        w(token, flags, version)
+        DarkoMenuWire.write(path: path, into: &w)
+        w.string(title)
     }
 }
 
 // MARK: - 0x61 MENUBAR_TREE
 
 /// `MENUBAR_TREE.kind`: the top level or one menu. Always `.top` exactly when the path is empty.
-public enum DarkoMenuTreeKind: UInt8, Sendable, Codable, CaseIterable {
+public enum DarkoMenuTreeKind: UInt8, Sendable, CaseIterable, DarkoWireField {
     case top = 0
     case menu = 1
 }
 
 /// `MENUBAR_TREE.status`.
-public enum DarkoMenuStatus: UInt8, Sendable, Codable, CaseIterable {
+public enum DarkoMenuStatus: UInt8, Sendable, CaseIterable, DarkoWireField {
     case ok = 0
     /// The app has no menus to show.
     case noMenus = 1
@@ -161,7 +150,7 @@ public enum DarkoMenuStatus: UInt8, Sendable, Codable, CaseIterable {
 }
 
 /// `MENUBAR_TREE.flags`. Unknown bits are ignored on decode.
-public struct DarkoMenuTreeFlags: OptionSet, Sendable, Hashable {
+public struct DarkoMenuTreeFlags: OptionSet, Sendable, Hashable, DarkoWireField {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     /// Served from the Host's cache past its revalidation.
@@ -172,7 +161,7 @@ public struct DarkoMenuTreeFlags: OptionSet, Sendable, Hashable {
 }
 
 /// One item's flags. Unknown bits are ignored on decode.
-public struct DarkoMenuItemFlags: OptionSet, Sendable, Hashable {
+public struct DarkoMenuItemFlags: OptionSet, Sendable, Hashable, DarkoWireField {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let separator = DarkoMenuItemFlags(rawValue: 1 << 0)
@@ -218,22 +207,22 @@ public struct DarkoMenuBarItem: Equatable, Sendable {
     /// Its bytes on the wire.
     public var encodedLength: Int { 6 + mark.utf8.count + title.utf8.count + key.utf8.count }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(index)
-        w.u8(flags.rawValue)
+    init(wire r: inout DarkoByteReader) throws {
+        let index: UInt16 = try r(), flags: DarkoMenuItemFlags = try r()
+        let mark = try r.string(maxBytes: DarkoMenuWire.maxMarkBytes)
+        let title = try r.string(maxBytes: DarkoMenuWire.maxTitleBytes)
+        let key = try r.string(maxBytes: DarkoMenuWire.maxKeyBytes)
+        guard mark.count <= 1, !flags.contains(.separator) || (mark.isEmpty && title.isEmpty && key.isEmpty) else {
+            throw DarkoWireMalformed()
+        }
+        self.init(index: index, flags: flags, mark: mark, title: title, key: key)
+    }
+
+    func put(into w: inout DarkoByteWriter) {
+        w(index, flags)
         w.string(mark)
         w.string(title)
         w.string(key)
-    }
-
-    static func decode(_ r: inout DarkoByteReader) -> DarkoMenuBarItem? {
-        guard let index = r.u16(), let f = r.u8(),
-              let mark = r.string(maxBytes: DarkoMenuWire.maxMarkBytes), mark.count <= 1,
-              let title = r.string(maxBytes: DarkoMenuWire.maxTitleBytes),
-              let key = r.string(maxBytes: DarkoMenuWire.maxKeyBytes) else { return nil }
-        let flags = DarkoMenuItemFlags(rawValue: f)
-        guard !flags.contains(.separator) || (mark.isEmpty && title.isEmpty && key.isEmpty) else { return nil }
-        return DarkoMenuBarItem(index: index, flags: flags, mark: mark, title: title, key: key)
     }
 }
 
@@ -241,7 +230,8 @@ public struct DarkoMenuBarItem: Equatable, Sendable {
 /// (pid_t bits) · kind u8 (0 top, 1 menu) · status u8 · flags u8 · pathLen u8 (0…8) · path u16×n · more u16 · app str8
 /// (≤64 B) · bundleID str8 (≤128 B) · note str8 (≤255 B) · count u16 (top ≤32, menu ≤500) · items`. Inline or bulk
 /// by `DarkoMenuWire.channel(forPayloadCount:)`; the payload bytes are the same either way.
-public struct DarkoMenuBarTree: Equatable, Sendable {
+public struct DarkoMenuBarTree: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x61
     /// Fixed bytes: everything but the path, the three strings and the items.
     public static let fixedLength = 21
 
@@ -325,18 +315,6 @@ public struct DarkoMenuBarTree: Equatable, Sendable {
             + items.reduce(0) { $0 + $1.encodedLength }
     }
 
-    /// The bytes after the sub byte (inline) and the bulk TLV's body: they are the same.
-    public func encodePayload() -> [UInt8] {
-        var w = DarkoByteWriter()
-        encode(into: &w)
-        return w.bytes
-    }
-
-    /// The whole bulk TLV (type `0x20`). Nil over the 64 KiB body cap, which `fitting` never makes.
-    public func encodeTLV() -> Data? {
-        DarkoStream.encodeTLV(type: DarkoStreamType.menuTree.rawValue, body: Data(encodePayload()))
-    }
-
     /// Where it goes and its bytes: the `DARKO_EXT 0x61` payload when it fits inline, else the whole bulk TLV.
     /// Nil only for a payload over the 64 KiB body cap.
     public func route() -> DarkoMenuTreeRoute? {
@@ -352,46 +330,34 @@ public struct DarkoMenuBarTree: Equatable, Sendable {
 
     /// A bulk TLV `0x20` body (or a `DARKO_EXT 0x61` payload). Nil when malformed.
     public static func decode(body: Data) -> DarkoMenuBarTree? {
-        let bytes = [UInt8](body)
-        var r = DarkoByteReader(bytes[...])
-        return decode(&r)
+        var r = DarkoByteReader([UInt8](body)[...])
+        return try? Self(wire: &r)
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(token)
-        w.u32(version)
-        w.u32(UInt32(bitPattern: appPID))
-        w.u8(kind.rawValue)
-        w.u8(status.rawValue)
-        w.u8(flags.rawValue)
+    init(wire r: inout DarkoByteReader) throws {
+        let token: UInt16 = try r(), version: UInt32 = try r(), appPID: Int32 = try r()
+        let kind: DarkoMenuTreeKind = try r(), status: DarkoMenuStatus = try r(), flags: DarkoMenuTreeFlags = try r()
+        let path = try DarkoMenuWire.readPath(&r)
+        guard (kind == .top) == path.isEmpty else { throw DarkoWireMalformed() }
+        let more: UInt16 = try r()
+        let app = try r.string(maxBytes: DarkoMenuWire.maxAppBytes)
+        let bundleID = try r.string(maxBytes: DarkoMenuWire.maxBundleIDBytes)
+        let note = try r.string(maxBytes: DarkoMenuWire.maxNoteBytes)
+        let count = try r(in: 0 ... UInt16(Self.maxItems(top: path.isEmpty)))
+        let items = try (0 ..< count).map { _ in try DarkoMenuBarItem(wire: &r) }
+        self = try Self(token: token, version: version, appPID: appPID, status: status, flags: flags, path: path,
+                        more: more, app: app, bundleID: bundleID, note: note, items: items).orMalformed()
+    }
+
+    func put(into w: inout DarkoByteWriter) {
+        w(token, version, appPID, kind, status, flags)
         DarkoMenuWire.write(path: path, into: &w)
-        w.u16(more)
+        w(more)
         w.string(app)
         w.string(bundleID)
         w.string(note)
-        w.u16(UInt16(items.count))
-        for item in items { item.encode(into: &w) }
-    }
-
-    static func decode(_ r: inout DarkoByteReader) -> DarkoMenuBarTree? {
-        guard let token = r.u16(), let version = r.u32(), let pid = r.u32(),
-              let k = r.u8(), let kind = DarkoMenuTreeKind(rawValue: k),
-              let s = r.u8(), let status = DarkoMenuStatus(rawValue: s), let f = r.u8(),
-              let path = DarkoMenuWire.readPath(&r, lengths: 0 ... DarkoMenuWire.maxPathLength),
-              (kind == .top) == path.isEmpty, let more = r.u16(),
-              let app = r.string(maxBytes: DarkoMenuWire.maxAppBytes),
-              let bundleID = r.string(maxBytes: DarkoMenuWire.maxBundleIDBytes),
-              let note = r.string(maxBytes: DarkoMenuWire.maxNoteBytes),
-              let count = r.u16(), Int(count) <= maxItems(top: path.isEmpty) else { return nil }
-        var items: [DarkoMenuBarItem] = []
-        items.reserveCapacity(Int(count))
-        for _ in 0 ..< count {
-            guard let item = DarkoMenuBarItem.decode(&r) else { return nil }
-            items.append(item)
-        }
-        return DarkoMenuBarTree(token: token, version: version, appPID: Int32(bitPattern: pid), status: status,
-                                flags: DarkoMenuTreeFlags(rawValue: f), path: path, more: more, app: app,
-                                bundleID: bundleID, note: note, items: items)
+        w(UInt16(items.count))
+        for item in items { item.put(into: &w) }
     }
 }
 
@@ -417,7 +383,8 @@ public enum DarkoMenuTreeRoute: Equatable, Sendable {
 /// lease's u16 generation widened to u32; `0, 0` is unstamped (the Host refuses it while the lease is in force).
 /// The stamp is trailing: an older Viewer's invoke ends at `title` and decodes as `0, 0`, and an older Host ignores
 /// the 8 bytes as trailing.
-public struct DarkoMenuBarInvoke: Equatable, Sendable {
+public struct DarkoMenuBarInvoke: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x62
     public static let pathLengths: ClosedRange<Int> = 2 ... DarkoMenuWire.maxPathLength
 
     public var token: UInt16
@@ -444,40 +411,29 @@ public struct DarkoMenuBarInvoke: Equatable, Sendable {
         self.leaseToken = leaseToken
     }
 
-    /// Carries a lease stamp (either field non-zero).
-    public var isLeaseStamped: Bool { leaseGeneration != 0 || leaseToken != 0 }
-
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(token)
-        w.u32(version)
-        w.u32(UInt32(bitPattern: appPID))
-        DarkoMenuWire.write(path: path, into: &w)
-        w.string(title)
-        w.u32(leaseGeneration)
-        w.u32(leaseToken)
+    init(wire r: inout DarkoByteReader) throws {
+        self = try Self(token: r(), version: r(), appPID: r(),
+                        path: DarkoMenuWire.readPath(&r, lengths: Self.pathLengths),
+                        title: r.string(maxBytes: DarkoMenuWire.maxTitleBytes)).orMalformed()
+        // The stamp only when all 8 bytes are there: a shorter tail (an older Viewer's, or nothing) is unstamped.
+        if let generation: UInt32 = try? r(), let token: UInt32 = try? r() {
+            leaseGeneration = generation
+            leaseToken = token
+        }
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoMenuBarInvoke? {
-        guard let token = r.u16(), let version = r.u32(), let pid = r.u32(),
-              let path = DarkoMenuWire.readPath(&r, lengths: pathLengths),
-              let title = r.string(maxBytes: DarkoMenuWire.maxTitleBytes) else { return nil }
-        // The stamp only when all 8 bytes are there: a shorter tail (an older Viewer's, or nothing) is unstamped.
-        var stamp = r
-        var leaseGeneration: UInt32 = 0, leaseToken: UInt32 = 0
-        if let generation = stamp.u32(), let leaseTokenRead = stamp.u32() {
-            leaseGeneration = generation
-            leaseToken = leaseTokenRead
-            r = stamp
-        }
-        return DarkoMenuBarInvoke(token: token, version: version, appPID: Int32(bitPattern: pid), path: path,
-                                  title: title, leaseGeneration: leaseGeneration, leaseToken: leaseToken)
+    func put(into w: inout DarkoByteWriter) {
+        w(token, version, appPID)
+        DarkoMenuWire.write(path: path, into: &w)
+        w.string(title)
+        w(leaseGeneration, leaseToken)
     }
 }
 
 // MARK: - 0x63 MENUBAR_RESULT
 
 /// `MENUBAR_RESULT.outcome`.
-public enum DarkoMenuOutcome: UInt8, Sendable, Codable, CaseIterable {
+public enum DarkoMenuOutcome: UInt8, Sendable, CaseIterable, DarkoWireField {
     case pressed = 0
     /// Pressed, and the app hasn't answered the press yet (it may still act).
     case pressedNoAnswer = 1
@@ -499,7 +455,8 @@ public enum DarkoMenuOutcome: UInt8, Sendable, Codable, CaseIterable {
 }
 
 /// `0x63 MENUBAR_RESULT` (Host → Viewer): `token u16 · version u32 · outcome u8 · note str8 (≤255 B)`.
-public struct DarkoMenuBarResult: Equatable, Sendable {
+public struct DarkoMenuBarResult: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x63
     public var token: UInt16
     public var version: UInt32
     public var outcome: DarkoMenuOutcome
@@ -518,17 +475,12 @@ public struct DarkoMenuBarResult: Equatable, Sendable {
         self.init(token: invoke.token, version: invoke.version, outcome: outcome, note: note)
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(token)
-        w.u32(version)
-        w.u8(outcome.rawValue)
-        w.string(note)
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(token: r(), version: r(), outcome: r(), note: r.string(maxBytes: DarkoMenuWire.maxNoteBytes))
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoMenuBarResult? {
-        guard let token = r.u16(), let version = r.u32(), let o = r.u8(),
-              let outcome = DarkoMenuOutcome(rawValue: o),
-              let note = r.string(maxBytes: DarkoMenuWire.maxNoteBytes) else { return nil }
-        return DarkoMenuBarResult(token: token, version: version, outcome: outcome, note: note)
+    func put(into w: inout DarkoByteWriter) {
+        w(token, version, outcome)
+        w.string(note)
     }
 }

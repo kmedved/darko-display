@@ -1,5 +1,4 @@
-// Darko Viewer: the fidelity mode (UI blueprint §11) in Settings › Picture and the View menu, and what the session
-// says about it.
+// Darko Viewer: the fidelity mode in Settings › Picture, and what the session says about it.
 
 import AppKit
 import DarkoCore
@@ -127,31 +126,5 @@ struct StatusBadge: View {
         case .neutral: .secondary
         case .caution: .orange
         }
-    }
-}
-
-// MARK: - View menu
-
-extension DarkoViewMenu {
-    /// View › Picture Fidelity: the three modes, switched live.
-    func fidelityItems() -> [NSMenuItem] {
-        var items: [NSMenuItem] = [.sectionHeader(title: "Picture Fidelity")]
-        for mode in FidelityMode.allCases {
-            let item = NSMenuItem(title: mode.title, action: #selector(chooseFidelity(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = Int(mode.rawValue)
-            item.toolTip = mode.explanation
-            items.append(item)
-        }
-        return items
-    }
-
-    @objc func chooseFidelity(_ sender: NSMenuItem) {
-        guard let raw = UInt8(exactly: sender.tag), let mode = FidelityMode(rawValue: raw) else { return }
-        settings.fidelityMode = mode
-    }
-
-    func validateFidelity(_ item: NSMenuItem) {
-        item.state = item.tag == Int(settings.fidelityMode.rawValue) ? .on : .off
     }
 }

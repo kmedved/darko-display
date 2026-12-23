@@ -1,8 +1,5 @@
-// darko-display (MIT). Wave 11.5: Picture in Picture's side of the canvas's present path on the engine's queue
-// (`PiPQueueBox`). With the GPU composite a display-link present's frame lands in a later queue turn, when its pass
-// completes; the box tees it then — while the tee is on there and feeding is allowed, and only for the canvas's current
-// presenter (a pass that outlived a reconfigure or the canvas stopping goes nowhere) — and the pump presents nothing
-// while a display-link present is still landing, so it never writes or tees ahead of that landing.
+// darko-display (MIT). Picture in Picture's side of the canvas's present path (`PiPQueueBox`): with the GPU composite a
+// display-link present's frame lands in a later queue turn, and is teed then.
 @testable import DarkoDisplay
 import Foundation
 import GlassActCore

@@ -1,36 +1,28 @@
+// Copyright 2026 darko-display contributors. Licensed under the Apache License 2.0.
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 darko-display contributors. Written for darko-display (not derived from Sill's sources):
-// the review's per-window Aa findings, on the stand-in Mac.
+//
+// Per-window Aa's crash and busy-app cases, on the stand-in Mac.
 //
 // A window full screen when sharing stops goes back once it leaves full screen (in place and staged); a second
 // Host never recovers the windows a live Host holds; a ledger that cannot be written moves nothing; a busy app's
 // timed-out staged step keeps the window's real home (never the stage's coordinates); the ledger's lock and its
-// durable writes.
+// atomic writes; random sessions.
 
 #if os(macOS)
 import CoreGraphics
-import Darwin
+import DarkoCore
 import Foundation
 import SillWindowResize
 import Testing
 
 @MainActor
-@Suite("WindowAaResizer: the review's findings (full screen, a second Host, the ledger, a busy app)")
+@Suite("WindowAaResizer: full screen, a second Host, the ledger, a busy app")
 struct WindowAaReviewTests {
-    let home = R(100, 100, 1200, 800)
-
-    func aa(_ aa: UInt16, _ w: UInt16 = 1200, _ h: UInt16 = 750, seq: UInt16 = 1, window: CGWindowID = 7) -> WindowAaRequest {
-        WindowAaRequest(seq: seq, windowID: window, enabled: true, aaX100: aa, paneWidth: w, paneHeight: h)
-    }
-
     // MARK: Full screen when sharing stops
 
     @Test("In place: full screen when sharing stops, pending (and in the file) until it leaves full screen")
     func fullScreenInPlace() async {
-        let mac = FakeMac()
-        mac.add(7, home)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger())
-        await resizer.captureTargetChanged(windowID: 7)
+        let (mac, resizer) = await shared()
         _ = await resizer.apply(aa(150))
         #expect(mac.frameOf(7) == R(100, 100, 800, 500))
         mac.wins[7]?.fullScreen = true
@@ -43,16 +35,12 @@ struct WindowAaReviewTests {
         // macOS gives it its windowed frame back as it leaves full screen; the next look puts it home.
         mac.wins[7]?.fullScreen = false
         #expect(resizer.screenLockChanged(locked: false).map(\.status) == [.off])
-        #expect(mac.frameOf(7) == home && resizer.restorePending.isEmpty && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.restorePending.isEmpty && resizer.store.entries.isEmpty)
     }
 
     @Test("Staged: full screen when sharing stops, put home once it leaves full screen")
     func fullScreenStaged() async {
-        let mac = FakeMac()
-        mac.add(7, home)
-        let provider = FakeStageProvider(mac: mac)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger(), stageProvider: provider, preferStage: true)
-        await resizer.captureTargetChanged(windowID: 7)
+        let (mac, _, resizer) = await staging()
         #expect(await resizer.apply(aa(150)).staged)
         mac.wins[7]?.fullScreen = true
         let stopped = await resizer.captureTargetChanged(windowID: 0)
@@ -61,15 +49,12 @@ struct WindowAaReviewTests {
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.original == home)
         mac.wins[7]?.fullScreen = false
         _ = resizer.screenLockChanged(locked: false)
-        #expect(mac.frameOf(7) == home && resizer.restorePending.isEmpty && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.restorePending.isEmpty && resizer.store.entries.isEmpty)
     }
 
     @Test("Full screen at Quit: the file keeps it; the next launch puts it home once it is windowed")
     func fullScreenAtQuit() async {
-        let mac = FakeMac()
-        mac.add(7, home)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger())
-        await resizer.captureTargetChanged(windowID: 7)
+        let (mac, resizer) = await shared()
         _ = await resizer.apply(aa(150))
         mac.wins[7]?.fullScreen = true
         #expect(resizer.restoreAll().map(\.status) == [.pending])
@@ -117,20 +102,12 @@ struct WindowAaReviewTests {
         defer { try? FileManager.default.removeItem(at: blocker) }
         let url = blocker.appendingPathComponent("Host").appendingPathComponent(WindowLedgerStore.fileName)
 
-        let mac = FakeMac()
-        mac.add(7, home)
-        let resizer = WindowAaResizer(system: mac, store: WindowLedgerStore(url: url))
-        await resizer.captureTargetChanged(windowID: 7)
+        let (mac, resizer) = await shared(store: WindowLedgerStore(url: url))
         let result = await resizer.apply(aa(150))
         #expect(result.status == .refused && mac.frameOf(7) == home && mac.writes.isEmpty)
-        #expect(resizer.store.isEmpty && resizer.fittedInPlace.isEmpty, "nothing half-recorded in memory either")
+        #expect(resizer.store.entries.isEmpty && resizer.fittedInPlace.isEmpty, "nothing half-recorded in memory either")
 
-        let staged = FakeMac()
-        staged.add(7, home)
-        let provider = FakeStageProvider(mac: staged)
-        let stageResizer = WindowAaResizer(system: staged, store: WindowLedgerStore(url: url), stageProvider: provider,
-                                           preferStage: true)
-        await stageResizer.captureTargetChanged(windowID: 7)
+        let (staged, _, stageResizer) = await staging(store: WindowLedgerStore(url: url))
         let onStage = await stageResizer.apply(aa(150))
         #expect(onStage.status == .refused && !onStage.staged && staged.frameOf(7) == home)
         #expect(stageResizer.stage?.stagedWindowID == nil)
@@ -159,11 +136,7 @@ struct WindowAaReviewTests {
 
     @Test("A staged step while the app beachballs: the session's end still puts it home")
     func busyAppDuringAStagedStep() async {
-        let mac = FakeMac()
-        mac.add(7, home)
-        let provider = FakeStageProvider(mac: mac)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger(), stageProvider: provider, preferStage: true)
-        await resizer.captureTargetChanged(windowID: 7)
+        let (mac, _, resizer) = await staging()
         #expect(await resizer.apply(aa(150)).staged)
         mac.busy = true
         let step = await resizer.apply(aa(100, seq: 2))
@@ -174,16 +147,12 @@ struct WindowAaReviewTests {
         let ended = await resizer.captureTargetChanged(windowID: 0)
         await resizer.stage?.waitForAfterLook()
         #expect(ended.map(\.status) == [.off])
-        #expect(mac.frameOf(7) == home && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.store.entries.isEmpty)
     }
 
     @Test("A staged step while the app beachballs, then another step: home is the real one, never the stage's")
     func busyAppThenAnotherStep() async {
-        let mac = FakeMac()
-        mac.add(7, home)
-        let provider = FakeStageProvider(mac: mac)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger(), stageProvider: provider, preferStage: true)
-        await resizer.captureTargetChanged(windowID: 7)
+        let (mac, _, resizer) = await staging()
         #expect(await resizer.apply(aa(150)).staged)
         mac.busy = true
         _ = await resizer.apply(aa(100, seq: 2))
@@ -194,7 +163,7 @@ struct WindowAaReviewTests {
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.original == home)
         _ = await resizer.captureTargetChanged(windowID: 0)
         await resizer.stage?.waitForAfterLook()
-        #expect(mac.frameOf(7) == home && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.store.entries.isEmpty)
     }
 
     @Test("A window not staged takes the ledger's staged home over the frame it was left at")
@@ -213,10 +182,10 @@ struct WindowAaReviewTests {
         #expect(mac.frameOf(7) == home)
     }
 
-    // MARK: The file's durability
+    // MARK: The file
 
-    @Test("Atomic writes still land whole (F_FULLFSYNC, the directory flushed); the lock file is 0600 beside it")
-    func durableWrite() throws {
+    @Test("Atomic writes land whole, no temporary file left; the lock file is 0600 beside it")
+    func atomicWrite() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("darko-ledger-sync-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent(WindowLedgerStore.fileName)
@@ -230,6 +199,67 @@ struct WindowAaReviewTests {
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         store.releaseLock()
         #expect(!store.holdsLock && WindowLedgerStore(url: url).acquireLock())
+    }
+
+    // MARK: Random sessions
+
+    /// SplitMix64: a failing session runs again by its seed.
+    private struct Seeded: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9e37_79b9_7f4a_7c15
+            let a = (state ^ (state >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            let b = (a ^ (a >> 27)) &* 0x94d0_49bb_1331_11eb
+            return b ^ (b >> 31)
+        }
+    }
+
+    @Test("Random sessions: a window the Host lets go is home, or its own size where the person moved it")
+    func randomSessions() async {
+        for seed: UInt64 in 0..<300 {
+            var g = Seeded(state: seed)
+            let (mac, provider, resizer) = await staging()
+            mac.add(8, R(600, 300, 700, 500), pid: 200, minSize: CGSize(width: 500, height: 400))
+            var homes = mac.wins.mapValues(\.frame)
+            var moved: Set<CGWindowID> = []                                  // by the person, while the Host had it sized
+            func check() {
+                let held = resizer.fittedInPlace.union(resizer.restorePending).union(resizer.stage?.stagedWindowID.map { [$0] } ?? [])
+                for id in mac.wins.keys where !held.contains(id) {
+                    if moved.remove(id) != nil { homes[id]?.origin = mac.wins[id]!.frame.origin }
+                    #expect(mac.frameOf(id) == homes[id], "seed \(seed), window \(id)")
+                }
+            }
+            for _ in 0..<30 {
+                let id: CGWindowID = Bool.random(using: &g) ? 7 : 8
+                switch Int.random(in: 0..<10, using: &g) {
+                case 0...3:
+                    _ = await resizer.apply(aa(DarkoWindowAaSet.allowedAaX100.randomElement(using: &g)!, .random(in: 300...1400, using: &g),
+                                               .random(in: 300...1000, using: &g), window: id))
+                case 4: _ = await resizer.apply(off(id))
+                case 5: await resizer.captureTargetChanged(windowID: [0, 7, 8].randomElement(using: &g))
+                case 6:
+                    mac.locked.toggle()
+                    resizer.screenLockChanged(locked: mac.locked)
+                case 7: resizer.preferStage.toggle()
+                case 8:
+                    provider.hostVirtualDisplayActive.toggle()
+                    resizer.hostVirtualDisplayChanged(active: provider.hostVirtualDisplayActive)
+                default:                                                     // the person moves it, on the display
+                    if mac.locked || resizer.stage?.stagedWindowID == id || resizer.restorePending.contains(id) { continue }
+                    mac.wins[id]?.frame.origin = CGPoint(x: .random(in: 0...300, using: &g), y: .random(in: 25...140, using: &g))
+                    if resizer.fittedInPlace.contains(id) { moved.insert(id) } else { homes[id] = mac.frameOf(id) }
+                }
+                await resizer.stage?.waitForAfterLook()
+                check()
+            }
+            mac.locked = false
+            resizer.screenLockChanged(locked: false)
+            await resizer.captureTargetChanged(windowID: nil)
+            await resizer.stage?.waitForAfterLook()
+            check()
+            #expect(resizer.fittedInPlace.isEmpty && resizer.restorePending.isEmpty && resizer.store.entries.isEmpty, "seed \(seed)")
+            #expect(resizer.stage?.display == nil, "seed \(seed)")
+        }
     }
 }
 #endif

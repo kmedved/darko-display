@@ -1,4 +1,4 @@
-// Darko Host: the Zero-VPN relay (transport blueprint §3.4). DarkoRelay's `RelayHost` keeps this Host's room open at
+// Darko Host: the Zero-VPN relay. DarkoRelay's `RelayHost` keeps this Host's room open at
 // the signaling Worker, publishes the approved viewers, answers each one with an ICE session, and hands the connected
 // path to Glass Act (`HostControls.attachRemotePath`: approved non-agent keys only, never a prompt or sign-in). The
 // Host's key never leaves `HostController`: hellos are signed through `signWithHostKey`.
@@ -50,18 +50,20 @@ final class HostRelay {
             problem = "This Mac’s key isn’t loaded"
             return
         }
-        let signer: ClosureRelaySigner
+        let signer: RelaySigner
         do {
-            signer = try ClosureRelaySigner(publicKeyX963: publicKey) { [weak controller] message in
-                controller?.signWithHostKey(message)
+            signer = try RelaySigner(publicKeyX963: publicKey) { [weak controller] message in
+                guard let signature = controller?.signWithHostKey(message) else {
+                    throw RelaySignerError("the Host's key refused to sign")
+                }
+                return signature
             }
         } catch {
             problem = "This Mac’s key can’t sign for the relay"
             return
         }
         let relay = RelayHost(
-            configuration: RelayHost.Configuration(baseURL: base, deviceName: HostPresence.computerName),
-            signer: signer,
+            baseURL: base, signer: signer, deviceName: HostPresence.computerName,
             attachRemotePath: { [weak controller] transport in
                 guard let controller else { return transport.cancel() }
                 controller.attachRemotePath(transport)
@@ -88,17 +90,6 @@ final class HostRelay {
 
     // MARK: Settings
 
-    /// The device's own switch (unset: on), apart from whether a Worker is configured.
-    static var deviceSettingOn: Bool {
-        let defaults = UserDefaults.standard
-        return defaults.object(forKey: RelayDefaults.relayEnabledKey) == nil
-            || defaults.bool(forKey: RelayDefaults.relayEnabledKey)
-    }
-
-    static func setDeviceSetting(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: RelayDefaults.relayEnabledKey)
-    }
-
     /// The URL as this Mac has it set (its override), else the build's default.
     static var configuredURLText: String {
         UserDefaults.standard.string(forKey: RelayDefaults.signalingURLOverrideKey)
@@ -108,7 +99,7 @@ final class HostRelay {
     // MARK: Status (the status menu)
 
     var menuStatus: (title: String, detail: String, symbol: String) {
-        guard Self.deviceSettingOn else {
+        guard RelayDefaults.isOnForDevice() else {
             return ("Zero-VPN Relay: Off", "Viewers reach this Mac on its network or Tailscale only", "network.slash")
         }
         guard let relay, let baseURL else {

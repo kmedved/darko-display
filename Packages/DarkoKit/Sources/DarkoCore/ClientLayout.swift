@@ -1,4 +1,4 @@
-// The client's layout from device form and Duo posture (UI blueprint §8). Pure: the app reads the posture with
+// The client's layout from device form and Duo posture. Pure: the app reads the posture with
 // SillPosture (Apache-2.0, a separate package) and hands it over as a `PostureInput`, so DarkoKit never depends on
 // SillDerived.
 import CoreGraphics
@@ -34,8 +34,6 @@ public struct PostureInput: Equatable, Sendable {
         self.verticalBand = verticalBand
         self.hingeReported = hingeReported
     }
-
-    public static let unknown = PostureInput(pose: .unknown, hingeReported: false)
 }
 
 /// Where the session UI is laid out.
@@ -81,22 +79,6 @@ public enum ClientLayout: Equatable, Sendable {
     }
 
     public var isPhone: Bool { self == .phonePortrait || self == .phoneLandscape }
-
-    /// The layout shows the input deck (click column, trackpad, modifier band) below the picture.
-    public var hasDeck: Bool {
-        switch self {
-        case .phonePortrait, .duoFlatPortrait, .duoLaptop: true
-        default: false
-        }
-    }
-
-    /// The fold band nothing interactive may sit on.
-    public var foldBand: CGRect? {
-        switch self {
-        case let .duoLaptop(fold), let .duoBook(fold): fold
-        default: nil
-        }
-    }
 }
 
 public enum ClientLayoutResolver {
@@ -144,39 +126,22 @@ public enum ClientLayoutResolver {
     }
 }
 
-/// What a layout change asks of the session (UI blueprint §8, "Transition rules"). The session is always kept.
+/// What a layout change asks of the session, which is always kept.
 public struct LayoutTransition: Equatable, Sendable {
     /// `controller.releaseHeldInput()` and `trackpad.releaseAll()`.
-    public var releasesHeldInput: Bool
-    /// Entering the cover: stop sending geometry (`GeometryPolicy` returns nil there anyway).
-    public var freezesGeometry: Bool
-    /// Entering the cover: keep the inner screen's presentation to restore later.
-    public var savesPresentation: Bool
-    /// Leaving the cover: bring the saved presentation back.
-    public var restoresPresentation: Bool
+    public var releasesHeldInput = false
     /// After `settleDelay`, send a pane-sized request (only a `.fitted` source changes with the pane).
-    public var resendsGeometryAfterSettle: Bool
+    public var resendsGeometryAfterSettle = false
 
     /// Geometry requests wait this long after a layout change (the iPad's `noteSizeMaybeSettled` pattern).
     public static let settleDelay: Double = 0.5
 
-    public static let none = LayoutTransition(releasesHeldInput: false, freezesGeometry: false,
-                                              savesPresentation: false, restoresPresentation: false,
-                                              resendsGeometryAfterSettle: false)
+    public static let none = LayoutTransition()
 
     public static func between(_ old: ClientLayout?, _ new: ClientLayout, source: SourceSelection) -> LayoutTransition {
         guard let old, old != new else { return .none }
-        let fitted = source.isFitted
-        if old.kind == new.kind {
-            // The same posture with a moved fold (hinge reports repeat while settling): relayout only.
-            return LayoutTransition(releasesHeldInput: false, freezesGeometry: false, savesPresentation: false,
-                                    restoresPresentation: false, resendsGeometryAfterSettle: fitted && !new.isCover)
-        }
-        if new.isCover {
-            return LayoutTransition(releasesHeldInput: true, freezesGeometry: true, savesPresentation: true,
-                                    restoresPresentation: false, resendsGeometryAfterSettle: false)
-        }
-        return LayoutTransition(releasesHeldInput: true, freezesGeometry: false, savesPresentation: false,
-                                restoresPresentation: old.isCover, resendsGeometryAfterSettle: fitted)
+        // The same posture with a moved fold (hinge reports repeat while settling) is a relayout only.
+        return LayoutTransition(releasesHeldInput: old.kind != new.kind,
+                                resendsGeometryAfterSettle: source.isFitted && !new.isCover)
     }
 }

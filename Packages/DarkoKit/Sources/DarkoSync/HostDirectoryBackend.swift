@@ -1,4 +1,4 @@
-// The host directory's backends (UI blueprint §13). The app picks one with `#if DARKO_CLOUDKIT`, because a SwiftPM
+// The host directory's backends. The app picks one with `#if DARKO_CLOUDKIT`, because a SwiftPM
 // package can't see app compilation conditions: `CloudHostDirectory` in team-signed builds, `LocalHostDirectory`
 // (this file) in unsigned and Simulator builds.
 import Foundation

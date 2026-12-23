@@ -1,6 +1,6 @@
 // Darko Viewer: "Copy Diagnostics (for AI)…" (Help menu, Settings › Picture). A window shows exactly the text that
-// would be copied: the allowlisted `RedactedDiagnostics` (no address, host name, full key, token, clipboard or log
-// line), read from the session and the saved Macs without changing either. Copy to Clipboard copies that text only.
+// would be copied: the allowlisted `RedactedDiagnostics`, read from the session and the saved Macs without changing
+// either.
 
 import AppKit
 import DarkoCore
@@ -11,44 +11,19 @@ import GlassActTransport
 import SwiftUI
 
 extension DarkoViewerExtension {
-    /// The diagnostics now. Reads only.
+    /// The diagnostics now.
     func redactedDiagnostics() -> RedactedDiagnostics {
         let session = diagnosticsSession()
         let directory = self.directory.diagnostics
-        var hints = directory.hints
-        if session.connected {
-            if session.routeClass == .relay { hints.append(.relayedPath) }
-            if (session.rttMs ?? 0) > 100 { hints.append(.slowLink) }
-            if (session.inputLease?.totalDropped ?? 0) > 0 { hints.append(.inputLeaseDrops) }
-        }
         let key = (try? QUICIdentity.existingForApp(directory: AppPaths.dataDirectory, name: "viewer-identity"))?
             .flatMap { try? QUICIdentity.fingerprint(of: $0.identity) }
-        return RedactedDiagnostics(app: .macViewer, build: ViewerFleetFiles.buildStamp,
+        return RedactedDiagnostics(app: .macViewer, build: BuildInfo.fleetStamp,
                                    localKey: key.map(QUICIdentity.keyString), session: session, directory: directory,
-                                   hints: hints)
+                                   hints: directory.hints + session.hints)
     }
 
-    /// The session's path class, picture, timing and input lease, as diagnostics.
     func diagnosticsSession() -> RedactedDiagnostics.Session {
-        let darko = settings.session
-        let counters = darko.inputLeaseCounters
-        let lease = RedactedDiagnostics.InputLease(
-            droppedAwaitingFirstLease: counters.droppedAwaitingFirstLease,
-            droppedLeaseExpired: counters.droppedLeaseExpired,
-            droppedGenerationChanged: counters.droppedGenerationChanged,
-            droppedDetached: counters.droppedDetached, droppedByAppGate: counters.droppedByAppGate,
-            leasesDroppedWaiting: counters.leasesDroppedWaiting,
-            lastRecoveryMs: darko.inputLeaseRecovery?.durationUS.map { Int($0 / 1000) })
-        guard live.connected, let controller = live.controller else {
-            return RedactedDiagnostics.Session(connected: false, routeClass: .none, inputLease: lease)
-        }
-        var session = RedactedDiagnostics.Session(
-            connected: true, routeClass: Self.routeClass(controller.pathInfo, host: live.host),
-            fidelityMode: .init(darko.fidelityMode), rttMs: controller.transportRTTMedianUS.map { Double($0) / 1000 },
-            processingMs: controller.glassToGlassMedianMS(), inputLease: lease)
-        session.apply(darko.fidelityState)
-        if darko.isBestEffortStrictLossless { session.fidelityStatus = .bestEffort }
-        return session
+        settings.session.diagnostics(controller: live.controller) { Self.routeClass($0, host: live.host) }
     }
 
     /// The path as a class: relayed, peer-to-peer Wi-Fi, USB, an internet ICE pair, or a direct address's kind.
@@ -58,7 +33,7 @@ extension DarkoViewerExtension {
         case .peerToPeer: return .awdl
         case .usb: return .usb
         case .ice: return .direct
-        case .udp: return (host.map(RelayPathLabel.inferredKind(forHost:)) ?? .lan) == .lan ? .lan : .tailscale
+        case .udp: return (host.map(HostAddress.Kind.inferred(forHost:)) ?? .lan) == .lan ? .lan : .tailscale
         }
     }
 
@@ -134,26 +109,5 @@ struct DiagnosticsView: View {
         }
         .padding(18)
         .frame(minWidth: 480, minHeight: 360)
-    }
-}
-
-/// A menu item that runs a closure.
-@MainActor
-final class ViewerActionMenuItem: NSMenuItem {
-    private let handler: @MainActor () -> Void
-
-    init(title: String, handler: @escaping @MainActor () -> Void) {
-        self.handler = handler
-        super.init(title: title, action: #selector(ViewerActionMenuItem.fire(_:)), keyEquivalent: "")
-        target = self
-    }
-
-    @available(*, unavailable)
-    required init(coder: NSCoder) {
-        fatalError("ViewerActionMenuItem is made in code")
-    }
-
-    @objc private func fire(_ sender: Any?) {
-        handler()
     }
 }

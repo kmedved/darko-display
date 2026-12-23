@@ -1,10 +1,6 @@
-// darko-display (MIT). Aa (UI blueprint §7.3): how big the Mac's text is with Fit to Screen — device points per Mac
-// point, five detents (0.5 … 1.5, no Off). Sill's `TextScaleControl` (SillTextScaleUI, Apache-2.0) draws the button and
-// its ruler; the model snaps the value and, after `AaScale.debounce` (400 ms) without another change, resizes the
-// virtual display in place. Dimmed, with a VoiceOver hint, for any other Source.
-// M2 (extras blueprint §4.6): with Single Window on a Host that sizes windows (Per-Window Aa), the same control sets
-// the shared window's Aa instead (`SessionModel.setWindowAa`, sent as `darko.setWindowAa` after the same 400 ms), and
-// its ruler offers Off (the window back at its own size) unless the window is staged on the Mac's virtual display.
+// darko-display (MIT). Aa: how big the Mac's text is, in device points per Mac point. It sizes the virtual display with
+// Fit to Screen, or the shared window on a Host that sizes windows (Per-Window Aa, whose ruler also offers Off); dimmed
+// for any other Source. Sill's `TextScaleControl` (SillTextScaleUI, Apache-2.0) draws the button and its ruler.
 import DarkoCore
 import SillTextScaleUI
 import SwiftUI

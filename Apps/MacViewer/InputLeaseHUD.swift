@@ -1,12 +1,6 @@
-// Darko Viewer: the input lease's pause (Astra §9). While the lease holds input back (`DarkoViewerSession`
-// `inputLeasePaused`: the lease aged out, or the Host moved to a new generation after a wake), a small pill at the top
-// of the session's picture says so: "Connection paused" or "Resyncing with the Mac…". It never takes a click or the
-// keyboard, and goes as soon as the Host acknowledges the resync.
-//
-// Wave 10C: drawn inside the session window by the Viewer (`ViewerAppControls.showSessionStatus`, a pill in its
-// `CanvasView`), no longer a child panel of its own: it moves, resizes and goes full screen with the picture, makes no
-// window at the moment input pauses, and goes with the session window. A pause before that window opens shows as it
-// does.
+// Darko Viewer: "Connection paused" or "Resyncing with the Mac…" while the input lease holds input back
+// (`DarkoViewerSession.inputLeasePaused`). The Viewer draws it inside the session window, so it moves with the picture
+// and never takes a click or the keyboard.
 
 import AppKit
 

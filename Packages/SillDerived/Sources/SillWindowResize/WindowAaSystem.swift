@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Everything per-window Aa asks of the Mac, behind one protocol so WindowAaResizer, WindowStage and
-// WindowLedgerStore run unchanged over a stand-in Mac in the tests. AXWindowAaSystem is the real one:
-// Accessibility through WindowSizer (Sill-derived), the window server, the process table, the boot
-// session and the displays. System frameworks only.
+// WindowLedgerStore run unchanged over a stand-in Mac in the tests. AXWindowAaSystem is the real one.
 
 #if os(macOS)
-public import AppKit
+import AppKit
 import ApplicationServices
 public import CoreGraphics
 import Darwin
@@ -33,8 +31,8 @@ public struct WindowIdentity: Equatable, Codable, Sendable {
 
 /// The Mac as per-window Aa sees it: WindowRestore's reads and writes (`Access`, `W` one window's
 /// handle) plus the permissions, the window server, the processes, the displays, the cursor and the
-/// clock. A reference type, so the orchestrator, its stage and the ledger share one.
-public protocol WindowAaSystem: AnyObject, WindowRestore.Access {
+/// clock.
+public protocol WindowAaSystem: WindowRestore.Access {
     // MARK: Permissions and the session
     /// Accessibility is granted (`AXIsProcessTrusted`).
     func isTrusted() -> Bool
@@ -162,23 +160,20 @@ public enum MacSystemProbe {
 public final class AXWindowAaSystem: @MainActor WindowAaSystem {
     public typealias W = WindowSizer.Placement
 
-    public let sizer: WindowSizer
-    private var windows: WindowSizer.AXWindows { WindowSizer.AXWindows(sizer: sizer) }
+    private let sizer: WindowSizer
 
-    public init(sizer: WindowSizer = WindowSizer()) {
-        self.sizer = sizer
-    }
+    init(sizer: WindowSizer) { self.sizer = sizer }
 
     // MARK: WindowRestore.Access
 
-    public func frame(_ w: W) -> CGRect? { windows.frame(w) }
-    public func isFullScreen(_ w: W) -> Bool { windows.isFullScreen(w) }
-    public func isListed(_ w: W) -> Bool { windows.isListed(w) }
-    public func visibleArea(around r: CGRect) -> CGRect? { windows.visibleArea(around: r) }
-    public func setPosition(_ w: W, _ p: CGPoint) -> WindowRestore.Write { windows.setPosition(w, p) }
-    public func setSize(_ w: W, _ s: CGSize) -> WindowRestore.Write { windows.setSize(w, s) }
-    public func put(_ w: W, at frame: CGRect) -> Bool { windows.put(w, at: frame) }
-    public func name(_ w: W) -> String { windows.name(w) }
+    public func frame(_ w: W) -> CGRect? { WindowSizer.frame(of: w.element) }
+    public func isFullScreen(_ w: W) -> Bool { WindowSizer.isFullScreen(w.element) }
+    public func isListed(_ w: W) -> Bool { WindowSizer.liveBounds(of: w.windowID) != nil }
+    public func visibleArea(around r: CGRect) -> CGRect? { WindowSizer.visibleArea(around: r) }
+    public func setPosition(_ w: W, _ p: CGPoint) -> WindowRestore.Write { WindowSizer.write(WindowSizer.set(w.element, position: p)) }
+    public func setSize(_ w: W, _ s: CGSize) -> WindowRestore.Write { WindowSizer.write(WindowSizer.set(w.element, size: s)) }
+    public func put(_ w: W, at frame: CGRect) -> Bool { sizer.restore(w, to: frame) }
+    public func name(_ w: W) -> String { WindowRestore.name(app: w.appName, title: w.title) }
 
     // MARK: WindowAaSystem
 
@@ -206,7 +201,6 @@ public final class AXWindowAaSystem: @MainActor WindowAaSystem {
         let listed = WindowSizer.listedWindow(windowID)
         let title = WindowSizer.string(of: element, kAXTitleAttribute) ?? listed?.title ?? ""
         return WindowSizer.Placement(windowID: windowID, pid: pid, element: element,
-                                     originalFrame: WindowSizer.frame(of: element) ?? frame,
                                      appName: listed?.ownerName ?? NSRunningApplication(processIdentifier: pid)?.localizedName ?? "?",
                                      title: title)
     }

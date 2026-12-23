@@ -1,5 +1,5 @@
 // swift-tools-version: 6.4
-// DarkoDirect — darko-display's nearby links under Glass Act's QUIC (Milestone 3) (MIT).
+// DarkoDirect — darko-display's nearby links under Glass Act's QUIC (MIT).
 //
 // - USB: the iPhone or iPad's USB-C network interface (CDC NCM, IPv6 link-local). The Viewer finds the Host on a
 //   wired interface through the `_glassact._udp` browse (`DirectLinks`) and dials it pinned to that interface
@@ -29,6 +29,8 @@ let package = Package(
     platforms: [.macOS("14.4"), .iOS("27.0")],
     products: [
         .library(name: "DarkoDirect", targets: ["DarkoDirect"]),
+        // For test targets only.
+        .library(name: "DarkoTestSupport", targets: ["DarkoTestSupport"]),
     ],
     dependencies: [
         .package(path: "../../vendor/glassact"),
@@ -45,10 +47,17 @@ let package = Package(
             ],
             swiftSettings: strictLibrary
         ),
+        .target(
+            name: "DarkoTestSupport",
+            dependencies: [.product(name: "GlassActViewer", package: "glassact")],
+            path: "Tests/DarkoTestSupport",
+            swiftSettings: strictLibrary
+        ),
         .testTarget(
             name: "DarkoDirectTests",
             dependencies: [
                 "DarkoDirect",
+                "DarkoTestSupport",
                 .product(name: "GlassActViewer", package: "glassact"),
                 .product(name: "DarkoSync", package: "DarkoKit"),
             ],

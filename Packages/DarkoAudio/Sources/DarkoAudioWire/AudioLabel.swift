@@ -2,12 +2,8 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/StreamProtocol/SafeText.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Renamed SafeText.label to AudioLabel.clean; kept only the label function.
-// - The limit is in UTF-8 bytes as well as characters (the wire's `labelLen u8` is a byte count, at
-//   most 64): characters are kept whole until the next would pass either bound.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 /// Text the other side supplies (an app's name) before it reaches a log line or the UI. An app may be
 /// named anything: newlines that forge log lines, bidirectional overrides, or a megabyte of name.

@@ -2,8 +2,8 @@ import DarkoCore
 import Foundation
 import Testing
 
-/// DEC-05 / DEC-06: the diagnostics for AI are an allowlist. Round-trips, reads the same every time, and never
-/// carries an address, a host name, a full key or a token, even when the sanitizers are handed one.
+/// The diagnostics for AI are an allowlist: they read the same every time, and never carry an address, a host name, a
+/// full key or a token, even when the sanitizers are handed one.
 @Suite("Redacted diagnostics")
 struct RedactedDiagnosticsTests {
     /// A key string's shape: "ga1" and 58 Bech32 characters.
@@ -34,16 +34,18 @@ struct RedactedDiagnosticsTests {
                             hints: [.grantScreenRecording, .relayOffline])
     }
 
-    @Test func roundTripsThroughJSON() throws {
-        for diagnostics in [Self.viewer(), Self.host()] {
-            let decoded = try RedactedDiagnostics.decode(json: diagnostics.jsonData())
-            #expect(decoded == diagnostics)
-            #expect(decoded.formattedText() == diagnostics.formattedText())
+    @Test func jsonKeys() throws {
+        guard case let .object(viewer) = try FleetJSON(encoding: Self.viewer()),
+              case let .object(host) = try FleetJSON(encoding: Self.host()) else {
+            Issue.record("an object")
+            return
         }
-        let json = String(decoding: try Self.viewer().jsonData(), as: UTF8.self)
-        #expect(json.contains(#""schemaVersion" : 1"#))
-        #expect(json.contains(#""routeClass" : "LAN""#))
-        #expect(json.contains(#""hints" : ["#) && json.contains("unsent_directory_changes"))
+        #expect(viewer.keys.sorted() == ["app", "arch", "build", "directory", "generatedAt", "hints", "localKeyAbbrev",
+                                         "os", "schemaVersion", "session"])
+        #expect(host.keys.sorted() == ["app", "arch", "build", "generatedAt", "hints", "host", "os", "schemaVersion",
+                                       "session"])
+        #expect(viewer["schemaVersion"] == 1 && viewer["hints"] == ["unsent_directory_changes"])
+        #expect(viewer["generatedAt"] == .string(Date(timeIntervalSince1970: 1_797_000_000).formatted(.iso8601)))
     }
 
     @Test func formatsTheSameEveryTime() {
@@ -69,6 +71,16 @@ struct RedactedDiagnosticsTests {
         unknown.host?.screenRecording = nil
         #expect(unknown.formattedText().contains("Permissions: Screen Recording unknown · Accessibility granted"))
         #expect(hostText.split(separator: "\n").count <= 25)
+    }
+
+    @Test func aConnectedSessionsHints() {
+        var session = RedactedDiagnostics.Session(connected: true, routeClass: .relay, rttMs: 100.1,
+                                                  inputLease: .init(droppedLeaseExpired: 1))
+        #expect(session.hints == [.relayedPath, .slowLink, .inputLeaseDrops])
+        session.connected = false
+        #expect(session.hints.isEmpty)
+        #expect(RedactedDiagnostics.Session(connected: true, routeClass: .lan, rttMs: 100, inputLease: .init())
+            .hints.isEmpty)
     }
 
     @Test func keysAreOnlyEverAbbreviated() {
@@ -111,20 +123,12 @@ struct RedactedDiagnosticsTests {
                 generatedAt: Self.at, app: .iOSViewer, build: "26.12.0 (\(raw), \(raw))", os: "iOS 27.2 \(raw)",
                 arch: raw, localKey: raw, session: Self.viewer().session,
                 directory: .init(syncStatus: .local, savedHostCount: 1), hints: RedactedDiagnostics.Hint.allCases)
-            let decoded = try RedactedDiagnostics.decode(json: diagnostics.jsonData())
-            for output in [diagnostics.formattedText(), String(decoding: try diagnostics.jsonData(), as: UTF8.self),
-                           decoded.formattedText()] {
+            let json = String(decoding: try FleetFiles.makeEncoder().encode(diagnostics), as: UTF8.self)
+            for output in [diagnostics.formattedText(), json] {
                 #expect(!output.contains(raw), "\(raw)")
                 #expect(Self.leaks(output).isEmpty, "\(Self.leaks(output)) in \(output)")
             }
         }
-        // A file edited by hand: decoding sanitizes again.
-        var json = String(decoding: try Self.viewer().jsonData(), as: UTF8.self)
-        json = json.replacingOccurrences(of: "macOS 27.3.0", with: "macOS 27.3.0 studio.local 10.0.0.2")
-            .replacingOccurrences(of: Self.shortKey, with: Self.hexKey)
-        let edited = try RedactedDiagnostics.decode(json: Data(json.utf8))
-        #expect(edited.os == "?" && edited.localKeyAbbrev == nil)
-        #expect(Self.leaks(edited.formattedText()).isEmpty)
     }
 
     /// What looks like an IPv4 or IPv6 address, a host name, a 64-hex key, a whole `ga1` key or a token.

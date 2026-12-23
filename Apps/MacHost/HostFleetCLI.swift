@@ -1,8 +1,7 @@
-// Darko Host's fleet command line (DEC-05 / DEC-06): `Darko Host --fleet <verb>`, run straight from SSH (the Host
-// isn't sandboxed) or through scripts/darko-fleet. It runs before AppKit or any listener starts (`handleHostCLI`) and
-// never makes a key: the identity is looked up as it is (`FleetIdentity`). Approvals are edited in `approved_viewers`
-// under its `FileStoreLock`, then `approvals.rev` is raised and a running Host confirms in `approvals.applied`
-// (`HostApprovalsWatcher`). A change is only described (exit 10) until `--yes`. Exit codes: `FleetExit`.
+// Darko Host's fleet command line: `Darko Host --fleet <verb>`, run straight from SSH (the Host isn't sandboxed) or
+// through scripts/darko-fleet, before AppKit or any listener starts (`handleHostCLI`). Approvals are edited in
+// `approved_viewers` under its `FileStoreLock`, then `approvals.rev` is raised and a running Host confirms in
+// `approvals.applied` (`HostApprovalsWatcher`). A change is only described (exit 10) until `--yes`.
 
 import CoreGraphics
 import DarkoCore
@@ -11,114 +10,50 @@ import GlassActTransport
 
 @MainActor
 enum HostFleetCLI {
-    static let usage = FleetCLIRunner.usageText(tool: "Darko Host", verbs: [
-        "doctor                     Is this Mac ready: console user, key (test signature), permissions, Host",
-        "status                     Build, displays, permissions, key, approvals, the running Host and its relay",
-        "diag                       Diagnostics for AI: allowlisted, no addresses, names or keys",
-        "identity                   This Host's key (ga1…), its 64-hex ID and where it's kept (never makes one)",
-        "approvals list             The approved viewers",
-        "approvals add <key> [--name <name>] [--view-only] [--yes]",
-        "approvals revoke <key> [--yes]",
-        "",
+    static let cli = FleetCLI(tool: "Darko Host", verbs: [
+        FleetVerb(path: "doctor",
+                  help: "Is this Mac ready: console user, key (test signature), permissions, Host") { _ in doctor() },
+        FleetVerb(path: "status",
+                  help: "Build, displays, permissions, key, approvals, the running Host and its relay") { _ in status() },
+        FleetVerb(path: "diag", help: "Diagnostics for AI: allowlisted, no addresses, names or keys") { _ in diag() },
+        FleetVerb(path: "identity",
+                  help: "This Host's key (ga1…), its 64-hex ID and where it's kept (never makes one)") { _ in
+            .identity(name: "identity")
+        },
+        FleetVerb(path: "approvals list", help: "The approved viewers") { _ in listApprovals() },
+        FleetVerb(path: "approvals add", operands: 1, options: ["name"], flags: ["view-only"],
+                  syntax: "<key> [--name <name>] [--view-only] [--yes]") { args in
+            await change(.add(name: args.value("name"), viewOnly: args.flags.contains("view-only")), args)
+        },
+        FleetVerb(path: "approvals revoke", operands: 1, syntax: "<key> [--yes]") { await change(.revoke, $0) },
+    ], notes: [
         "<key> is a ga1… key string or 64 hex digits. Changes need --yes; --dry-run only describes them.",
         "Exit: 0 ok · 1 error · 2 usage · 10 needs --yes · 20 not ready · 30 unconfirmed · 40 key mismatch",
-    ])
+    ], reads: "approved_viewers")
 
     /// How long a change waits for the running Host's `approvals.applied`.
-    static let applyTimeout: Duration = .seconds(5)
-
-    static func run(_ args: [String]) -> Int32 {
-        FleetCLIRunner.run(args, valueOptions: ["name"], flags: ["view-only"], usage: usage) { await dispatch($0) }
-    }
-
-    static func dispatch(_ args: FleetArguments) async -> FleetResult {
-        let p = args.positionals
-        do {
-            switch p.prefix(2).joined(separator: " ") {
-            case "doctor" where p.count == 1:
-                try args.requireOnly([])
-                return doctor()
-            case "status" where p.count == 1:
-                try args.requireOnly([])
-                return status()
-            case "diag" where p.count == 1:
-                try args.requireOnly([])
-                return diag()
-            case "identity" where p.count == 1:
-                try args.requireOnly([])
-                return identity()
-            case "approvals list" where p.count == 2:
-                try args.requireOnly([])
-                return listApprovals()
-            case "approvals add" where p.count == 3:
-                try args.requireOnly(["name", "view-only"])
-                return await change(.add(name: args.value("name"), viewOnly: args.flags.contains("view-only")),
-                                    key: p[2], args: args)
-            case "approvals revoke" where p.count == 3:
-                try args.requireOnly([])
-                return await change(.revoke, key: p[2], args: args)
-            default:
-                return .failure(.usage, code: "usage", "Unknown verb “\(p.joined(separator: " "))”.\n\n\(usage)")
-            }
-        } catch {
-            return .failure(.usage, code: "usage", "\(error.message)\n\n\(usage)")
-        }
-    }
+    private static let applyTimeout: Duration = .seconds(5)
 
     // MARK: doctor
 
-    private struct Check {
-        enum State: String { case ok, warn, fail }
-        var name: String
-        var state: State
-        var detail: String
-        var code: String?
-
-        var json: FleetJSON {
-            ["name": .string(name), "state": .string(state.rawValue), "detail": .string(detail),
-             "code": FleetJSON(code)]
-        }
-        var line: String { "  \(state.rawValue.padding(toLength: 5, withPad: " ", startingAt: 0)) \(name): \(detail)" }
-    }
-
     private static func doctor() -> FleetResult {
-        var checks: [Check] = []
-        var hints: [RedactedDiagnostics.Hint] = []
-        let console = FleetConsole.check
-        checks.append(Check(name: "console user", state: Check.State(rawValue: console.state) ?? .warn,
-                            detail: console.detail, code: console.code))
-        if FleetConsole.isOtherUser { hints.append(.noConsoleUser) }
-        switch FleetIdentity.check(name: "identity") {
-        case .success(let identity):
-            checks.append(Check(name: "identity", state: .ok,
-                                detail: "\(FleetKey.short(identity.fingerprint)) in the \(identity.storage.rawValue) · "
-                                    + "test signature verified"))
-        case .failure(let failure):
-            checks.append(Check(name: "identity", state: .fail, detail: failure.message, code: failure.code))
-            if let hint = failure.hint { hints.append(hint) }
-        }
-        let live = HostFleetFiles.liveStatus()
+        let live = HostFleetFiles.Status.live(at: HostFleetFiles.statusURL)
         let permissions = Permissions(live: live)
-        checks.append(permissions.check("screen recording", granted: permissions.screenRecording,
-                                        code: "screen_recording_missing"))
-        checks.append(permissions.check("accessibility", granted: permissions.accessibility,
-                                        code: "accessibility_missing"))
-        if live != nil {
-            if !permissions.screenRecording { hints.append(.grantScreenRecording) }
-            if !permissions.accessibility { hints.append(.grantAccessibility) }
-        }
-        if let live {
-            checks.append(Check(name: "host", state: .ok,
-                                detail: "running (pid \(live.pid)) · "
-                                    + (live.host.listening ? "listening" : "not listening")))
+        let host = if let live {
+            FleetCheck(name: "host", state: .ok, detail: "running (pid \(live.pid)) · "
+                + (live.host.listening ? "listening" : "not listening"))
         } else {
-            checks.append(Check(name: "host", state: .warn, detail: "not running", code: "host_not_running"))
-            hints.append(.hostNotRunning)
+            FleetCheck(name: "host", state: .warn, detail: "not running", code: "host_not_running",
+                       hint: .hostNotRunning)
         }
-        let failed = checks.contains { $0.state == .fail }
-        let text = (["Darko Host doctor"] + checks.map(\.line) + hintLines(hints)).joined(separator: "\n")
-        return FleetResult(failed ? .preflightFailed : .ok, text: text,
-                           json: ["checks": .array(checks.map(\.json)), "hints": hintCodes(hints)])
+        return .doctor("Darko Host doctor", [
+            .console, .identity(name: "identity"),
+            permissions.check("screen recording", granted: permissions.screenRecording,
+                              code: "screen_recording_missing", hint: .grantScreenRecording),
+            permissions.check("accessibility", granted: permissions.accessibility,
+                              code: "accessibility_missing", hint: .grantAccessibility),
+            host,
+        ])
     }
 
     /// Screen Recording and Accessibility: the running Host's own reading when there is one (authoritative), else
@@ -136,20 +71,22 @@ enum HostFleetCLI {
 
         var source: String { fromHost ? "host" : "cli" }
 
-        func check(_ name: String, granted: Bool, code: String) -> Check {
-            if granted { return Check(name: name, state: .ok, detail: "granted" + (fromHost ? "" : " (this process)")) }
-            guard fromHost else {
-                return Check(name: name, state: .warn,
-                             detail: "not granted to this process; open Darko Host to read its own grant", code: code)
+        func check(_ name: String, granted: Bool, code: String, hint: RedactedDiagnostics.Hint) -> FleetCheck {
+            if granted {
+                return FleetCheck(name: name, state: .ok, detail: "granted" + (fromHost ? "" : " (this process)"))
             }
-            return Check(name: name, state: .fail, detail: "not granted to Darko Host", code: code)
+            guard fromHost else {
+                return FleetCheck(name: name, state: .warn, detail: "not granted to this process; open Darko Host to "
+                    + "read its own grant", code: code)
+            }
+            return FleetCheck(name: name, state: .fail, detail: "not granted to Darko Host", code: code, hint: hint)
         }
     }
 
     // MARK: status
 
     private static func status() -> FleetResult {
-        let live = HostFleetFiles.liveStatus()
+        let live = HostFleetFiles.Status.live(at: HostFleetFiles.statusURL)
         let permissions = Permissions(live: live)
         let identity = FleetIdentity.check(name: "identity")
         let approved = approvedViewers().all
@@ -158,8 +95,9 @@ enum HostFleetCLI {
                                                   from: HostFleetFiles.appliedURL)?.revision
         let hints = statusHints(live: live, permissions: permissions, identity: identity, approvedCount: approved.count)
 
-        var lines = ["Darko Host \(buildStamp) · \(RedactedDiagnostics.currentOS) · \(RedactedDiagnostics.currentArch)",
-                     "Console: \(FleetConsole.check.detail)",
+        var lines = ["Darko Host \(BuildInfo.fleetStamp) · \(RedactedDiagnostics.currentOS) · "
+                         + RedactedDiagnostics.currentArch,
+                     "Console: \(FleetConsole.detail)",
                      "Permissions: Screen Recording \(permissions.screenRecording ? "granted" : "missing") · "
                          + "Accessibility \(permissions.accessibility ? "granted" : "missing") "
                          + "(\(permissions.fromHost ? "as the running Host reads them" : "this process"))",
@@ -195,10 +133,10 @@ enum HostFleetCLI {
         }
         let revision = HostFleetFiles.currentRevision()
         lines.append("Approvals revision: \(revision) · applied \(appliedRevision.map(String.init) ?? "never")")
-        lines += hintLines(hints)
+        lines += hints.lines
 
         return FleetResult(text: lines.joined(separator: "\n"), json: [
-            "build": .string(buildStamp), "os": .string(RedactedDiagnostics.currentOS),
+            "build": .string(BuildInfo.fleetStamp), "os": .string(RedactedDiagnostics.currentOS),
             "arch": .string(RedactedDiagnostics.currentArch), "consoleUser": .bool(FleetConsole.state == .thisUser),
             "permissions": ["screenRecording": .bool(permissions.screenRecording),
                             "accessibility": .bool(permissions.accessibility), "source": .string(permissions.source)],
@@ -208,7 +146,7 @@ enum HostFleetCLI {
             "identity": identityJSON, "approvedViewerCount": .int(approved.count), "host": hostJSON,
             "approvals": ["revision": .int(Int(revision)),
                           "appliedRevision": FleetJSON(appliedRevision.map { Int($0) })],
-            "hints": hintCodes(hints),
+            "hints": hints.codes,
         ])
     }
 
@@ -216,7 +154,7 @@ enum HostFleetCLI {
                                     identity: Result<FleetIdentity, FleetIdentity.Failure>,
                                     approvedCount: Int) -> [RedactedDiagnostics.Hint] {
         var hints: [RedactedDiagnostics.Hint] = []
-        if FleetConsole.isOtherUser { hints.append(.noConsoleUser) }
+        if FleetConsole.state == .otherUser { hints.append(.noConsoleUser) }
         if case .failure(let failure) = identity, let hint = failure.hint { hints.append(hint) }
         if live == nil { hints.append(.hostNotRunning) }
         if permissions.fromHost, !permissions.screenRecording { hints.append(.grantScreenRecording) }
@@ -233,13 +171,9 @@ enum HostFleetCLI {
         var main: Bool
     }
 
-    /// The online displays' pixel sizes (`CGGetOnlineDisplayList`).
+    /// The online displays' pixel sizes.
     private static func onlineDisplays() -> [Display] {
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).map { id in
+        onlineDisplayIDs().map { id in
             let mode = CGDisplayCopyDisplayMode(id)
             return Display(width: mode?.pixelWidth ?? CGDisplayPixelsWide(id),
                            height: mode?.pixelHeight ?? CGDisplayPixelsHigh(id), main: CGDisplayIsMain(id) != 0)
@@ -249,7 +183,7 @@ enum HostFleetCLI {
     // MARK: diag
 
     private static func diag() -> FleetResult {
-        let live = HostFleetFiles.liveStatus()
+        let live = HostFleetFiles.Status.live(at: HostFleetFiles.statusURL)
         let permissions = Permissions(live: live)
         let identity = FleetIdentity.check(name: "identity")
         let approvedCount = approvedViewers().count
@@ -259,25 +193,11 @@ enum HostFleetCLI {
             captureKind: .none, relayOnline: false, relayAllowedCount: 0, relayLiveSessions: 0,
             screenRecording: nil, accessibility: nil)
         let diagnostics = RedactedDiagnostics(
-            app: .host, build: buildStamp, localKey: (try? identity.get())?.keyString, session: live?.session ?? .idle,
-            host: host,
+            app: .host, build: BuildInfo.fleetStamp, localKey: (try? identity.get())?.keyString,
+            session: live?.session ?? .idle, host: host,
             hints: statusHints(live: live, permissions: permissions, identity: identity, approvedCount: approvedCount))
         return FleetResult(text: diagnostics.formattedText(),
                            json: ["diagnostics": (try? FleetJSON(encoding: diagnostics)) ?? .null])
-    }
-
-    // MARK: identity
-
-    private static func identity() -> FleetResult {
-        switch FleetIdentity.check(name: "identity") {
-        case .success(let id):
-            return FleetResult(text: "\(id.keyString)\nfingerprint: \(id.fingerprint)\nstorage: \(id.storage.rawValue)",
-                               json: ["key": .string(id.keyString), "fingerprint": .string(id.fingerprint),
-                                      "storage": .string(id.storage.rawValue), "signatureVerified": true])
-        case .failure(let failure):
-            return .failure(.preflightFailed, code: failure.code, failure.message,
-                            json: ["hints": hintCodes(failure.hint.map { [$0] } ?? [])])
-        }
     }
 
     // MARK: approvals
@@ -319,7 +239,8 @@ enum HostFleetCLI {
         }
     }
 
-    private static func change(_ change: Change, key: String, args: FleetArguments) async -> FleetResult {
+    private static func change(_ change: Change, _ args: FleetArguments) async -> FleetResult {
+        let key = args.positionals[2]
         guard let fp = FleetKey.fingerprint(key) else {
             return .failure(.usage, code: "invalid_key", "“\(key)” isn't a ga1… key string or 64 hex digits.")
         }
@@ -348,10 +269,7 @@ enum HostFleetCLI {
                 + ": a connected session with it ends and the relay drops it"
         }
         json["plan"] = .string(plan)
-        guard args.confirmed else {
-            json["dryRun"] = true
-            return FleetResult(.needsConfirmation, text: "Would: \(plan).\nRun again with --yes to apply.", json: json)
-        }
+        guard args.confirmed else { return .dryRun(" \(plan).", json: json) }
 
         let revision: Int64
         do {
@@ -373,7 +291,7 @@ enum HostFleetCLI {
         // The running Host takes it (and confirms), or takes it at its next launch.
         let result: FleetResult
         let status: String
-        if let live = HostFleetFiles.liveStatus() {
+        if let live = HostFleetFiles.Status.live(at: HostFleetFiles.statusURL) {
             if let applied = await waitForApplied(revision, pid: live.pid) {
                 status = "applied"
                 json["sessionsClosed"] = .int(applied.sessionsClosed)
@@ -395,7 +313,7 @@ enum HostFleetCLI {
             result = FleetResult(text: "Done: \(plan).\nDarko Host isn't running: it applies the list at launch.",
                                  json: json)
         }
-        audit(change.verb, ["key": FleetKey.full(fp), "rev": "\(revision)", "result": status])
+        FleetCLI.audit(change.verb, [("key", FleetKey.full(fp)), ("rev", "\(revision)"), ("result", status)])
         var final = result
         final.json["status"] = .string(status)
         return final
@@ -414,24 +332,5 @@ enum HostFleetCLI {
             try? await Task.sleep(for: .milliseconds(100))
         }
         return nil
-    }
-
-    // MARK: Shared
-
-    private static var buildStamp: String {
-        RedactedDiagnostics.sanitizedBuild(version: BuildInfo.version, build: BuildInfo.build, commit: BuildInfo.commit)
-    }
-
-    private static func hintLines(_ hints: [RedactedDiagnostics.Hint]) -> [String] {
-        hints.isEmpty ? [] : ["Hints:"] + hints.map { "- \($0.text)" }
-    }
-
-    private static func hintCodes(_ hints: [RedactedDiagnostics.Hint]) -> FleetJSON {
-        .array(hints.map { .string($0.rawValue) })
-    }
-
-    private static func audit(_ action: String, _ fields: KeyValuePairs<String, String>) {
-        let line = FleetFiles.auditLine(action, fields: fields, actor: FleetCLIRunner.auditActor)
-        try? FleetFiles.appendLine(line, to: HostFleetFiles.auditURL)
     }
 }

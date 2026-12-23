@@ -2,12 +2,8 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/SillHost/AudioEncoder.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Public API for the DarkoAudioCodec module; `Failure` is Sendable for Swift 6.
-// - The 'nomo' input-proc status and the input proc are module-level, nonisolated constants.
-// - Logic, bitrate, packet sizes and the one-block-one-packet contract are unchanged.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 public import Foundation
 import AudioToolbox
@@ -23,19 +19,6 @@ import AudioToolbox
 ///
 /// Threads: every call on one queue (the pipeline's); nothing here locks. Not Sendable.
 public final class AudioEncoder {
-    public struct Failure: Error, CustomStringConvertible, Sendable {
-        public let status: OSStatus
-        public let step: String
-        public var description: String { "\(step) failed (\(status)\(Self.fourCC(status)))" }
-        /// OSStatus values that are four printable characters ('fmt?') read better that way.
-        private static func fourCC(_ s: OSStatus) -> String {
-            let v = UInt32(bitPattern: s)
-            let bytes = [UInt8(v >> 24), UInt8(v >> 16 & 0xFF), UInt8(v >> 8 & 0xFF), UInt8(v & 0xFF)]
-            guard bytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }) else { return "" }
-            return ", '" + String(decoding: bytes, as: UTF8.self) + "'"
-        }
-    }
-
     public static let sampleRate = 48_000.0
     public static let channels = 2
     public static let bitrate = 128_000
@@ -49,74 +32,50 @@ public final class AudioEncoder {
     /// The encoder's target, bits per second, as it reads back.
     public let bitrate: Int
 
-    private let converter: AudioConverterRef
+    private let converter: Converter
     private let maxPacketBytes: Int
     private let output: UnsafeMutableRawPointer
     private let feed = EncoderFeed()
 
     /// A converter from interleaved stereo Float32 at 48 kHz to AAC-ELD at 48 kHz, `framesPerPacket`
-    /// (480 or 512) frames a packet, `bitrate` bits a second.
-    public init(framesPerPacket: Int, bitrate: Int = AudioEncoder.bitrate) throws {
+    /// (480 or 512) frames a packet.
+    public init(framesPerPacket: Int) throws {
         let ch = UInt32(Self.channels)
-        var input = AudioStreamBasicDescription(mSampleRate: Self.sampleRate, mFormatID: kAudioFormatLinearPCM,
+        let input = AudioStreamBasicDescription(mSampleRate: Self.sampleRate, mFormatID: kAudioFormatLinearPCM,
                                                 mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
                                                 mBytesPerPacket: 4 * ch, mFramesPerPacket: 1, mBytesPerFrame: 4 * ch,
                                                 mChannelsPerFrame: ch, mBitsPerChannel: 32, mReserved: 0)
-        var out = AudioStreamBasicDescription()
-        out.mFormatID = kAudioFormatMPEG4AAC_ELD
-        out.mSampleRate = Self.sampleRate
-        out.mChannelsPerFrame = ch
-        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        var status = AudioFormatGetProperty(kAudioFormatProperty_FormatInfo, 0, nil, &size, &out)
-        guard status == noErr else { throw Failure(status: status, step: "AAC-ELD's format") }
-        out.mFramesPerPacket = UInt32(framesPerPacket)
-        var made: AudioConverterRef?
-        status = AudioConverterNew(&input, &out, &made)
-        guard status == noErr, let converter = made else { throw Failure(status: status, step: "AudioConverterNew") }
-        var rate = UInt32(bitrate)
-        status = AudioConverterSetProperty(converter, kAudioConverterEncodeBitRate, UInt32(MemoryLayout<UInt32>.size), &rate)
-        guard status == noErr else { AudioConverterDispose(converter); throw Failure(status: status, step: "the bitrate") }
+        converter = try Converter(from: input, to: eldFormat(framesPerPacket: framesPerPacket))
+        var rate = UInt32(Self.bitrate)
+        try check(AudioConverterSetProperty(converter.ref, kAudioConverterEncodeBitRate, UInt32(MemoryLayout<UInt32>.size), &rate),
+                  "the bitrate")
 
-        var got = AudioStreamBasicDescription()
-        size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        status = AudioConverterGetProperty(converter, kAudioConverterCurrentOutputStreamDescription, &size, &got)
-        guard status == noErr, got.mFramesPerPacket > 0 else {
-            AudioConverterDispose(converter); throw Failure(status: status, step: "the output format")
-        }
-        var prime = AudioConverterPrimeInfo()
-        size = UInt32(MemoryLayout<AudioConverterPrimeInfo>.size)
-        status = AudioConverterGetProperty(converter, kAudioConverterPrimeInfo, &size, &prime)
-        guard status == noErr else { AudioConverterDispose(converter); throw Failure(status: status, step: "the priming") }
-        var cookieSize: UInt32 = 0
-        var cookie = Data()
-        if AudioConverterGetPropertyInfo(converter, kAudioConverterCompressionMagicCookie, &cookieSize, nil) == noErr, cookieSize > 0 {
-            var bytes = [UInt8](repeating: 0, count: Int(cookieSize))
-            status = bytes.withUnsafeMutableBytes {
-                AudioConverterGetProperty(converter, kAudioConverterCompressionMagicCookie, &cookieSize, $0.baseAddress!)
-            }
-            guard status == noErr else { AudioConverterDispose(converter); throw Failure(status: status, step: "the magic cookie") }
-            cookie = Data(bytes.prefix(Int(cookieSize)))
-        }
-        var maxPacket: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        if AudioConverterGetProperty(converter, kAudioConverterPropertyMaximumOutputPacketSize, &size, &maxPacket) != noErr || maxPacket == 0 {
-            maxPacket = 8192
-        }
-        var readRate: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        if AudioConverterGetProperty(converter, kAudioConverterEncodeBitRate, &size, &readRate) != noErr { readRate = UInt32(bitrate) }
+        let format = try converter.property(kAudioConverterCurrentOutputStreamDescription, "the output format",
+                                            into: AudioStreamBasicDescription())
+        guard format.mFramesPerPacket > 0 else { throw AudioCodecFailure(status: noErr, step: "the output format") }
+        self.framesPerPacket = Int(format.mFramesPerPacket)
+        priming = Int(try converter.property(kAudioConverterPrimeInfo, "the priming", into: AudioConverterPrimeInfo()).leadingFrames)
+        cookie = try Self.cookie(of: converter)
+        bitrate = Int((try? converter.property(kAudioConverterEncodeBitRate, "the bitrate", into: rate)) ?? rate)
+        let largest = (try? converter.property(kAudioConverterPropertyMaximumOutputPacketSize, "the largest packet", into: UInt32(0))) ?? 0
+        maxPacketBytes = largest > 0 ? Int(largest) : 8192
+        output = .allocate(byteCount: maxPacketBytes, alignment: 16)
+    }
 
-        self.converter = converter
-        self.framesPerPacket = Int(got.mFramesPerPacket)
-        self.priming = Int(prime.leadingFrames)
-        self.cookie = cookie
-        self.bitrate = Int(readRate)
-        self.maxPacketBytes = Int(maxPacket)
-        self.output = UnsafeMutableRawPointer.allocate(byteCount: Int(maxPacket), alignment: 16)
+    /// The converter's magic cookie; empty when it has none.
+    private static func cookie(of converter: Converter) throws -> Data {
+        var size: UInt32 = 0
+        guard AudioConverterGetPropertyInfo(converter.ref, kAudioConverterCompressionMagicCookie, &size, nil) == noErr, size > 0 else {
+            return Data()
+        }
+        var cookie = Data(count: Int(size))
+        try check(cookie.withUnsafeMutableBytes {
+            AudioConverterGetProperty(converter.ref, kAudioConverterCompressionMagicCookie, &size, $0.baseAddress!)
+        }, "the magic cookie")
+        return cookie.prefix(Int(size))
     }
 
     deinit {
-        AudioConverterDispose(converter)
         output.deallocate()
     }
 
@@ -133,7 +92,7 @@ public final class AudioEncoder {
             var list = AudioBufferList(mNumberBuffers: 1,
                                        mBuffers: AudioBuffer(mNumberChannels: UInt32(Self.channels),
                                                              mDataByteSize: UInt32(maxPacketBytes), mData: output))
-            let status = AudioConverterFillComplexBuffer(converter, encoderSupply, Unmanaged.passUnretained(feed).toOpaque(),
+            let status = AudioConverterFillComplexBuffer(converter.ref, encoderSupply, Unmanaged.passUnretained(feed).toOpaque(),
                                                          &packets, &list, &description)
             guard status == noErr || status == converterNoMoreInput, packets == 1 else { return nil }
             return Data(bytes: output, count: Int(list.mBuffers.mDataByteSize))
@@ -143,13 +102,9 @@ public final class AudioEncoder {
     /// A new segment: what the converter holds (a partial packet's input and its lookahead) is dropped,
     /// and the next packet starts with the codec's priming again.
     public func reset() {
-        AudioConverterReset(converter)
+        converter.reset()
     }
 }
-
-/// The input proc's status once the input has been handed over: the converter returns what it made and
-/// keeps its state for the next call ('nomo', never a real AudioToolbox error).
-let converterNoMoreInput: OSStatus = 0x6E6F_6D6F
 
 /// The block the input proc hands the converter, once.
 private final class EncoderFeed {

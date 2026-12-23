@@ -1,15 +1,11 @@
-// darko-display's M3 Privacy Curtain sub-ops (M3 blueprint §1.2): `0x70 CURTAIN_SET` and `0x71 CURTAIN_STATE`.
-// Fixed-size little-endian layouts, written and read with `DarkoByteWriter` / `DarkoByteReader`; `DarkoExtMessage`
-// (DarkoWire.swift) dispatches to them. Bytes after the known fields are ignored; a short payload, an out-of-range
-// status or a boolean other than 0/1 is malformed. The curtain darkens the Mac's own screens while the Viewer keeps
-// seeing them (the curtain windows are left out of capture).
-import Foundation
+// `DARKO_EXT` sub-ops for the Privacy Curtain, which darkens the Mac's own screens while the Viewer keeps seeing them
+// (the curtain windows are left out of capture).
 
 // MARK: - 0x70 CURTAIN_SET
 
 /// `0x70 CURTAIN_SET` (Viewer → Host): `seq u16 · enabled u8 (bool) · hideLocalCursor u8 (bool)`, 4 bytes.
-public struct DarkoCurtainSet: Equatable, Sendable {
-    public static let payloadLength = 4
+public struct DarkoCurtainSet: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x70
 
     /// Echoed by the `CURTAIN_STATE` that answers it.
     public var seq: UInt16
@@ -23,22 +19,14 @@ public struct DarkoCurtainSet: Equatable, Sendable {
         self.hideLocalCursor = hideLocalCursor
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(seq)
-        w.u8(enabled ? 1 : 0)
-        w.u8(hideLocalCursor ? 1 : 0)
-    }
-
-    static func decode(_ r: inout DarkoByteReader) -> DarkoCurtainSet? {
-        guard let seq = r.u16(), let enabled = r.bool(), let hide = r.bool() else { return nil }
-        return DarkoCurtainSet(seq: seq, enabled: enabled, hideLocalCursor: hide)
-    }
+    init(wire r: inout DarkoByteReader) throws { try self.init(seq: r(), enabled: r(), hideLocalCursor: r()) }
+    func put(into w: inout DarkoByteWriter) { w(seq, enabled, hideLocalCursor) }
 }
 
 // MARK: - 0x71 CURTAIN_STATE
 
 /// `CURTAIN_STATE.status`.
-public enum DarkoCurtainStatus: UInt8, Sendable, Codable, CaseIterable {
+public enum DarkoCurtainStatus: UInt8, Sendable, CaseIterable, DarkoWireField {
     case off = 0
     case active = 1
     /// Screen Recording is missing, so the capture exclusion can't be set or checked.
@@ -59,7 +47,7 @@ public enum DarkoCurtainStatus: UInt8, Sendable, Codable, CaseIterable {
 }
 
 /// `CURTAIN_STATE.flags`. Unknown bits are ignored on decode.
-public struct DarkoCurtainFlags: OptionSet, Sendable, Hashable {
+public struct DarkoCurtainFlags: OptionSet, Sendable, Hashable, DarkoWireField {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let cursorHidden = DarkoCurtainFlags(rawValue: 1 << 0)
@@ -81,8 +69,8 @@ public struct DarkoCurtainFlags: OptionSet, Sendable, Hashable {
 /// `0x71 CURTAIN_STATE` (Host → Viewer): `seq u16 (echoes the last CURTAIN_SET; 0 if unsolicited) · active u8 (bool)
 /// · status u8 · flags u8 · epoch u16 (counts raises) · screens u8`, 8 bytes. `active` is reported only once the
 /// capture exclusion is confirmed, so the Viewer's picture never goes black.
-public struct DarkoCurtainState: Equatable, Sendable {
-    public static let payloadLength = 8
+public struct DarkoCurtainState: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x71
 
     public var seq: UInt16
     public var active: Bool
@@ -102,19 +90,9 @@ public struct DarkoCurtainState: Equatable, Sendable {
         self.screens = screens
     }
 
-    func encode(into w: inout DarkoByteWriter) {
-        w.u16(seq)
-        w.u8(active ? 1 : 0)
-        w.u8(status.rawValue)
-        w.u8(flags.rawValue)
-        w.u16(epoch)
-        w.u8(screens)
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(seq: r(), active: r(), status: r(), flags: r(), epoch: r(), screens: r())
     }
 
-    static func decode(_ r: inout DarkoByteReader) -> DarkoCurtainState? {
-        guard let seq = r.u16(), let active = r.bool(), let s = r.u8(), let status = DarkoCurtainStatus(rawValue: s),
-              let f = r.u8(), let epoch = r.u16(), let screens = r.u8() else { return nil }
-        return DarkoCurtainState(seq: seq, active: active, status: status, flags: DarkoCurtainFlags(rawValue: f),
-                                 epoch: epoch, screens: screens)
-    }
+    func put(into w: inout DarkoByteWriter) { w(seq, active, status, flags, epoch, screens) }
 }

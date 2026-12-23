@@ -1,10 +1,11 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/MenuMirror.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: public, compiled on every platform (no Accessibility here: every read is the injected MenuReading's, so a fake reader stands in for tests); one subscriber (the Glass Act session) in place of NWConnections and StreamServer, so the subscription, fetches and presses are async calls that return their answer (MirroredMenu, MenuMirror.PressAnswer) and a changed top level goes out through onTopLevel; versions are UInt32; requests are served one at a time through a Task chain that returns each one's answer; a top-level read and a menu's read are two awaits (the version checked between them) instead of one hop on the reader's queue; the press is refused before any Accessibility call while locked, for another version or app, for the Apple menu, a bar menu, a path deeper than 8, an empty title, a stale app, past 4 presses a second, or past its Viewer's wait (darko-display's order), and all of that, the session's own word (`canCommit`) and the capture's app are asked again right before AXPress (as the reader is called, and by the reader once the item is found); a lock (`screenLockChanged`, or `isLocked` found true at any check) or a target change drops every kept read at once, a read under way across one is not kept, and a fetch that finds the Mac locked after its read answers `locked`, never a kept tree; the clock and the revalidation wait are injectable; Stats and print are replaced by `counters` and an injected log; clientRevoked and cutOff become the subscription's generation (an unsubscribe drops what was queued before it).
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/MenuMirror.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
+public import DarkoCore
 import Foundation
+import SillText
 
-/// The streamed app's menus, for the one Viewer session that subscribed (Sill's docs/menu-bar-plan.md
-/// §4.4).
+/// The streamed app's menus, for the one Viewer session that subscribed.
 ///
 /// Main actor: the target, the version, the top level, the kept elements and the cache are its
 /// state. Every Accessibility call is the reader's; none is made here. Nothing is read until the
@@ -32,33 +33,11 @@ public final class MenuMirror {
         public let bundleID: String?
         /// The streamed window, for a window source: another window of the same app keeps the version
         /// (the same menus) but not the cache (its key window, so its states, changed).
-        public var window: UInt32?
+        public let window: UInt32?
 
         public init(pid: Int32, app: String, bundleID: String? = nil, window: UInt32? = nil) {
             self.pid = pid; self.app = app; self.bundleID = bundleID; self.window = window
         }
-    }
-
-    /// A press's answer: MENUBAR_RESULT without its token.
-    public struct PressAnswer: Equatable, Sendable {
-        public var version: UInt32
-        public var outcome: MenuOutcome
-        /// Words the Viewer shows ("" when pressed).
-        public var note: String
-        public init(version: UInt32, outcome: MenuOutcome, note: String = "") {
-            self.version = version; self.outcome = outcome; self.note = note
-        }
-    }
-
-    /// What the mirror did, for the Host's counters.
-    public struct Counters: Equatable, Sendable {
-        public var topReads = 0
-        public var menuReads = 0
-        public var cached = 0
-        public var refused = 0
-        public var presses = 0
-        public var axTimeouts = 0
-        public init() {}
     }
 
     private let reader: any MenuReading
@@ -82,7 +61,7 @@ public final class MenuMirror {
     public var canCommit: @MainActor () -> MenuRefusal? = { nil }
     /// A changed top level for the subscriber (the glue pushes it with token 0). Never the answer to
     /// the subscription itself, and never one equal to the last sent.
-    public var onTopLevel: (@MainActor (MirroredMenu) -> Void)?
+    public var onTopLevel: (@MainActor (DarkoMenuBarTree) -> Void)?
     /// The session subscribed (true) or left (false).
     public var onSubscribedChanged: (@MainActor (Bool) -> Void)?
     /// One line for the Host's log.
@@ -93,16 +72,15 @@ public final class MenuMirror {
     /// tree changed below it, or the session leaves. Paths are good within one version only.
     public private(set) var version: UInt32 = 1
     public private(set) var subscribed = false
-    public private(set) var counters = Counters()
 
     /// The top level as sent, and whether it has been read for this version.
-    private var top: [MirroredMenuItem] = []
+    private var top: [DarkoMenuBarItem] = []
     private var topRead = false
     private var topLevel: TopLevel?
     /// The app did not answer a read within the timeout: presses are refused and fetches answered
     /// with `note`, until a read (each poll) succeeds again.
     private var stale = false
-    private var note: String?
+    private var note = ""
     /// The top level was refused for Accessibility: read again at each poll, so a grant shows the
     /// menus without a new capture.
     private var untrusted = false
@@ -117,12 +95,10 @@ public final class MenuMirror {
     /// When the top level was last read, and each bar menu's element by its index: a fetch within a
     /// second of that read opens its menu without reading the top level again.
     private var topReadAt = -Double.infinity
-    private var topElements: [Int: MenuElement] = [:]
+    private var topElements: [UInt16: MenuElement] = [:]
     private var rate = RequestRate()
-    /// The subscriber's worst round trip of a recent second, in ms: how long its Viewer waits.
-    private var roundTrip: Int?
     /// The last top level the subscriber was sent.
-    private var lastSent: MirroredMenu?
+    private var lastSent: DarkoMenuBarTree?
     private var chain: Task<Void, Never>?
     /// Requests queued or being served: while others wait behind a fetch, it opens its menu without
     /// reading the top level again (the titles it checks keep that safe).
@@ -163,19 +139,15 @@ public final class MenuMirror {
     /// keeps the version, its menus and paths, but not the cache: its states were computed for
     /// another key window. Any other change moves the version. True for the same app.
     private func adopt(_ t: Target?) -> Bool {
-        if let t, let old = target, t.pid == old.pid {
-            target = t
-            invalidateCache()
-            return true
-        }
+        let sameApp = t != nil && t?.pid == target?.pid
         target = t
-        newVersion()
-        return false
+        if sameApp { invalidateCache() } else { newVersion() }
+        return sameApp
     }
 
     /// MENUBAR_REQUEST with an empty path: the subscription, answered with the top level read now
     /// (even when this version's is known: nobody may have watched it change).
-    public func subscribe() async -> MirroredMenu {
+    public func subscribe() async -> DarkoMenuBarTree {
         if !subscribed {
             subscribed = true
             onSubscribedChanged?(true)
@@ -185,11 +157,11 @@ public final class MenuMirror {
         }
         let g = generation
         return await serial {
-            guard self.subscribed, g == self.generation else { return self.topMessage() }
+            guard self.subscribed, g == self.generation else { return self.topTree() }
             if self.target != nil { _ = await self.readTop(version: self.version) }
-            let m = self.topMessage()
-            self.lastSent = m
-            return m
+            let tree = self.topTree()
+            self.lastSent = tree
+            return tree
         }
     }
 
@@ -201,7 +173,6 @@ public final class MenuMirror {
         subscribed = false
         generation += 1
         rate = RequestRate()
-        roundTrip = nil
         lastSent = nil
         version &+= 1
         elements = [:]
@@ -214,16 +185,11 @@ public final class MenuMirror {
 
     /// Drops every menu read kept for fetches (`MenuCache`): the next fetch of each reads afresh, and a
     /// read under way now is not kept (its answer still goes, unless the Mac is locked then). Done at
-    /// every target change, unsubscribe, version move, press and lock.
+    /// every target change, unsubscribe, version move, press and lock change (the glue's, so nothing read on
+    /// one side of a lock answers on the other).
     public func invalidateCache() {
         cache.clear()
         cacheEpoch &+= 1
-    }
-
-    /// The console locked or unlocked (the glue's ScreenLockMonitor, as it changes): every kept read
-    /// goes at once, so nothing read on one side of a lock answers on the other.
-    public func screenLockChanged(_ locked: Bool) {
-        invalidateCache()
     }
 
     /// `isLocked`, which drops every kept read when true.
@@ -231,13 +197,6 @@ public final class MenuMirror {
         guard isLocked() else { return false }
         invalidateCache()
         return true
-    }
-
-    /// The session's worst round trip of a recent second, about once a second (negative: none
-    /// measured, and the last one measured stands).
-    public func clientStats(rttMs: Int) {
-        guard subscribed, rttMs >= 0 else { return }
-        roundTrip = rttMs
     }
 
     /// The glue's poll (every couple of seconds while subscribed), one read at a time: the top level
@@ -262,207 +221,192 @@ public final class MenuMirror {
     // MARK: Fetch
 
     /// MENUBAR_REQUEST with a path: that menu's items, from a read of less than a second ago made while
-    /// the app was frontmost, or read now, only while the item at `path` still has `shownTitle`.
-    /// Answered at once, with no Accessibility call, when not subscribed, locked, for the Apple menu or
-    /// a path deeper than 8, another version, no target, an empty title, past 20 fetches a second, or
-    /// while the app is stale.
-    public func fetch(path rawPath: [Int], shownTitle: String, version asked: UInt32) async -> MirroredMenu {
+    /// the app was frontmost, or read now, only while the item at its path still has the title shown.
+    /// Answered at once, with no Accessibility call, when not subscribed, locked, another version, no target,
+    /// past 20 fetches a second, or while the app is stale. No tree the mirror returns has its token: the glue
+    /// sets it.
+    public func fetch(_ request: DarkoMenuBarRequest) async -> DarkoMenuBarTree {
         let arrived = clock()
-        let path = MenuPath(indexes: rawPath)
-        guard subscribed else { return refusal(.changed, path: rawPath) }
-        if lockedNow() { return refusal(.locked, path: rawPath) }
-        guard let path, asked == version, target != nil, !shownTitle.isEmpty else { return refusal(.changed, path: rawPath) }
+        guard subscribed else { return refusal(.changed, request.path) }
+        if lockedNow() { return refusal(.locked, request.path) }
+        guard let path = MenuPath(request.path), request.version == version, target != nil else { return refusal(.changed, request.path) }
         guard rate.allowFetch(now: arrived) else {
             if rate.ignoredLineDue(now: arrived) {
                 log?("Menus ignored: more than \(RequestRate.fetchesPerSecond) requests a second.")
             }
-            return refusal(.tooMany, path: rawPath)
+            return refusal(.tooMany, request.path)
         }
         if stale { return staleAnswer(path) }
         let g = generation
-        return await serial { await self.serveFetch(path, shown: shownTitle, asked: asked, arrived: arrived, generation: g) }
+        return await serial { await self.serveFetch(path, shown: request.title, asked: request.version, arrived: arrived, generation: g) }
     }
 
-    private func serveFetch(_ path: MenuPath, shown: String, asked: UInt32, arrived: Double, generation g: Int) async -> MirroredMenu {
+    private func serveFetch(_ path: MenuPath, shown: String, asked: UInt32, arrived: Double, generation g: Int) async -> DarkoMenuBarTree {
+        func refused(_ why: MenuRefusal) -> DarkoMenuBarTree { refusal(why, path.indexes) }
         // The session left before this fetch's turn: nobody to answer, so nothing is activated or read.
-        guard subscribed, g == generation else { return refusal(.changed, path: path.indexes) }
+        guard subscribed, g == generation else { return refused(.changed) }
         // A locked Mac reads no menu: this fetch came before the lock and waited its turn.
-        if lockedNow() { return refusal(.locked, path: path.indexes) }
-        guard asked == version, let t = target else { return refusal(.changed, path: path.indexes) }
+        if lockedNow() { return refused(.locked) }
+        guard asked == version, let t = target else { return refused(.changed) }
         if stale { return staleAnswer(path) }
         // A read an active app's states came from answers any fetch, with no activation.
-        if let e = cache.fresh(path.id, title: shown, now: clock(), frontmostNow: true) { return cached(e, path) }
+        if let e = cache.fresh(path, title: shown, now: clock(), frontmostNow: true) { return answer(path, items: e.items, more: e.more) }
         // Its Viewer has stopped waiting (it waited behind other requests): nothing is activated or read.
         let waited = clock() - arrived
-        if RequestDeadline.expired(waited: waited, rttMs: roundTrip) { return refusal(.late(waited), path: path.indexes) }
-        let v = version
+        if RequestDeadline.expired(waited: waited) { return refused(.late(waited)) }
         let frontmost = await prepare()
-        guard v == version, target?.pid == t.pid else { return refusal(.changed, path: path.indexes) }
+        guard asked == version, target?.pid == t.pid else { return refused(.changed) }
         // Locked while its app came forward: nothing kept answers, nothing is read.
-        if lockedNow() { return refusal(.locked, path: path.indexes) }
+        if lockedNow() { return refused(.locked) }
         // Still not frontmost: a read now would return the last validation, an inactive app's too.
-        if !frontmost, let e = cache.fresh(path.id, title: shown, now: clock(), frontmostNow: false) { return cached(e, path) }
+        if !frontmost, let e = cache.fresh(path, title: shown, now: clock(), frontmostNow: false) { return answer(path, items: e.items, more: e.more) }
         // Brought forward after a read made while it was not: AppKit validates the menu again only
         // once its second is over.
-        let wait = frontmost ? cache.wait(path.id, now: clock()) : 0
+        let wait = frontmost ? cache.wait(path, now: clock()) : 0
         if wait > 0 {
             await sleep(wait)
-            guard v == version, target?.pid == t.pid else { return refusal(.changed, path: path.indexes) }
+            guard asked == version, target?.pid == t.pid else { return refused(.changed) }
         }
         // The activation and the wait can take a second and a half: the same checks again, now.
-        guard subscribed, g == generation else { return refusal(.changed, path: path.indexes) }
-        if lockedNow() { return refusal(.locked, path: path.indexes) }
+        guard subscribed, g == generation else { return refused(.changed) }
+        if lockedNow() { return refused(.locked) }
         let waitedNow = clock() - arrived
-        if RequestDeadline.expired(waited: waitedNow, rttMs: roundTrip) { return refusal(.late(waitedNow), path: path.indexes) }
+        if RequestDeadline.expired(waited: waitedNow) { return refused(.late(waitedNow)) }
         // The top level again, then the menu: a top level that changed meanwhile moves the version, and
         // this answer then says so (the menu is not read). Within a second of the last read of the top
         // level, with other requests waiting, or with no time for a top-level read and a whole menu
         // before the answer must go out, only the menu: a sweep across the bar reads the top level once,
         // and the titles checked keep a menu read without it right.
-        let onePart = path.indexes.count == 1
-        let until = arrived + RequestDeadline.answerBy(rttMs: roundTrip)
+        let barIndex = path.indexes.count == 1 ? path.indexes[0] : nil
+        let until = arrived + RequestDeadline.answerBy
         let now = clock()
-        let readTopNow = !topRead || (onePart && topElements[path.indexes[0]] == nil)
+        var opener = barIndex.map { topElements[$0] } ?? elements[path]?.element
+        let readTopNow = !topRead || (barIndex != nil && opener == nil)
             || (now - topReadAt >= MenuCache.lifetime && queued <= 1
                 && until - now > Double(MenuLimits.openTimeout) + MenuLimits.readBudget)
         let expected: TopLevel? = topRead ? topLevel : nil      // nothing to compare with before a first read
-        var opener = onePart ? topElements[path.indexes[0]] : elements[path]?.element
         let ancestors = ancestorTitles(path)
-        var topResult: Result<MenuTopRead, MenuReadFailure>? = nil
-        var menuResult: Result<MenuItemsRead, MenuReadFailure>? = nil
+        var topResult: Result<[MenuRead], MenuReadFailure>?
+        var readMenu = true
         let epoch = cacheEpoch
         if readTopNow {
             let read = await reader.topLevel(pid: t.pid)
             topResult = read
-            if case .success(let got) = read, expected == nil || Self.level(of: got.reads) == expected,
-               v == version, target?.pid == t.pid {
-                if onePart { opener = got.reads.first { $0.index == path.indexes[0] }?.element }
-                menuResult = await reader.items(pid: t.pid, opener: opener, path: path, shown: shown, ancestors: ancestors, until: until)
+            if case .success(let menus) = read, expected == nil || Self.level(of: menus) == expected,
+               asked == version, target?.pid == t.pid {
+                if let barIndex { opener = menus.first { $0.index == barIndex }?.element }
+            } else {
+                readMenu = false
             }
-        } else {
-            menuResult = await reader.items(pid: t.pid, opener: opener, path: path, shown: shown, ancestors: ancestors, until: until)
         }
-        guard v == version, target?.pid == t.pid else { return refusal(.changed, path: path.indexes) }
+        let menuResult = readMenu ? await reader.items(pid: t.pid, opener: opener, path: path, shown: shown, ancestors: ancestors, until: until) : nil
+        guard asked == version, target?.pid == t.pid else { return refused(.changed) }
         // Locked while it read: what it read is neither sent, nor kept, nor applied.
-        if lockedNow() { return refusal(.locked, path: path.indexes) }
+        if lockedNow() { return refused(.locked) }
         if let topResult { applyTop(topResult, target: t) }
         // What that read found goes to the subscriber first: a changed top level (a new version), the
         // app gone or not answering, or a top level read here for the first time in this version. An
         // unchanged one sends nothing.
         publishTop()
-        guard v == version, target?.pid == t.pid else {
-            return refusal(target == nil ? .gone : .changed, path: path.indexes, app: t.app)
+        guard asked == version, target?.pid == t.pid else {
+            return refusal(target == nil ? .gone : .changed, path.indexes, app: t.app)
         }
         if stale { return staleAnswer(path) }
-        guard let menuResult else {
-            if case .failure(.notTrusted)? = topResult { return refusal(.notTrusted, path: path.indexes) }
-            return refusal(.changed, path: path.indexes)
-        }
         switch menuResult {
-        case .success(let menu):
-            counters.menuReads += 1
-            var items: [MirroredMenuItem] = []
-            var found: [(index: Int, title: String, submenu: Bool)] = []
+        case nil:
+            if case .failure(.notTrusted)? = topResult { return refused(.notTrusted) }
+            return refused(.changed)
+        case .success(let menu)?:
+            var items: [DarkoMenuBarItem] = []
             for read in menu.reads {
                 guard let childPath = path.child(read.index), let item = MenuFormat.item(read.item, index: read.index) else { continue }
                 items.append(item)
-                guard !item.separator else { continue }
-                found.append((read.index, item.title, item.submenu))
-                if elements.count < MenuLimits.maxKept || elements[childPath] != nil {
+                if !item.isSeparator, elements.count < MenuLimits.maxKept || elements[childPath] != nil {
                     elements[childPath] = Kept(element: read.element, title: item.title)
                 }
             }
             // A submenu read before in this version at a place this read covers, and not there now:
             // the app changed this menu in place, and the paths below it may name other items now.
-            guard submenus.read(menu: path.id, found: found, examined: menu.total - menu.unread) else {
+            guard submenus.read(menu: path, items: items, examined: menu.total - menu.unread) else {
                 treeChanged()
-                return refusal(.changed, path: path.indexes)
+                return refused(.changed)
             }
-            let more = max(0, menu.unread)
             // Kept only when no lock, target change or press dropped the cache while it read.
             if epoch == cacheEpoch {
-                cache.store(path.id, MenuCache.Entry(title: shown, items: items, more: more, at: clock(), appWasFrontmost: frontmost))
+                cache.store(path, MenuCache.Entry(title: shown, items: items, more: menu.unread, at: clock(), appWasFrontmost: frontmost))
             }
-            return menuAnswer(path, items: items, more: more)
-        case .failure(.notShown(let found)):
+            return answer(path, items: items, more: menu.unread)
+        case .failure(.notShown(let found))?:
             // Not the menu the Viewer opened. One of the bar's: the top level is read again now, which
             // moves the version if it changed. A submenu read under another title in this version: the
             // tree changed.
-            if onePart {
-                if await readTop(version: v) { publishTop() }
-            } else if let recorded = submenus.title(of: path.id), recorded != found {
+            if barIndex != nil {
+                if await readTop(version: asked) { publishTop() }
+            } else if let recorded = submenus.title(of: path), recorded != found {
                 treeChanged()
             }
-            return refusal(.changed, path: path.indexes)
-        case .failure(.moved):
+            return refused(.changed)
+        case .failure(.moved)?:
             treeChanged()
-            return refusal(.changed, path: path.indexes)
-        case .failure(.late):
+            return refused(.changed)
+        case .failure(.late)?:
             // Its time ran out on the way (the top level read first took it): nothing was read.
-            return refusal(.late(clock() - arrived), path: path.indexes)
-        case .failure(.notAnswering):
-            counters.axTimeouts += 1
+            return refused(.late(clock() - arrived))
+        case .failure(.notAnswering)?:
             becomeStale(t)
             publishTop()
             return staleAnswer(path)
-        case .failure(.gone):
+        case .failure(.gone)?:
             targetGone()
             publishTop()
-            return refusal(.gone, path: path.indexes, app: t.app)
-        case .failure(.notTrusted):
-            return refusal(.notTrusted, path: path.indexes)
-        case .failure(.noMenuBar), .failure(.failed):
-            return refusal(.changed, path: path.indexes)
+            return refusal(.gone, path.indexes, app: t.app)
+        case .failure(.notTrusted)?:
+            return refused(.notTrusted)
+        case .failure(.noMenuBar)?, .failure(.failed)?:
+            return refused(.changed)
         }
     }
 
     // MARK: Press
 
     /// MENUBAR_INVOKE: press one item. Refused before any Accessibility call, in this order: not
-    /// subscribed (changed); locked; another version or app (changed, or gone when the app quit); the
-    /// Apple menu, one of the bar's menus or a path deeper than 8 (changed); an empty title (changed);
-    /// the app stale (notAnswering); past 4 presses a second (tooMany); its turn come past its Viewer's
+    /// subscribed (changed); locked; another version or app (changed, or gone when the app quit); the app
+    /// stale (notAnswering); past 4 presses a second (tooMany); its turn come past its Viewer's
     /// wait (late). After its app came forward, and again by the reader once the item is found, right
-    /// before AXPress: the session, the lock, the target and the capture's app, the version, the wait and
-    /// the session's own word (`canCommit`), any of which refuses it unpressed. Then the reader's
-    /// PressDecision: the title shown, a leaf, enabled. Logged whatever the outcome, with the Host's own
-    /// titles (the Viewer's are never logged).
-    public func press(path rawPath: [Int], shownTitle: String, version asked: UInt32, appPID: Int32) async -> PressAnswer {
+    /// before AXPress, `commitRefusal`. Then the reader's PressDecision: the title shown, a leaf, enabled.
+    /// (An invoke's path is never the Apple menu's nor one of the bar's menus: AXPress there would open it on
+    /// the Mac, which then sits in menu tracking.) Logged whatever the outcome, with the Host's own titles (the
+    /// Viewer's are never logged).
+    public func press(_ invoke: DarkoMenuBarInvoke) async -> DarkoMenuBarResult {
         let arrived = clock()
-        let path = MenuPath(indexes: rawPath)
-        let shownID = path?.id ?? rawPath.map(String.init).joined(separator: ".")
-        guard subscribed else { return refusePress(.changed, what: shownID) }
-        if lockedNow() { return refusePress(.locked, what: shownID) }
-        guard asked == version else { return refusePress(.changed, what: shownID) }
-        guard let t = target else { return refusePress(.gone, what: shownID) }
-        guard appPID == t.pid else { return refusePress(.changed, what: shownID) }
-        // The Apple menu (index 0), a path deeper than 8, and one of the bar's menus (AXPress there would
-        // open it on the Mac, which then sits in menu tracking): refused before anything is read.
-        guard let path, path.indexes.count >= 2, !shownTitle.isEmpty else { return refusePress(.changed, what: shownID) }
-        if stale { return refusePress(.notAnswering, what: logPath(path, app: t.app)) }
+        guard subscribed, let path = MenuPath(invoke.path) else { return refusePress(.changed, invoke) }
+        if lockedNow() { return refusePress(.locked, invoke) }
+        guard invoke.version == version else { return refusePress(.changed, invoke) }
+        guard let t = target else { return refusePress(.gone, invoke) }
+        guard invoke.appPID == t.pid else { return refusePress(.changed, invoke) }
+        if stale { return refusePress(.notAnswering, invoke, what: logPath(path, app: t.app)) }
         guard rate.allowPress(now: arrived) else {
             if rate.ignoredLineDue(now: arrived) {
                 log?("Menus ignored: more than \(RequestRate.pressesPerSecond) choices a second.")
             }
-            return refusePress(.tooMany, what: logPath(path, app: t.app))
+            return refusePress(.tooMany, invoke, what: logPath(path, app: t.app))
         }
         let g = generation
-        return await serial { await self.servePress(path, shownTitle: shownTitle, asked: asked, appPID: appPID, arrived: arrived, generation: g) }
+        return await serial { await self.servePress(invoke, path, arrived: arrived, generation: g) }
     }
 
-    private func servePress(_ path: MenuPath, shownTitle: String, asked: UInt32, appPID: Int32, arrived: Double,
-                            generation g: Int) async -> PressAnswer {
+    private func servePress(_ invoke: DarkoMenuBarInvoke, _ path: MenuPath, arrived: Double, generation g: Int) async -> DarkoMenuBarResult {
         // The session left: a press it made before that is not made after it, nor its app brought forward.
-        guard subscribed, g == generation else { return refusePress(.changed, what: path.id) }
-        if lockedNow() { return refusePress(.locked, what: path.id) }
-        guard asked == version, let t = target, t.pid == appPID else {
-            return refusePress(target == nil ? .gone : .changed, what: path.id)
+        guard subscribed, g == generation else { return refusePress(.changed, invoke) }
+        if lockedNow() { return refusePress(.locked, invoke) }
+        guard invoke.version == version, let t = target, t.pid == invoke.appPID else {
+            return refusePress(target == nil ? .gone : .changed, invoke)
         }
-        if stale { return refusePress(.notAnswering, what: logPath(path, app: t.app)) }
+        if stale { return refusePress(.notAnswering, invoke, what: logPath(path, app: t.app)) }
         // A Viewer never gives up on a press: one whose turn came this late is refused, not made
         // seconds after it was chosen.
         let waited = clock() - arrived
-        if RequestDeadline.expired(waited: waited, rttMs: roundTrip) { return refusePress(.late(waited), what: logPath(path, app: t.app)) }
+        if RequestDeadline.expired(waited: waited) { return refusePress(.late(waited), invoke, what: logPath(path, app: t.app)) }
         let v = version
         _ = await prepare()
         // Everything again now that its app came forward (locked, left, replaced meanwhile), then once more
@@ -470,34 +414,30 @@ public final class MenuMirror {
         let element = elements[path]?.element
         let ancestors = ancestorTitles(path)
         if let why = commitRefusal(target: t, version: v, generation: g, arrived: arrived) {
-            return refusePress(why, what: logPath(path, app: t.app))
+            return refusePress(why, invoke, what: logPath(path, app: t.app))
         }
-        let result = await reader.press(pid: t.pid, element: element, path: path, shownTitle: shownTitle, ancestors: ancestors,
+        let result = await reader.press(pid: t.pid, element: element, path: path, shownTitle: invoke.title, ancestors: ancestors,
                                         commit: { [self] in commitRefusal(target: t, version: v, generation: g, arrived: arrived) })
         // A press can change any state.
         invalidateCache()
         let what = logPath(path, app: t.app, last: result.foundTitle)
         switch result.outcome {
         case .pressed:
-            counters.presses += 1
             log?("Menu: \(what)")
-            return PressAnswer(version: version, outcome: .pressed)
+            return DarkoMenuBarResult(answering: invoke, outcome: .pressed)
         case .pressedNoAnswer:
-            counters.presses += 1
-            counters.axTimeouts += 1
-            log?("Menu: \(what) (\(label(t.app)) did not answer within \(Self.seconds(MenuLimits.openTimeout)) s; a dialog may be open)")
-            return PressAnswer(version: version, outcome: .pressedNoAnswer)
+            log?("Menu: \(what) (\(SafeText.label(t.app)) did not answer within \(MenuLimits.openTimeout) s; a dialog may be open)")
+            return DarkoMenuBarResult(answering: invoke, outcome: .pressedNoAnswer)
         case .moved:
             // Found again by its path, a menu on the way was not the one read there: the tree changed.
-            let answer = refusePress(.changed, what: what)
+            let answer = refusePress(.changed, invoke, what: what)
             if v == version, target?.pid == t.pid { treeChanged() }
             return answer
         case .withheld(let why):
             // Found, but refused right before AXPress: nothing was pressed.
-            return refusePress(why, what: what, app: t.app)
+            return refusePress(why, invoke, what: what, app: t.app)
         case .refused(let why):
-            if why == .notAnswering { counters.axTimeouts += 1 }
-            let answer = refusePress(why, what: what, app: t.app)
+            let answer = refusePress(why, invoke, what: what, app: t.app)
             if why == .gone, target?.pid == t.pid { targetGone(); publishTop() }
             if why == .notAnswering, target?.pid == t.pid, !stale { becomeStale(t); publishTop() }
             return answer
@@ -507,7 +447,7 @@ public final class MenuMirror {
     /// Why a press served for `t` in version `v` may not be made now, nil when it may: the session left
     /// (changed); the Mac locked; the app gone, or the target, the version or the capture's app moved
     /// (changed); the app shown as not answering; its Viewer's wait over (late); the session's own word
-    /// (`canCommit`). Asked after its app came forward and again right before AXPress.
+    /// (`canCommit`).
     private func commitRefusal(target t: Target, version v: UInt32, generation g: Int, arrived: Double) -> MenuRefusal? {
         guard subscribed, g == generation else { return .changed }
         if lockedNow() { return .locked }
@@ -515,7 +455,7 @@ public final class MenuMirror {
         guard v == version, now == t, currentTarget()?.pid == t.pid else { return .changed }
         if stale { return .notAnswering }
         let waited = clock() - arrived
-        if RequestDeadline.expired(waited: waited, rttMs: roundTrip) { return .late(waited) }
+        if RequestDeadline.expired(waited: waited) { return .late(waited) }
         return canCommit()
     }
 
@@ -525,11 +465,15 @@ public final class MenuMirror {
     private func ancestorTitles(_ path: MenuPath) -> [String]? {
         var titles: [String] = []
         for p in path.lineage.dropLast() {
-            let title = p.indexes.count == 1 ? top.first { $0.index == p.indexes[0] }?.title : submenus.title(of: p.id)
-            guard let title else { return nil }
+            guard let title = barTitle(p) ?? submenus.title(of: p) else { return nil }
             titles.append(title)
         }
         return titles
+    }
+
+    /// The title of one of the bar's menus; nil for a deeper path, or one not there.
+    private func barTitle(_ path: MenuPath) -> String? {
+        path.indexes.count == 1 ? top.first { $0.index == path.indexes[0] }?.title : nil
     }
 
     // MARK: The top level
@@ -546,25 +490,23 @@ public final class MenuMirror {
 
     /// What a read of the bar found: the top level of this version, a changed top level (the version
     /// moves), the app not answering (stale), gone (no target), or no menus.
-    private func applyTop(_ result: Result<MenuTopRead, MenuReadFailure>, target t: Target) {
+    private func applyTop(_ result: Result<[MenuRead], MenuReadFailure>, target t: Target) {
         switch result {
-        case .success(let got):
-            counters.topReads += 1
-            if stale { log?("Menus of \(label(t.app)) answering again.") }
-            setTop(Self.level(of: got.reads), got.reads.compactMap { MenuFormat.topItem($0.item, index: $0.index) }, note: nil)
+        case .success(let menus):
+            if stale { log?("Menus of \(SafeText.label(t.app)) answering again.") }
+            setTop(Self.level(of: menus), menus.compactMap { MenuFormat.topItem($0.item, index: $0.index) }, note: "")
             topReadAt = clock()
-            topElements = Dictionary(got.reads.map { ($0.index, $0.element) }, uniquingKeysWith: { first, _ in first })
+            topElements = Dictionary(menus.map { ($0.index, $0.element) }, uniquingKeysWith: { first, _ in first })
             untrusted = false
         case .failure(.notAnswering):
-            counters.axTimeouts += 1
             becomeStale(t)
         case .failure(.gone):
             targetGone()
         case .failure(.notTrusted):
-            setTop(TopLevel(titles: [], enabled: []), [], note: MenuRefusal.noAccessNote)
+            setTop(Self.level(of: []), [], note: MenuRefusal.noAccessNote)
             untrusted = true
         case .failure(.noMenuBar):
-            setTop(TopLevel(titles: [], enabled: []), [], note: nil)
+            setTop(Self.level(of: []), [], note: "")
             untrusted = false
         case .failure(.failed), .failure(.notShown), .failure(.moved), .failure(.late):
             // A passing error: what was read stays. A top level never read stays unread, so nothing is
@@ -575,7 +517,7 @@ public final class MenuMirror {
 
     /// A top level as read: when this version already had one and it differs (titles, count, enabled
     /// flags, or menus where there were none), the version moves first.
-    private func setTop(_ level: TopLevel, _ items: [MirroredMenuItem], note newNote: String?) {
+    private func setTop(_ level: TopLevel, _ items: [DarkoMenuBarItem], note newNote: String) {
         if topRead, level != topLevel { newVersion() }
         stale = false
         note = newNote
@@ -584,16 +526,16 @@ public final class MenuMirror {
         top = items
     }
 
-    private static func level(of reads: [MenuRead]) -> TopLevel {
-        TopLevel(titles: reads.map { MenuFormat.displayTitle(title: $0.item.title, description: nil) },
-                 enabled: reads.map { $0.item.enabled != false })
+    private static func level(of menus: [MenuRead]) -> TopLevel {
+        TopLevel(titles: menus.map { MenuFormat.displayTitle(title: $0.item.title, description: nil) },
+                 enabled: menus.map { $0.item.enabled != false })
     }
 
     private func becomeStale(_ t: Target) {
         guard !stale else { return }
         stale = true
-        note = MenuRefusal.notRespondingNote(label(t.app))
-        log?("Menus of \(label(t.app)) not answering; shown as unavailable until it answers.")
+        note = MenuRefusal.notRespondingNote(SafeText.label(t.app))
+        log?("Menus of \(SafeText.label(t.app)) not answering; shown as unavailable until it answers.")
     }
 
     private func targetGone() {
@@ -623,18 +565,15 @@ public final class MenuMirror {
         topRead = false
         topLevel = nil
         stale = false
-        note = nil
+        note = ""
         untrusted = false
     }
 
     /// The top level as the subscriber is sent it now.
-    private func topMessage() -> MirroredMenu {
-        guard let t = target else { return MirroredMenu(kind: .top, version: version, status: .noMenus) }
-        let status: MenuStatus = stale ? .notAnswering : untrusted ? .notTrusted : top.isEmpty ? .noMenus : .ok
-        return MirroredMenu(kind: .top, version: version, appPID: t.pid,
-                            app: MenuText.bounded(t.app, maxBytes: MenuFormat.appBytes, limit: MenuText.labelLimit),
-                            bundleID: MenuText.bounded(t.bundleID ?? "", maxBytes: MenuFormat.bundleIDBytes, limit: 128),
-                            items: top, status: status, stale: stale, note: bounded(note ?? ""))
+    private func topTree() -> DarkoMenuBarTree {
+        guard let t = target else { return tree([], status: .noMenus) }
+        return tree([], status: stale ? .notAnswering : untrusted ? .notTrusted : top.isEmpty ? .noMenus : .ok, stale: stale,
+                    items: top, app: SafeText.label(t.app), bundleID: SafeText.label(t.bundleID ?? "", limit: 128), note: note)
     }
 
     /// The top level to the subscriber when it differs from the last one sent: no menus for no target,
@@ -642,39 +581,39 @@ public final class MenuMirror {
     /// level whose read failed is never sent empty in its place.
     private func publishTop() {
         guard subscribed, target == nil || topRead || stale else { return }
-        let m = topMessage()
-        guard m != lastSent else { return }
-        lastSent = m
-        onTopLevel?(m)
+        let tree = topTree()
+        guard tree != lastSent else { return }
+        lastSent = tree
+        onTopLevel?(tree)
     }
 
     // MARK: Answers
 
-    private func menuAnswer(_ path: MenuPath, items: [MirroredMenuItem], more: Int) -> MirroredMenu {
-        MirroredMenu(kind: .menu, version: version, appPID: target?.pid ?? 0, path: path.indexes, items: items, more: more)
+    /// MENUBAR_TREE in this version, cut to the wire's payload cap. Never nil: every path here came from a
+    /// request (or is the top level's), and the reader never gives the bar's index 0, the Apple menu.
+    private func tree(_ path: [UInt16], status: DarkoMenuStatus = .ok, stale: Bool = false, items: [DarkoMenuBarItem] = [],
+                      more: Int = 0, app: String = "", bundleID: String = "", note: String = "") -> DarkoMenuBarTree {
+        .fitting(token: 0, version: version, appPID: target?.pid ?? 0, status: status, flags: stale ? .stale : [], path: path,
+                 more: UInt16(clamping: more), app: app, bundleID: bundleID, note: note, items: items)!
     }
 
-    private func cached(_ e: MenuCache.Entry, _ path: MenuPath) -> MirroredMenu {
-        counters.cached += 1
-        return menuAnswer(path, items: e.items, more: e.more)
+    private func answer(_ path: MenuPath, items: [DarkoMenuBarItem], more: Int) -> DarkoMenuBarTree {
+        tree(path.indexes, items: items, more: more)
     }
 
-    private func staleAnswer(_ path: MenuPath) -> MirroredMenu {
-        MirroredMenu(kind: .menu, version: version, appPID: target?.pid ?? 0, path: path.indexes, status: .notAnswering,
-                     stale: true, note: bounded(note ?? MenuRefusal.notRespondingNote(label(target?.app ?? ""))))
+    private func staleAnswer(_ path: MenuPath) -> DarkoMenuBarTree {
+        tree(path.indexes, status: .notAnswering, stale: true, note: note)
     }
 
-    private func refusal(_ why: MenuRefusal, path: [Int], app: String? = nil) -> MirroredMenu {
-        counters.refused += 1
-        return MirroredMenu(kind: .menu, version: version, appPID: target?.pid ?? 0, path: path, status: why.status,
-                            note: bounded(why.note(app: label(app ?? target?.app ?? ""))))
+    private func refusal(_ why: MenuRefusal, _ path: [UInt16], app: String? = nil) -> DarkoMenuBarTree {
+        tree(path, status: why.status, note: why.note(app: SafeText.label(app ?? target?.app ?? "")))
     }
 
-    private func refusePress(_ why: MenuRefusal, what: String, app: String? = nil) -> PressAnswer {
-        counters.refused += 1
-        let app = label(app ?? target?.app ?? "")
-        log?("Menu refused: \(what): \(why.logReason(app: app))")
-        return PressAnswer(version: version, outcome: why.outcome, note: bounded(why.note(app: app)))
+    /// `what`: the item in the log's words (its path when nil).
+    private func refusePress(_ why: MenuRefusal, _ invoke: DarkoMenuBarInvoke, what: String? = nil, app: String? = nil) -> DarkoMenuBarResult {
+        let app = SafeText.label(app ?? target?.app ?? "")
+        log?("Menu refused: \(what ?? MenuPath(invoke.path)?.id ?? ""): \(why.logReason(app: app))")
+        return DarkoMenuBarResult(answering: invoke, outcome: why.outcome, note: why.note(app: app))
     }
 
     // MARK: Helpers
@@ -682,17 +621,10 @@ public final class MenuMirror {
     /// "menufixture › Probe › Set Label A" from the Host's own titles, else the path's id. `last`: the
     /// title an item found again by its path had there, which stands for it.
     private func logPath(_ path: MenuPath, app: String, last: String? = nil) -> String {
-        let lineage = path.lineage
-        let titles: [String?] = lineage.enumerated().map { i, p in
-            if i == lineage.count - 1, let last { return last }
-            return p.indexes.count == 1 ? top.first { $0.index == p.indexes[0] }?.title : elements[p]?.title
-        }
+        var titles = path.lineage.map { barTitle($0) ?? elements[$0]?.title }
+        if let last { titles[titles.count - 1] = last }
         return MenuLog.path(app: app, titles: titles) ?? path.id
     }
-
-    private func label(_ app: String) -> String { MenuText.label(app) }
-    private func bounded(_ text: String) -> String { MenuText.bounded(text, maxBytes: MenuFormat.noteBytes) }
-    private static func seconds(_ s: Float) -> String { String(format: "%.1f", Double(s)) }
 
     /// One request after the other, in arrival order (see the class comment), each one's answer
     /// returned to its caller.

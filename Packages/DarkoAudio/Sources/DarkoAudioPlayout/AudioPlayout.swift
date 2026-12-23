@@ -3,31 +3,8 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): iOSClient/AudioPlayout.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Rule 3's lead past the picture's measured lag is configurable (`PictureLead`). Sill timed frames at
-//   their arrival and added 1.5 refreshes + 4 ms (decode and the next vsync); darko-display times them
-//   when Glass Act presented them (`recordGlassToGlass`'s presentedUS), so the default (`.presented`) is
-//   half a refresh and nothing more. `.arrival` keeps Sill's numbers.
-// - Stamps are the Host's mach-uptime seconds (`captureUS` ÷ 10⁶) instead of the Mac's wall clock. As in
-//   Sill, the offset between the Host's and the Viewer's clocks is never needed (rule 1's floor).
-// - A presented picture counts once in rule 3's window, at the newest of its capture stamps
-//   (`presentedFrame`): Glass Act reports a stamp per tile record, Sill one per video frame.
-// - Public API (the types, the constants the checks read) for the DarkoAudioPlayout module; Sendable.
-// - Rule 3 trusts a window of 5 frames or more (`pictureMinFrames`); fewer leave the lag where it is. Sill
-//   kept the median of whatever was left as its window drained, so on a still screen the last picture
-//   (often the one slow repaint) set the lag for good: the delay jumped by its lateness and back when
-//   pictures came again. A window of fewer than 30 frames (`pictureDense`: a still screen's few pictures)
-//   moves the lag at most 20 ms a second (`pictureSlew`, rule 12's 40 ms over the window's 2 s); a fuller
-//   one is followed at once, as Sill did. And the lag is held within 0–600 ms (`pictureBounds`, away's
-//   bound on the cover): pictures whose stamps are off from the sound's by an hour (any Host clock mix-up)
-//   delayed the sound by that hour, and kept an hour of it scheduled.
-// - Rule 2's cover is held through a Host's silence suppression (`sparseGap`): while only keepalives come
-//   (segments of one packet, half a second or more apart), the cover keeps the largest it had, and that
-//   ages out 10 s after the sound comes back. A stream with no such run (every Host before suppression)
-//   is played exactly as before.
-// - Every rule, constant and decision is otherwise unchanged.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 public import Foundation
 
@@ -58,12 +35,11 @@ public import Foundation
 ///    it until 10 s after a packet follows another again (the sound back), as if the keepalives had been the
 ///    stream it stood in for. The window alone would have only the keepalives once the sound left it, and
 ///    learn the link's rare peaks (a keyframe's burst) again at the first of them, as a gap.
-/// 3. The picture's lag is the median (arrival − stamp − floor) of the frames of the last 2 s, plus the
-///    picture's lead (`pictureLead`): with frames timed as Glass Act presented them (the default,
-///    `.presented`), half a refresh; with frames timed at their arrival (Sill, `.arrival`), 1.5 refreshes
-///    and 4 ms (decode and the next vsync). A window of fewer than 5 frames is not trusted: the lag stays
-///    where it is (none before the first 5). One of fewer than 30 (a still screen's few pictures) moves it
-///    toward its median at most 20 ms a second; a fuller one sets it at once. It is held within 0–600 ms.
+/// 3. The picture's lag is the median (presented − stamp − floor) of the frames of the last 2 s, plus half
+///    a refresh of scan-out. A window of fewer than 5 frames is not trusted: the lag stays where it is
+///    (none before the first 5). One of fewer than 30 (a still screen's few pictures) moves it toward its
+///    median at most 20 ms a second, so one slow repaint never jumps the sound there and back; a fuller one
+///    sets it at once. It is held within 0–600 ms, whatever the stamps say.
 /// 4. The delay is the need, or the picture's lag and one frame of the stream when that is more. A
 ///    packet stamped T is due at the ear at T + floor + delay, and goes onto the timeline the output
 ///    latency before that.
@@ -98,7 +74,7 @@ public import Foundation
 ///    picture's window from its next frame, and the difference is closed by a jump.
 /// The engine's idle (rule 14) is AudioOutput's.
 public struct AudioPlayout: Sendable {
-    // MARK: - Constants (§7.2's table)
+    // MARK: - Constants
 
     /// The player's timeline: 48 kHz, whatever the route (the mixer converts).
     public static let rate = 48_000.0
@@ -123,6 +99,8 @@ public struct AudioPlayout: Sendable {
     public static let pictureDense = 30
     public static let pictureSlew = 0.020
     public static let pictureBounds: ClosedRange<Double> = 0...0.600
+    /// Rule 4: one frame of the stream.
+    public static let streamFrame = 1.0 / 60
     /// Rule 11: a frame a packet while the error is past `correctFrom`, until it is back under `correctTo`.
     public static let correctFrom = 0.001
     public static let correctTo = 0.00025
@@ -182,7 +160,6 @@ public struct AudioPlayout: Sendable {
         public let decision: Decision
         /// When its first frame goes out (renders), as the model reads the timeline now.
         public let goesOut: Double
-        public var end: Double { start + Double(frames) }
     }
 
     /// What to do with the player and the kept packets.
@@ -217,7 +194,7 @@ public struct AudioPlayout: Sendable {
         public var output = Output()
     }
 
-    /// Why a jump was owed: the console's words (docs/audio-plan.md §7.8, "audio: jump +52 ms (clock step)").
+    /// Why a jump was owed: the console's words ("audio: jump +52 ms (clock step)").
     public enum JumpCause: String, Equatable, Sendable {
         /// Rule 13: the Mac's clock stepped, or the path changed.
         case step = "clock step"
@@ -234,25 +211,6 @@ public struct AudioPlayout: Sendable {
     /// packets, the placement and the decoder's continuity, never the floor, the cover or the dedupe.
     /// `jump`: the next packet is placed by time (a route's new latency).
     public enum Reset: Equatable, Sendable { case session, playback, jump }
-
-    /// Rule 3: how far past the moment a frame was timed (`frame(stamp:arrival:)`) its picture is on glass.
-    public struct PictureLead: Equatable, Sendable {
-        /// Panel refreshes.
-        public var refreshes: Double
-        /// Seconds besides.
-        public var extra: Double
-
-        public init(refreshes: Double, extra: Double) {
-            self.refreshes = refreshes
-            self.extra = extra
-        }
-
-        /// Frames timed as Glass Act presented them (ViewerController `recordGlassToGlass`'s presentedUS):
-        /// half a refresh of scan-out.
-        public static let presented = PictureLead(refreshes: 0.5, extra: 0)
-        /// Frames timed at their arrival (Sill): decode and the next vsync, 1.5 refreshes and 4 ms.
-        public static let arrival = PictureLead(refreshes: 1.5, extra: 0.004)
-    }
 
     /// One second of what happened, for the console, the HUD and the stats sent to the Mac.
     public struct Second: Equatable, Sendable {
@@ -289,7 +247,6 @@ public struct AudioPlayout: Sendable {
     public private(set) var outputLatency = 0.0
     public private(set) var ioBuffer = 0.005
     public private(set) var refresh = 1.0 / 60
-    public private(set) var streamFPS = 60.0
     public private(set) var rttMedian: Double?
     public private(set) var away = false
     public private(set) var muted = false
@@ -300,10 +257,12 @@ public struct AudioPlayout: Sendable {
         var min: Double
         /// The cover's: the largest of its packets past the session's first 2 s, if any.
         var max: Double?
-        var count: Int
     }
     private var buckets: [Bucket] = []
-    private var floorKept: Double?
+    /// Rule 1; and rule 2's window: its largest (arrival − stamp) less the floor, unbounded, nil before one
+    /// counts. Both as of the last packet (`measure`).
+    public private(set) var floor: Double?
+    private var windowCover: Double?
     private var sessionStart: Double?
     /// Rule 13, above: the packets since the first of an unbroken run above the floor by the step's
     /// threshold, their count, and the smallest and largest of them.
@@ -317,21 +276,9 @@ public struct AudioPlayout: Sendable {
     private var sparse = false
     private var held: Double?
     private var heldUntil = -Double.infinity
-    /// Rule 2's hold on (the tests turn it off to show what it changes).
-    var holdsCover = true
 
-    // Rule 3: the frames of the last 2 s, in arrival order and sorted by (arrival − stamp).
-    private var frameArrivals: [Double] = []
-    private var frameRaws: [Double] = []
-    private var frameHead = 0
-    private var sortedRaws: [Double] = []
-    /// The lag's (arrival − stamp): where it stood at `lagAt`, and the median it moves toward from there at
-    /// `pictureSlew` (nil: it stays) until `lagUntil`, when that window drops under `pictureMinFrames`. Nil
-    /// before a window of `pictureMinFrames`.
-    private var lagRaw: Double?
-    private var lagAt = -Double.infinity
-    private var lagTarget: Double?
-    private var lagUntil = -Double.infinity
+    // Rule 3.
+    private var picture = PictureWindow()
 
     // Rule 7.
     private var recentKeys: [Int64] = []
@@ -418,15 +365,8 @@ public struct AudioPlayout: Sendable {
     // The second being counted.
     private var second = Second()
     private var behind: [Double] = []
-    /// A packet was placed this session: the stats say so from then on.
-    public private(set) var placedThisSession = false
 
-    /// Rule 3's lead past the picture's measured lag (`PictureLead`).
-    public var pictureLead: PictureLead
-
-    public init(pictureLead: PictureLead = .presented) {
-        self.pictureLead = pictureLead
-    }
+    public init() {}
 
     // MARK: - Inputs
 
@@ -441,9 +381,7 @@ public struct AudioPlayout: Sendable {
         self.cookie = cookie
         // The new epoch starts clean (its first packet carries the flag); a packet in hand of the old
         // one fades out when that packet comes, since it does not follow it.
-        expectedSeq = nil
-        primingLeft = 0
-        fadeNext = true
+        forgetDecoder()
         return true
     }
 
@@ -452,33 +390,25 @@ public struct AudioPlayout: Sendable {
     /// record the flip newly shows; 0 is no stamp) and when it was presented (Viewer mach µs). Nil for a
     /// picture with no stamp. The stamp is the newest: the moment the picture shows the screen as of; an
     /// older stamp in the same flip is a tile that came late (a repair, the tail of a burst) and would
-    /// only add its lateness. Counted per tile, one 240-tile repaint would be 240 frames and outvote the
-    /// last 2 s of ordinary pictures, so the median, and the delay with it, would jump to that one slow
-    /// picture (57 → 185 ms).
+    /// only add its lateness. Never one frame a tile: a 240-tile repaint would outvote the last 2 s of
+    /// ordinary pictures, and the delay would jump to that one slow picture.
     public static func presentedFrame(captureTimestampsUS: [UInt64],
                                       presentedUS: UInt64) -> (stamp: Double, arrival: Double)? {
         guard let newest = captureTimestampsUS.max(), newest > 0 else { return nil }
         return (Double(newest) / 1_000_000, Double(presentedUS) / 1_000_000)
     }
 
-    /// A picture: its Host stamp (captureUS ÷ 10⁶) and when the Viewer showed it (presented, with the
-    /// default `pictureLead`) or took it (arrival, with `.arrival`): for the picture's lag (rule 3).
+    /// A picture: its Host stamp (captureUS ÷ 10⁶) and when the Viewer presented it, for the picture's lag
+    /// (rule 3).
     public mutating func frame(stamp: Double, arrival: Double) {
-        let raw = arrival - stamp
-        guard raw.isFinite else { return }
-        frameArrivals.append(arrival)
-        frameRaws.append(raw)
-        let i = Self.insertionIndex(sortedRaws, raw)
-        sortedRaws.insert(raw, at: i)
-        expireFrames(now: arrival)
+        picture.add(raw: arrival - stamp, arrival: arrival)
     }
 
-    /// The output's latencies as read back once it runs, the panel's refresh, and the stream's rate.
-    public mutating func latency(output: Double, io: Double, refresh: Double, streamFPS: Double) {
+    /// The output's latencies as read back once it runs, and the panel's refresh.
+    public mutating func latency(output: Double, io: Double, refresh: Double) {
         outputLatency = max(0, output.isFinite ? output : 0)
         ioBuffer = max(0, io.isFinite ? io : 0)
         self.refresh = max(0, refresh.isFinite ? refresh : 0)
-        self.streamFPS = streamFPS > 0 && streamFPS.isFinite ? streamFPS : 60
     }
 
     /// The pings' median round trip of the last second, for the step test (rule 13).
@@ -575,9 +505,9 @@ public struct AudioPlayout: Sendable {
         return plan
     }
 
-    /// The decoder could not decode a packet the plan kept: the caller plays silence in its place,
-    /// and the decoder starts afresh at the next packet (rule 9).
-    public mutating func decodeFailed() {
+    /// What the decoder holds is no use: it starts afresh at the next packet (rule 9). For the caller, when
+    /// it could not decode a packet the plan kept and plays silence in its place.
+    public mutating func forgetDecoder() {
         expectedSeq = nil
         primingLeft = 0
         fadeNext = true
@@ -596,61 +526,39 @@ public struct AudioPlayout: Sendable {
     }
 
     public mutating func reset(_ kind: Reset) -> Output {
-        switch kind {
-        case .jump:
+        if kind == .jump {
             owe(.route)
             return Output()
-        case .playback, .session:
-            var out = Output()
-            if let h = hand { out.discards.append(h.packet.id) }
-            out.discards += waiting.map(\.id)
-            hand = nil
-            waiting = []
-            chainEnd = nil
-            mapping = nil
-            jumpOwed = false
-            owedCause = nil
-            madeJump = nil
-            correcting = 0
-            expectedSeq = nil
-            primingLeft = 0
-            fadeNext = true
-            if kind == .session {
-                epoch = nil
-                cookie = Data()
-                buckets = []
-                floorKept = nil
-                sessionStart = nil
-                above = nil
-                frameArrivals = []
-                frameRaws = []
-                frameHead = 0
-                sortedRaws = []
-                lagRaw = nil
-                lagAt = -.infinity
-                lagTarget = nil
-                lagUntil = -.infinity
-                recentKeys = []
-                recentSet = []
-                recentNext = 0
-                lastError = nil
-                placedThisSession = false
-                second = Second()
-                behind = []
-                lastStamp = nil
-                lastApart = false
-                apartCover = nil
-                sparse = false
-                held = nil
-                heldUntil = -.infinity
-            }
-            return out
         }
+        let left = Output(discards: (hand.map { [$0.packet.id] } ?? []) + waiting.map(\.id))
+        if kind == .session {
+            // Only the output's latencies, the link and the settings outlive a connection.
+            var fresh = AudioPlayout()
+            fresh.outputLatency = outputLatency
+            fresh.ioBuffer = ioBuffer
+            fresh.refresh = refresh
+            fresh.rttMedian = rttMedian
+            fresh.away = away
+            fresh.muted = muted
+            fresh.nextID = nextID
+            self = fresh
+            return left
+        }
+        hand = nil
+        waiting = []
+        chainEnd = nil
+        mapping = nil
+        jumpOwed = false
+        owedCause = nil
+        madeJump = nil
+        correcting = 0
+        forgetDecoder()
+        return left
     }
 
     /// The second that ends now, and the next one starts.
     public mutating func takeSecond(now: Double) -> Second {
-        expireFrames(now: now)
+        picture.expire(now: now)
         var s = second
         s.behindMs = behind.isEmpty ? nil : Int((Self.median(behind.sorted()) * 1000).rounded())
         s.need = need(now: now)
@@ -666,22 +574,13 @@ public struct AudioPlayout: Sendable {
 
     // MARK: - The numbers
 
-    /// Rule 1.
-    public var floor: Double? { buckets.isEmpty ? floorKept : buckets.map(\.min).min() }
-
     /// Rule 2's cover: the window's, or what is held through keepalives if more.
     public func cover(now: Double) -> Double {
         let start = away ? Self.coverStartAway : Self.coverStartHome
         guard let begun = sessionStart, now - begun >= Self.coverGrace,
-              let excess = Self.larger(windowCover(), heldCover(at: now)) else { return start }
+              let excess = Self.larger(windowCover, heldCover(at: now)) else { return start }
         let bounds = away ? Self.coverAway : Self.coverHome
         return min(max(excess, bounds.lowerBound), bounds.upperBound)
-    }
-
-    /// The window's largest (arrival − stamp) less the floor, unbounded; nil before it has one.
-    private func windowCover() -> Double? {
-        guard let floor, let top = buckets.compactMap(\.max).max() else { return nil }
-        return top - floor
     }
 
     /// Rule 2's hold at `now`: while only keepalives come, and until `heldUntil` after.
@@ -703,19 +602,14 @@ public struct AudioPlayout: Sendable {
 
     /// Rule 3: nil before a window of `pictureMinFrames` frames (or before the floor).
     public func pictureLag(now: Double) -> Double? {
-        guard let floor, let raw = lagRaw(at: now) else { return nil }
-        let lag = raw - floor + pictureLead.refreshes * refresh + pictureLead.extra
-        return min(max(lag, Self.pictureBounds.lowerBound), Self.pictureBounds.upperBound)
+        guard let floor, let raw = picture.lag(at: now) else { return nil }
+        return min(max(raw - floor + refresh / 2, Self.pictureBounds.lowerBound), Self.pictureBounds.upperBound)
     }
 
     /// Rule 4.
     public func delay(now: Double, lag: Double?) -> Double {
-        let guardDelay = lag.map { $0 + 1 / streamFPS } ?? -.infinity
-        return max(need(now: now), guardDelay)
+        max(need(now: now), lag.map { $0 + Self.streamFrame } ?? -.infinity)
     }
-
-    /// A packet in hand (for the checks and the console).
-    public var holding: Bool { hand != nil }
 
     // MARK: - Placement
 
@@ -725,7 +619,7 @@ public struct AudioPlayout: Sendable {
         // deadline's timer shares the playout's queue with the packets, so a packet can come first.
         if hand != nil, let d = deadline, now >= d { out.add(handOver(fadeOut: true)) }
         guard let floor else { return out }
-        expireFrames(now: now)
+        picture.expire(now: now)
         let lag = pictureLag(now: now)
         let delay = self.delay(now: now, lag: lag)
         let due = a.stamp + floor + delay
@@ -785,7 +679,6 @@ public struct AudioPlayout: Sendable {
         hand = p
         chainEnd = nil
         second.placed += 1
-        placedThisSession = true
         if p.change > 0 { second.framesAdded += 1 } else if p.change < 0 { second.framesDropped += 1 }
         if p.decision.picture > -.infinity { behind.append(p.decision.ear - p.decision.picture) }
         return out
@@ -846,11 +739,15 @@ public struct AudioPlayout: Sendable {
     private mutating func record(raw: Double, arrival: Double) {
         if sessionStart == nil { sessionStart = arrival }
         let now = Int(arrival.rounded(.down))
-        buckets.removeAll { $0.second <= now - Self.floorSeconds }
+        let oldest = now - Self.floorSeconds
+        if buckets.contains(where: { $0.second <= oldest }) {
+            buckets.removeAll { $0.second <= oldest }
+            if !buckets.isEmpty { measure() }   // the floor keeps its last value with no packet for 10 s
+        }
         if let floor {
             // Rule 13, below: a packet 20 ms under the floor.
             if raw < floor - Self.stepBelow {
-                restart(from: Bucket(second: now, min: raw, max: coverValue(raw, arrival), count: 1), was: floor)
+                restart(from: Bucket(second: now, min: raw, max: coverValue(raw, arrival)))
                 return
             }
             // Rule 13, above: a second of packets, every one of them above the floor by the threshold.
@@ -861,19 +758,24 @@ public struct AudioPlayout: Sendable {
                 run.max = Swift.max(run.max, raw)
                 above = run
                 if arrival - run.since >= 1, run.count >= Self.stepPackets {
-                    restart(from: Bucket(second: now, min: run.min, max: coverValue(run.max, arrival), count: run.count), was: floor)
+                    restart(from: Bucket(second: now, min: run.min, max: coverValue(run.max, arrival)))
                     return
                 }
             } else {
                 above = nil
             }
         }
-        if buckets.last?.second != now { buckets.append(Bucket(second: now, min: raw, max: nil, count: 0)) }
+        if buckets.last?.second != now { buckets.append(Bucket(second: now, min: raw, max: nil)) }
         let i = buckets.count - 1
         buckets[i].min = min(buckets[i].min, raw)
-        buckets[i].count += 1
         if let m = coverValue(raw, arrival) { buckets[i].max = max(buckets[i].max ?? m, m) }
-        floorKept = floor
+        measure()
+    }
+
+    private mutating func measure() {
+        let low = buckets.reduce(Double.infinity) { min($0, $1.min) }
+        floor = low
+        windowCover = buckets.compactMap(\.max).max().map { $0 - low }
     }
 
     /// Rule 2's hold, from the stream's shape: a segment's first packet `sparseGap` or more after the packet
@@ -889,8 +791,7 @@ public struct AudioPlayout: Sendable {
         let wasApart = lastApart
         lastStamp = stamp
         lastApart = isApart
-        guard holdsCover else { return }
-        let window = windowCover()
+        let window = windowCover
         if isApart, wasApart {
             if !sparse {
                 let still = heldCover(at: arrival)
@@ -919,18 +820,11 @@ public struct AudioPlayout: Sendable {
     /// step away from where it belongs (a second, for a clock stepped back a second). Until the window
     /// holds `pictureMinFrames` again there is no guard. Rule 2's hold stays: it is the link's jitter, which a
     /// step does not move (and keepalives alone make a floor that steps: a few samples a second).
-    private mutating func restart(from bucket: Bucket, was old: Double) {
+    private mutating func restart(from bucket: Bucket) {
         buckets = [bucket]
-        floorKept = bucket.min
+        measure()
         above = nil
-        frameArrivals = []
-        frameRaws = []
-        frameHead = 0
-        sortedRaws = []
-        lagRaw = nil
-        lagAt = -.infinity
-        lagTarget = nil
-        lagUntil = -.infinity
+        picture = PictureWindow()
         owe(.step)
     }
 
@@ -945,66 +839,83 @@ public struct AudioPlayout: Sendable {
         recentSet.insert(key)
     }
 
-    private mutating func expireFrames(now: Double) {
-        let from = now - Self.pictureSeconds
-        while frameHead < frameArrivals.count, frameArrivals[frameHead] < from {
-            let raw = frameRaws[frameHead]
-            let i = Self.insertionIndex(sortedRaws, raw)
-            if i < sortedRaws.count, sortedRaws[i] == raw { sortedRaws.remove(at: i) }
-            else if i > 0, sortedRaws[i - 1] == raw { sortedRaws.remove(at: i - 1) }
-            frameHead += 1
+    fileprivate static func median(_ sorted: [Double]) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let mid = sorted.count / 2
+        return sorted.count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+    }
+}
+
+/// Rule 3's window: the frames of the last 2 s, and where they put the picture's (arrival − stamp).
+private struct PictureWindow {
+    /// In arrival order from `head` on, and sorted by (arrival − stamp).
+    private var frames: [(arrival: Double, raw: Double)] = []
+    private var head = 0
+    private var sorted: [Double] = []
+    /// The lag's (arrival − stamp): where it stood at `at`, and the median it moves toward from there at
+    /// `pictureSlew` (nil: it stays) until `until`, when that window drops under `pictureMinFrames`. Nil
+    /// before a window of `pictureMinFrames`.
+    private var stood: Double?
+    private var at = -Double.infinity
+    private var target: Double?
+    private var until = -Double.infinity
+
+    mutating func add(raw: Double, arrival: Double) {
+        guard raw.isFinite else { return }
+        frames.append((arrival, raw))
+        sorted.insert(raw, at: Self.index(of: raw, in: sorted))
+        expire(now: arrival)
+    }
+
+    mutating func expire(now: Double) {
+        let from = now - AudioPlayout.pictureSeconds
+        while head < frames.count, frames[head].arrival < from {
+            sorted.remove(at: Self.index(of: frames[head].raw, in: sorted))
+            head += 1
         }
-        if frameHead > 512 {
-            frameArrivals.removeFirst(frameHead)
-            frameRaws.removeFirst(frameHead)
-            frameHead = 0
+        if head > 512 {
+            frames.removeFirst(head)
+            head = 0
         }
         steer(now: now)
     }
 
-    /// Rule 3: the window as it is at `now` says where the lag goes. Fewer than `pictureMinFrames` frames
-    /// (a still screen's window draining, its last picture often the one slow repaint): it stays where it
-    /// is. The first window it trusts, and any of `pictureDense` frames or more: its median, at once. One in
-    /// between: toward its median at `pictureSlew`, so a still screen's few late pictures move the sound
-    /// little and never jump it there and back.
+    /// The window as it is at `now` says where the lag goes. Fewer than `pictureMinFrames` frames (a still
+    /// screen's window draining, its last picture often the one slow repaint): it stays where it is. The
+    /// first window it trusts, and any of `pictureDense` frames or more: its median, at once. One in between:
+    /// toward its median at `pictureSlew`.
     private mutating func steer(now: Double) {
-        let t = max(lagAt, now)
-        let here = lagRaw(at: t)
-        lagRaw = here
-        lagAt = t
-        lagTarget = nil
-        guard sortedRaws.count >= Self.pictureMinFrames else { return }
-        let median = Self.median(sortedRaws)
-        if here == nil || sortedRaws.count >= Self.pictureDense {
-            lagRaw = median
+        let t = max(at, now)
+        let here = lag(at: t)
+        stood = here
+        at = t
+        target = nil
+        guard sorted.count >= AudioPlayout.pictureMinFrames else { return }
+        let median = AudioPlayout.median(sorted)
+        if here == nil || sorted.count >= AudioPlayout.pictureDense {
+            stood = median
         } else {
-            lagTarget = median
-            // A read with nothing new before it (`pictureLag`) moves it no further than this window lasts.
-            lagUntil = frameArrivals[frameArrivals.count - Self.pictureMinFrames] + Self.pictureSeconds
+            target = median
+            // A read with nothing new before it moves it no further than this window lasts.
+            until = frames[frames.count - AudioPlayout.pictureMinFrames].arrival + AudioPlayout.pictureSeconds
         }
     }
 
     /// The lag's (arrival − stamp) at `now`: where it stood, moved toward its target at `pictureSlew`.
-    private func lagRaw(at now: Double) -> Double? {
-        guard let raw = lagRaw else { return nil }
-        guard let target = lagTarget else { return raw }
-        let step = Self.pictureSlew * max(0, min(now, lagUntil) - lagAt)
-        return target > raw ? min(target, raw + step) : max(target, raw - step)
+    func lag(at now: Double) -> Double? {
+        guard let stood, let target else { return stood }
+        let step = AudioPlayout.pictureSlew * max(0, min(now, until) - at)
+        return target > stood ? min(target, stood + step) : max(target, stood - step)
     }
 
-    private static func insertionIndex(_ sorted: [Double], _ value: Double) -> Int {
+    /// Where `value` is, or goes, in `sorted`.
+    private static func index(of value: Double, in sorted: [Double]) -> Int {
         var lo = 0, hi = sorted.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if sorted[mid] < value { lo = mid + 1 } else { hi = mid }
         }
         return lo
-    }
-
-    public static func median(_ sorted: [Double]) -> Double {
-        guard !sorted.isEmpty else { return 0 }
-        let mid = sorted.count / 2
-        return sorted.count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
     }
 }
 

@@ -1,8 +1,8 @@
-// darko-display (MIT). One ICE negotiation over the relay (transport blueprint §3.4): a controlling (viewer) or
-// controlled (host) `ICEPacketTransport`, its credentials and trickled candidates swapped as `sig` frames, and an
-// 8 s budget to reach CONNECTED.
+// darko-display (MIT). One ICE negotiation over the relay: a controlling (viewer) or controlled (host)
+// `ICEPacketTransport`, its credentials and trickled candidates swapped as `sig` frames, and an 8 s budget to reach
+// CONNECTED.
 //
-// Lifetime (Carbon #1). Signaling and media are decoupled once ICE connects. The signaling socket closing, or the
+// Lifetime. Signaling and media are decoupled once ICE connects. The signaling socket closing, or the
 // Worker's `peer-gone`, only detaches the session: the connected `ICEPacketTransport` (owned by QUIC from the
 // handoff) keeps running, and QUIC's own close or idle timeout decides when media ends. `bye` — the one way to
 // revoke the session's TURN credentials — is sent only when the data path is deliberately torn down: the transport
@@ -10,42 +10,19 @@
 // It goes out at most once, ahead of the socket's close: the session's own socket only ever `finish()`es (which
 // flushes the outbox first), never `stop()`s, and `close()` posts it on the caller's thread so a caller that then
 // finishes the socket (`RelayHost.stop()`) has it queued in time.
-// A WebSocket drop never sends it, and never reconnects a Viewer's socket (a new socket is a new session): after
-// ICE connects, re-signaling is only ever triggered by ICE itself going DISCONNECTED or FAILED
-// (`onICEStateChange`; FAILED also fails the path, so QUIC fails and the app redials).
+// A WebSocket drop never sends it, and never reconnects a Viewer's socket (a new socket is a new session). ICE going
+// FAILED fails the path, so QUIC fails and the app redials.
 public import Foundation
 
 public final class ICESession: @unchecked Sendable {
-    /// How the agent gathers, and the connect budget.
     public struct Options: Sendable {
         /// From `connect()` (a viewer: including the Worker's welcome) to ICE CONNECTED.
         public var connectTimeout: Duration
-        public var maxPacket: Int
-        public var relayOnly: Bool
-        public var includeLoopback: Bool
-        public var ipv4Only: Bool
-        #if DEBUG
-        /// TESTS ONLY: `ICEPacketTransport.Options.insecureTurnTLS`.
-        public var insecureTurnTLS = false
-        #endif
+        public var agent: ICEPacketTransport.Options
 
-        public init(connectTimeout: Duration = .seconds(8), maxPacket: Int = ICEPacketTransport.defaultMaxPacket,
-                    relayOnly: Bool = false, includeLoopback: Bool = false, ipv4Only: Bool = false) {
+        public init(connectTimeout: Duration = .seconds(8), agent: ICEPacketTransport.Options = .init()) {
             self.connectTimeout = connectTimeout
-            self.maxPacket = maxPacket
-            self.relayOnly = relayOnly
-            self.includeLoopback = includeLoopback
-            self.ipv4Only = ipv4Only
-        }
-
-        func transportOptions(role: ICEPacketTransport.Role, servers: [ICEServer]) -> ICEPacketTransport.Options {
-            var o = ICEPacketTransport.Options(role: role, iceServers: servers, maxPacket: maxPacket,
-                                               relayOnly: relayOnly, includeLoopback: includeLoopback,
-                                               ipv4Only: ipv4Only)
-            #if DEBUG
-            o.insecureTurnTLS = insecureTurnTLS
-            #endif
-            return o
+            self.agent = agent
         }
     }
 
@@ -75,22 +52,17 @@ public final class ICESession: @unchecked Sendable {
         case agent(String)
     }
 
-    public let role: ICEPacketTransport.Role
-    /// Host side: who is joining (`incoming.viewerFp`, `incoming.dev`).
-    public let viewerFingerprint: String?
-    public let viewerDevice: String?
+    private let role: ICEPacketTransport.Role
 
     public var sid: String? { state.withLock { $0.sid } }
     public var phase: Phase { state.withLock { $0.phase } }
     /// The relay can still signal for this session (socket open, no `peer-gone`).
-    public var isSignalingAttached: Bool { state.withLock { $0.attached } }
+    var isSignalingAttached: Bool { state.withLock { $0.attached } }
     /// The agent, once created.
     public var transport: ICEPacketTransport? { state.withLock { $0.transport } }
-    /// When ICE reached CONNECTED (and the transport was handed off); nil before. A connected session the Viewer
-    /// holds unused goes stale on the Host's side: its QUICServer drops a relay path that carries no QUIC session
-    /// within 10 s of attaching it, and nothing tells the Viewer. Compare against
-    /// `ConnectionPathSelector.maxPrewarmAge` before starting a session on a held one.
-    public var connectedAt: ContinuousClock.Instant? { state.withLock { $0.connectedAt } }
+    /// When ICE reached CONNECTED (and the transport was handed off); nil before. One held unused goes stale on the
+    /// Host's side, and nothing tells the Viewer (`usablePath`).
+    var connectedAt: ContinuousClock.Instant? { state.withLock { $0.connectedAt } }
     /// Tests: `bye` went out.
     var sentBye: Bool { state.withLock { $0.byeSent } }
 
@@ -98,13 +70,6 @@ public final class ICESession: @unchecked Sendable {
     public var onPhaseChange: (@Sendable (Phase) -> Void)? {
         get { state.withLock { $0.onPhaseChange } }
         set { state.withLock { $0.onPhaseChange = newValue } }
-    }
-
-    /// On the session's queue, after the handoff: ICE went DISCONNECTED or FAILED (a cue to re-signal: re-run the
-    /// path selection), or recovered. FAILED also fails the transport (`PacketTransport.onFailure`).
-    public var onICEStateChange: (@Sendable (ICEPacketTransport.State) -> Void)? {
-        get { state.withLock { $0.onICEStateChange } }
-        set { state.withLock { $0.onICEStateChange = newValue } }
     }
 
     private struct Shared {
@@ -115,7 +80,6 @@ public final class ICESession: @unchecked Sendable {
         var connectedAt: ContinuousClock.Instant?
         var byeSent = false
         var onPhaseChange: (@Sendable (Phase) -> Void)?
-        var onICEStateChange: (@Sendable (ICEPacketTransport.State) -> Void)?
     }
 
     private let state: LockedState<Shared>
@@ -136,25 +100,21 @@ public final class ICESession: @unchecked Sendable {
 
     /// Viewer: joins the Host's room as a viewer (its own signaling socket, never reconnected), and on the Worker's
     /// `welcome` runs a controlling agent with the viewer's TURN credential.
-    public static func viewer(baseURL: URL, room: String, signer: any RelaySigning, deviceName: String,
-                              options: Options = Options(), pingInterval: Duration = .seconds(25),
+    public static func viewer(baseURL: URL, room: String, signer: RelaySigner, deviceName: String,
+                              options: Options = Options(),
                               connector: @escaping SignalingConnector = URLSessionSignalingTransport.connector)
         -> ICESession {
         let client = SignalingClient(baseURL: baseURL, room: room, role: .viewer, signer: signer,
-                                     deviceName: deviceName, reconnect: .never, pingInterval: pingInterval,
-                                     connector: connector)
-        return ICESession(role: .controlling, viewerFingerprint: nil, viewerDevice: nil, options: options,
-                          client: client, post: { client.post($0) })
+                                     deviceName: deviceName, connector: connector)
+        return ICESession(role: .controlling, options: options, client: client, post: { client.post($0) })
     }
 
     /// Host: answers the Worker's `incoming` for `sid` with a controlled agent and the host's TURN credential.
     /// `post` sends a frame on the Host's signaling socket; route this session's `sig` and `peer-gone` frames to
     /// `handle(_:)`, and a socket close to `signalingClosed(_:)`.
-    public convenience init(incoming sid: String, viewerFingerprint: String, viewerDevice: String,
-                            iceServers: [ICEServer], options: Options = Options(),
+    public convenience init(incoming sid: String, iceServers: [ICEServer], options: Options = Options(),
                             post: @escaping @Sendable (SignalingMessage) -> Void) {
-        self.init(role: .controlled, viewerFingerprint: viewerFingerprint, viewerDevice: viewerDevice,
-                  options: options, client: nil, post: post)
+        self.init(role: .controlled, options: options, client: nil, post: post)
         state.withLock {
             $0.sid = sid
             $0.attached = true
@@ -162,11 +122,9 @@ public final class ICESession: @unchecked Sendable {
         hostServers = iceServers
     }
 
-    private init(role: ICEPacketTransport.Role, viewerFingerprint: String?, viewerDevice: String?, options: Options,
-                 client: SignalingClient?, post: @escaping @Sendable (SignalingMessage) -> Void) {
+    private init(role: ICEPacketTransport.Role, options: Options, client: SignalingClient?,
+                 post: @escaping @Sendable (SignalingMessage) -> Void) {
         self.role = role
-        self.viewerFingerprint = viewerFingerprint
-        self.viewerDevice = viewerDevice
         self.options = options
         self.ownedClient = client
         self.post = post
@@ -287,16 +245,15 @@ public final class ICESession: @unchecked Sendable {
     private func startAgent(servers: [ICEServer]) {
         guard phase == .awaitingWelcome || phase == .idle else { return }
         do {
-            let t = try ICEPacketTransport(options: options.transportOptions(role: role, servers: servers),
-                                           eventQueue: queue)
+            let t = try ICEPacketTransport(role: role, iceServers: servers, options: options.agent, eventQueue: queue)
             state.withLock { $0.transport = t }
             t.onLocalCandidate = { [weak self] candidate in self?.localCandidate(candidate) }
             t.onStateChange = { [weak self] s in self?.iceStateChanged(s) }
             // Strong on purpose: the session (and a viewer's socket) lives as long as the data path, so the
             // transport's end can still send `bye`.
-            t.onCancel = { [self] in queue.async { self.transportEnded() } }
+            t.onCancel = { [self] in queue.async { self.endSession() } }
             let (ufrag, pwd) = try t.localCredentials()
-            sendSig(.cred, .object(["ufrag": .string(ufrag), "pwd": .string(pwd)]))
+            sendSig(.cred, .fields(["ufrag": ufrag, "pwd": pwd]))
             setPhase(.negotiating)
             try t.gather()
             let early = pendingSigs
@@ -309,40 +266,32 @@ public final class ICESession: @unchecked Sendable {
 
     private func apply(_ message: SignalingMessage) {
         guard case .sig(_, let kind, let data) = message, let t = transport else { return }
-        switch kind {
-        case .cred:
-            guard !remoteCredApplied, let ufrag = data?["ufrag"]?.stringValue, let pwd = data?["pwd"]?.stringValue
-            else { return }
+        switch (kind, data) {
+        case (.cred, .fields(let cred)?):
+            guard !remoteCredApplied, let ufrag = cred["ufrag"], let pwd = cred["pwd"] else { return }
             remoteCredApplied = true
             do { try t.connect(remoteUfrag: ufrag, remotePwd: pwd) } catch { fail(.agent("\(error)")) }
-        case .cand:
-            guard let candidate = data?.stringValue else { return }
+        case (.cand, .text(let candidate)?):
             try? t.addRemoteCandidate(candidate) // an unusable candidate (another family) is skipped
-        case .eoc:
+        case (.eoc, _):
             try? t.addRemoteCandidate(nil)
-        case .restart:
-            break // in-place ICE restart over the relay is M2.1
+        default:
+            break
         }
     }
 
     private func localCandidate(_ candidate: String?) {
-        if let candidate { sendSig(.cand, .string(candidate)) } else { sendSig(.eoc, nil) }
+        if let candidate { sendSig(.cand, .text(candidate)) } else { sendSig(.eoc, nil) }
     }
 
     private func iceStateChanged(_ s: ICEPacketTransport.State) {
-        switch phase {
-        case .negotiating:
-            if s.isConnected, let t = transport {
-                state.withLock { $0.connectedAt = .now }
-                setPhase(.connected)
-                resolve(.success(t))
-            } else if s == .failed || s == .closed {
-                fail(.iceFailed)
-            }
-        case .connected:
-            state.withLock { $0.onICEStateChange }?(s)
-        default:
-            break
+        guard phase == .negotiating else { return }
+        if s.isConnected, let t = transport {
+            state.withLock { $0.connectedAt = .now }
+            setPhase(.connected)
+            resolve(.success(t))
+        } else if s == .failed || s == .closed {
+            fail(.iceFailed)
         }
     }
 
@@ -357,7 +306,7 @@ public final class ICESession: @unchecked Sendable {
 
     private func closeNow() {
         if phase == .connected {
-            transport?.cancel() // → transportEnded → bye
+            transport?.cancel() // → onCancel → endSession → bye
         } else {
             fail(.cancelled)
         }
@@ -365,12 +314,7 @@ public final class ICESession: @unchecked Sendable {
 
     private func detachSignaling(_ reason: String) {
         state.withLock { $0.attached = false }
-        fail(.signalingClosed(reason)) // no-op once connected (Carbon #1)
-    }
-
-    /// The transport was cancelled (QUIC teardown, `close()`, a lost race): the session is over.
-    private func transportEnded() {
-        endSession()
+        fail(.signalingClosed(reason)) // no-op once connected
     }
 
     private func endSession() {
@@ -408,7 +352,7 @@ public final class ICESession: @unchecked Sendable {
         hook?(p)
     }
 
-    private func sendSig(_ kind: SignalingMessage.SigKind, _ data: JSONValue?) {
+    private func sendSig(_ kind: SignalingMessage.SigKind, _ data: SignalingMessage.SigData?) {
         guard let sid else { return }
         post(.sig(sid: sid, kind: kind, data: data))
     }

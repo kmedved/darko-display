@@ -4,15 +4,15 @@
 
 /// Silence suppression (DTX) for one epoch's blocks, between the packetizer and the encoder.
 ///
-/// Why: with nothing playing, ScreenCaptureKit still delivers buffers, all zeros, and each block of them was a
-/// packet: 100 a second of AAC-ELD silence (a session on a phone hotspot: 3,001 of 3,001 buffers silent, about
-/// 19 % on top of the picture's UDP), on the darko stream at control priority beside the input and the pings.
+/// Why: with nothing playing, ScreenCaptureKit still delivers buffers, all zeros. Sent as they are, that is 100
+/// packets a second of AAC-ELD silence (about 19 % on top of a phone hotspot session's picture), on the darko
+/// stream at control priority beside the input and the pings.
 ///
 /// Silence is digital silence: a block none of whose samples reaches `threshold` (−100 dBFS, under 16-bit's
 /// last bit). Quiet sound (a fade's tail, a room tone, dither at −90 dBFS) is never held back.
 ///
 /// The rule, block by block:
-/// - Sound, and the first `hangover` (0.4 s) of silence after it, go out as before: the codec's delayed
+/// - Sound, and the first `hangover` (0.4 s) of silence after it, go out as they are: the codec's delayed
 ///   output and its tail go with them, and a pause within the sound (between words, between notes) never
 ///   stops the stream.
 /// - Past that, a silent block is held back, but one goes out every `keepaliveInterval` (1 s): the Viewer's
@@ -51,7 +51,6 @@ public struct AudioSilenceGate: Sendable {
 
     public let framesPerPacket: Int
     public let sampleRate: Double
-    public let hangover: Double
     public let keepaliveInterval: Double
 
     /// Silent blocks never sent. The block held back last counts once it is let go (another replaces it, or
@@ -74,11 +73,9 @@ public struct AudioSilenceGate: Sendable {
     /// The last block, held back: the pre-roll if sound follows it.
     private var held: AudioBlock?
 
-    public init(framesPerPacket: Int, sampleRate: Double, hangover: Double = AudioSilenceGate.hangover,
-                keepaliveInterval: Double = AudioSilenceGate.keepaliveInterval) {
+    public init(framesPerPacket: Int, sampleRate: Double, keepaliveInterval: Double = AudioSilenceGate.keepaliveInterval) {
         self.framesPerPacket = framesPerPacket
         self.sampleRate = sampleRate
-        self.hangover = hangover
         self.keepaliveInterval = keepaliveInterval
     }
 
@@ -99,7 +96,7 @@ public struct AudioSilenceGate: Sendable {
         }
         let silent = Self.isSilent(block.samples)
         silentFrames = silent ? silentFrames + framesPerPacket : 0
-        if silent, Double(silentFrames) > hangover * sampleRate {
+        if silent, Double(silentFrames) > Self.hangover * sampleRate {
             if !quiet {
                 quiet = true
                 silences += 1

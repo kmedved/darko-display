@@ -9,6 +9,7 @@
 #if os(macOS)
 import ApplicationServices
 import CoreGraphics
+import DarkoCore
 import Darwin
 import Foundation
 import SillWindowResize
@@ -17,41 +18,21 @@ import Testing
 @MainActor
 @Suite("WindowAaResizer: in place")
 struct WindowAaResizerInPlaceTests {
-    let home = R(100, 100, 1200, 800)
-
-    /// A Mac with window 7 at `home`, shared by Glass Act.
-    func shared(_ configure: (FakeMac) -> Void = { _ in }) async -> (FakeMac, WindowAaResizer<FakeMac>) {
-        let mac = FakeMac()
-        mac.add(7, home)
-        configure(mac)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger())
-        await resizer.captureTargetChanged(windowID: 7)
-        return (mac, resizer)
-    }
-
-    func aa(_ aa: UInt16, _ w: UInt16 = 1200, _ h: UInt16 = 750, seq: UInt16 = 1, window: CGWindowID = 7) -> WindowAaRequest {
-        WindowAaRequest(seq: seq, windowID: window, enabled: true, aaX100: aa, paneWidth: w, paneHeight: h)
-    }
-
-    func off(_ window: CGWindowID = 7, seq: UInt16 = 2) -> WindowAaRequest {
-        WindowAaRequest(seq: seq, windowID: window, enabled: false, aaX100: 100, paneWidth: 1200, paneHeight: 750)
-    }
-
     @Test("Aa 1.5 on a 1200×750 pane: the window is 800×500, where it was; the ledger file has it")
     func inPlace() async {
         let (mac, resizer) = await shared()
         let result = await resizer.apply(aa(150, seq: 41))
-        #expect(result == WindowAaResult(seq: 41, windowID: 7, status: .applied, flags: [], appliedAaX100: 150,
-                                         actualWidth: 800, actualHeight: 500, stageDisplayID: 0))
+        #expect(result == DarkoWindowAaState(seq: 41, windowID: 7, status: .applied, flags: [], appliedAaX100: 150,
+                                             actualWidth: 800, actualHeight: 500))
         #expect(mac.frameOf(7) == R(100, 100, 800, 500))
         #expect(resizer.fittedInPlace == [7] && resizer.state(of: 7) == result)
         let onDisk = WindowLedgerStore(url: resizer.store.url).entry(7)
         #expect(onDisk?.original == home && onDisk?.set == R(100, 100, 800, 500) && onDisk?.staged == false && onDisk?.pendingAsked == nil)
         // A second step of the slider re-fits from where it is; the frame it goes back to is kept.
-        let again = await resizer.apply(aa(200, seq: 42))
-        #expect(again.status == .applied && again.appliedAaX100 == 200 && again.actualWidth == 600 && again.actualHeight == 375)
+        let again = await resizer.apply(aa(125, seq: 42))
+        #expect(again.status == .applied && again.appliedAaX100 == 125 && again.actualWidth == 960 && again.actualHeight == 600)
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.original == home)
-        #expect(resizer.mode == .inPlace && resizer.caps == WindowAaCaps(accessibility: true, stageAvailable: false, stageEnabled: false, stageDisplayID: 0))
+        #expect(resizer.caps == DarkoWindowAaCaps(flags: .accessibility))
     }
 
     @Test("Aa Off: back whole where it was, the ledger file gone")
@@ -59,19 +40,19 @@ struct WindowAaResizerInPlaceTests {
         let (mac, resizer) = await shared()
         _ = await resizer.apply(aa(150))
         let result = await resizer.apply(off())
-        #expect(result == WindowAaResult(seq: 2, windowID: 7, status: .off, flags: [], appliedAaX100: 0,
-                                         actualWidth: 1200, actualHeight: 800, stageDisplayID: 0))
+        #expect(result == DarkoWindowAaState(seq: 2, windowID: 7, status: .off, flags: [], appliedAaX100: 0,
+                                             actualWidth: 1200, actualHeight: 800))
         #expect(mac.frameOf(7) == home && resizer.fittedInPlace.isEmpty)
-        #expect(resizer.store.isEmpty && !FileManager.default.fileExists(atPath: resizer.store.url.path))
+        #expect(resizer.store.entries.isEmpty && !FileManager.default.fileExists(atPath: resizer.store.url.path))
         let writes = mac.writes.count
-        #expect(resizer.applyInPlace(off(seq: 3)).status == .off && mac.writes.count == writes, "Off again writes nothing")
+        #expect(await resizer.apply(off(seq: 3)).status == .off && mac.writes.count == writes, "Off again writes nothing")
     }
 
     @Test("held at the least window: minClamped, and the scale it leaves")
     func minClampedByGeometry() async {
         let (mac, resizer) = await shared()
-        let result = await resizer.apply(aa(200, 400, 300))      // 200×150 asked, held at 320×200
-        #expect(result.status == .applied && result.minClamped && !result.maxClamped)
+        let result = await resizer.apply(aa(150, 400, 300))      // 267×200 asked, held at 320×200
+        #expect(result.status == .applied && result.flags == .minClamped)
         #expect(mac.frameOf(7)?.size == CGSize(width: 320, height: 200))
         #expect(result.appliedAaX100 == 125, "min(400/320, 300/200)")
     }
@@ -80,7 +61,7 @@ struct WindowAaResizerInPlaceTests {
     func minClampedByApp() async {
         let (mac, resizer) = await shared { $0.wins[7]?.minSize = CGSize(width: 900, height: 600) }
         let result = await resizer.apply(aa(150, 1000, 710))     // 667×473 asked, 900×600 taken
-        #expect(result.status == .applied && result.minClamped)
+        #expect(result.status == .applied && result.flags == .minClamped)
         #expect(result.actualWidth == 900 && result.actualHeight == 600 && mac.frameOf(7)?.size == CGSize(width: 900, height: 600))
         #expect(result.appliedAaX100 == 111, "round(100 × min(1000/900, 710/600))")
         _ = await resizer.apply(off())
@@ -91,7 +72,7 @@ struct WindowAaResizerInPlaceTests {
     func maxClamped() async {
         let (mac, resizer) = await shared()
         let result = await resizer.apply(aa(100, 2000, 1500))
-        #expect(result.status == .applied && result.maxClamped && !result.minClamped)
+        #expect(result.status == .applied && result.flags == .maxClamped)
         #expect(mac.frameOf(7) == R(0, 25, 1512, 920))
         #expect(result.appliedAaX100 == 132, "round(100 × min(2000/1512, 1500/920))")
         _ = await resizer.apply(off())
@@ -107,10 +88,10 @@ struct WindowAaResizerInPlaceTests {
         #expect(await resizer.apply(aa(150, 0, 750)).status == .refused)
         mac.trusted = false
         #expect(await resizer.apply(aa(150)).status == .noAccessibility)
-        #expect(resizer.caps.flags == 0)
-        #expect(mac.writes.isEmpty && resizer.store.isEmpty)
+        #expect(resizer.caps.flags.isEmpty)
+        #expect(mac.writes.isEmpty && resizer.store.entries.isEmpty)
         let fresh = WindowAaResizer(system: FakeMac(), store: temporaryLedger())
-        #expect(fresh.applyInPlace(aa(150)).status == .notShared, "nothing shared yet")
+        #expect(await fresh.apply(aa(150)).status == .notShared, "nothing shared yet")
     }
 
     @Test("full screen, a fixed size, a busy app, a lock: told so, nothing left in the ledger")
@@ -122,7 +103,7 @@ struct WindowAaResizerInPlaceTests {
         (mac, resizer) = await shared { $0.locked = true }
         let locked = await resizer.apply(aa(150))
         #expect(locked.status == .locked && locked.actualWidth == 1200)
-        #expect(resizer.store.isEmpty && resizer.fittedInPlace.isEmpty && mac.frameOf(7) == home)
+        #expect(resizer.store.entries.isEmpty && resizer.fittedInPlace.isEmpty && mac.frameOf(7) == home)
         (mac, resizer) = await shared { $0.sizeTimesOut = true }
         let busy = await resizer.apply(aa(150))
         #expect(busy.status == .timedOut && busy.flags.isEmpty)
@@ -140,7 +121,7 @@ struct WindowAaResizerInPlaceTests {
         _ = await resizer.apply(aa(150))
         let changed = await resizer.captureTargetChanged(windowID: 9)
         #expect(changed.map(\.windowID) == [7] && changed.first?.status == .off)
-        #expect(mac.frameOf(7) == home && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.store.entries.isEmpty)
         #expect(await resizer.apply(aa(150, window: 9)).status == .applied)
         #expect(await resizer.apply(aa(150, window: 7)).status == .notShared)
         let whole = await resizer.captureTargetChanged(windowID: 0)
@@ -170,7 +151,7 @@ struct WindowAaResizerInPlaceTests {
         mac.locked = false
         let unlocked = resizer.screenLockChanged(locked: false)
         #expect(unlocked.map(\.status) == [.off] && unlocked.first?.restorePending == false)
-        #expect(mac.frameOf(7) == home && resizer.restorePending.isEmpty && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.restorePending.isEmpty && resizer.store.entries.isEmpty)
     }
 
     @Test("Aa Off while locked: pending, then back on unlock")
@@ -193,7 +174,7 @@ struct WindowAaResizerInPlaceTests {
         mac.locked = true
         _ = await resizer.apply(off())
         mac.locked = false                                       // unlocked, but before the glue says so
-        let result = await resizer.apply(aa(200))
+        let result = await resizer.apply(aa(125))
         #expect(result.status == .applied && !result.restorePending && resizer.restorePending.isEmpty)
         _ = await resizer.apply(off())
         #expect(mac.frameOf(7) == home, "back to the frame from before the first fit")
@@ -204,7 +185,7 @@ struct WindowAaResizerInPlaceTests {
         var (mac, resizer) = await shared()
         _ = await resizer.apply(aa(150))
         #expect(resizer.restoreAll().map(\.status) == [.off])
-        #expect(mac.frameOf(7) == home && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && resizer.store.entries.isEmpty)
         (mac, resizer) = await shared()
         _ = await resizer.apply(aa(150))
         mac.locked = true
@@ -214,69 +195,50 @@ struct WindowAaResizerInPlaceTests {
         mac.locked = false
         let relaunched = WindowAaResizer(system: mac, store: next)
         #expect(relaunched.recoverAtLaunch() == [WindowLedgerRecovery(windowID: 7, outcome: .restored(home, whole: true))])
-        #expect(mac.frameOf(7) == home && next.isEmpty)
+        #expect(mac.frameOf(7) == home && next.entries.isEmpty)
     }
 }
 
 @MainActor
 @Suite("WindowAaResizer: on the stage")
 struct WindowAaResizerStageTests {
-    let home = R(100, 100, 1200, 800)
-
-    func staging(preferStage: Bool = true, _ configure: (FakeMac, FakeStageProvider) -> Void = { _, _ in })
-        async -> (FakeMac, FakeStageProvider, WindowAaResizer<FakeMac>) {
-        let mac = FakeMac()
-        mac.add(7, home)
-        let provider = FakeStageProvider(mac: mac)
-        configure(mac, provider)
-        let resizer = WindowAaResizer(system: mac, store: temporaryLedger(), stageProvider: provider, preferStage: preferStage)
-        await resizer.captureTargetChanged(windowID: 7)
-        return (mac, provider, resizer)
-    }
-
-    func aa(_ aa: UInt16, _ w: UInt16 = 1200, _ h: UInt16 = 750, seq: UInt16 = 1) -> WindowAaRequest {
-        WindowAaRequest(seq: seq, windowID: 7, enabled: true, aaX100: aa, paneWidth: w, paneHeight: h)
-    }
-
-    var off: WindowAaRequest { WindowAaRequest(seq: 9, windowID: 7, enabled: false, aaX100: 100, paneWidth: 1200, paneHeight: 750) }
-
     @Test("Aa 1.5 staged: 800×500 on a stage display, the display's ID sent back")
     func staged() async throws {
         let (mac, provider, resizer) = await staging()
-        #expect(resizer.mode == .stage)
-        #expect(resizer.caps == WindowAaCaps(accessibility: true, stageAvailable: true, stageEnabled: true, stageDisplayID: 0))
+        let caps: WindowAaCapsFlags = [.accessibility, .stageAvailable, .stageEnabled]
+        #expect(resizer.caps == DarkoWindowAaCaps(flags: caps))
         let result = await resizer.apply(aa(150, seq: 5))
         let display = try #require(provider.made.first)
-        #expect(result == WindowAaResult(seq: 5, windowID: 7, status: .applied, flags: [.staged], appliedAaX100: 150,
-                                         actualWidth: 800, actualHeight: 500, stageDisplayID: display.displayID))
+        #expect(result == DarkoWindowAaState(seq: 5, windowID: 7, status: .applied, flags: [.staged], appliedAaX100: 150,
+                                             actualWidth: 800, actualHeight: 500))
         let frame = try #require(mac.frameOf(7))
         #expect(mac.displayBounds(display.displayID).contains(frame) && frame.size == CGSize(width: 800, height: 500))
         #expect(display.widthPoints == 2400, "the envelope: the pane's longer edge ÷ 0.5")
-        #expect(resizer.caps.stageDisplayID == display.displayID && resizer.caps.flags == 7)
+        #expect(resizer.caps == DarkoWindowAaCaps(flags: caps, stageDisplayID: display.displayID))
         let onDisk = WindowLedgerStore(url: resizer.store.url).entry(7)
         #expect(onDisk?.staged == true && onDisk?.original == home)
         #expect(resizer.fittedInPlace.isEmpty)
         // Another step of the slider: the same display, the window re-sized on it.
-        let again = await resizer.apply(aa(200, seq: 6))
-        #expect(again.staged && again.appliedAaX100 == 200 && again.actualWidth == 600 && again.stageDisplayID == display.displayID)
-        #expect(provider.made.count == 1)
+        let again = await resizer.apply(aa(125, seq: 6))
+        #expect(again.staged && again.appliedAaX100 == 125 && again.actualWidth == 960)
+        #expect(provider.made.count == 1 && resizer.caps.stageDisplayID == display.displayID)
     }
 
     @Test("Aa Off staged: home, then the display gone once the window has left it")
     func stagedOff() async {
         let (mac, provider, resizer) = await staging()
         _ = await resizer.apply(aa(150))
-        let result = await resizer.apply(off)
+        let result = await resizer.apply(off())
         #expect(result.status == .off && !result.staged && result.actualWidth == 1200 && result.actualHeight == 800)
         #expect(mac.frameOf(7) == home && provider.removed.count == 1 && resizer.stage?.display == nil)
-        #expect(resizer.store.isEmpty)
+        #expect(resizer.store.entries.isEmpty)
     }
 
     @Test("an app's minimum size on the stage: minClamped, appliedAaX100 from the size it took")
     func stagedMinClamped() async {
         let (_, _, resizer) = await staging { mac, _ in mac.wins[7]?.minSize = CGSize(width: 900, height: 600) }
         let result = await resizer.apply(aa(150, 1000, 710))
-        #expect(result.status == .applied && result.staged && result.minClamped)
+        #expect(result.status == .applied && result.flags == [.staged, .minClamped])
         #expect(result.appliedAaX100 == 111)
     }
 
@@ -289,9 +251,9 @@ struct WindowAaResizerStageTests {
         let changed = resizer.hostVirtualDisplayChanged(active: true)
         #expect(changed.map(\.status) == [.off])
         #expect(mac.frameOf(7) == home && provider.removed.count == 1 && mac.clock == t0, "home and gone without a wait")
-        #expect(resizer.mode == .inPlace && !resizer.caps.stageAvailable && !resizer.caps.stageEnabled)
+        #expect(resizer.caps == DarkoWindowAaCaps(flags: .accessibility))
         let inPlace = await resizer.apply(aa(150))
-        #expect(inPlace.status == .applied && !inPlace.staged && inPlace.stageDisplayID == 0)
+        #expect(inPlace.status == .applied && !inPlace.staged)
         #expect(mac.frameOf(7) == R(100, 100, 800, 500) && provider.made.count == 1)
         #expect(resizer.hostVirtualDisplayChanged(active: true).isEmpty, "nothing staged: nothing to do")
     }
@@ -302,10 +264,10 @@ struct WindowAaResizerStageTests {
         let first = await resizer.apply(aa(150))
         #expect(first.status == .applied && !first.staged && mac.frameOf(7) == R(100, 100, 800, 500))
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.staged == false)
-        _ = await resizer.apply(aa(200))
-        #expect(resizer.mode == .inPlace && !resizer.caps.stageAvailable)
+        _ = await resizer.apply(aa(125))
+        #expect(resizer.caps == DarkoWindowAaCaps(flags: .accessibility))
         #expect(provider.made.isEmpty)
-        _ = await resizer.apply(off)
+        _ = await resizer.apply(off())
         #expect(mac.frameOf(7) == home)
     }
 
@@ -318,7 +280,7 @@ struct WindowAaResizerStageTests {
         let staged = await resizer.apply(aa(150))
         #expect(staged.staged && resizer.fittedInPlace.isEmpty && provider.made.count == 1)
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.original == home)
-        _ = await resizer.apply(off)
+        _ = await resizer.apply(off())
         #expect(mac.frameOf(7) == home)
     }
 
@@ -330,7 +292,7 @@ struct WindowAaResizerStageTests {
         let inPlace = await resizer.apply(aa(150))
         #expect(!inPlace.staged && provider.removed.count == 1 && mac.frameOf(7) == R(100, 100, 800, 500))
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.staged == false)
-        _ = await resizer.apply(off)
+        _ = await resizer.apply(off())
         #expect(mac.frameOf(7) == home)
     }
 
@@ -340,7 +302,6 @@ struct WindowAaResizerStageTests {
         _ = await resizer.apply(aa(150))
         mac.locked = true
         resizer.screenLockChanged(locked: true)
-        #expect(resizer.mode == .inPlace, "no stage is made while locked")
         let reverted = await resizer.captureTargetChanged(windowID: 0)
         await resizer.stage?.waitForAfterLook()
         #expect(reverted.map(\.status) == [.pending] && reverted.first?.restorePending == true)
@@ -348,7 +309,7 @@ struct WindowAaResizerStageTests {
         #expect(WindowLedgerStore(url: resizer.store.url).entry(7)?.staged == true)
         mac.locked = false
         let unlocked = resizer.screenLockChanged(locked: false)
-        #expect(unlocked.map(\.status) == [.off] && mac.frameOf(7) == home && resizer.store.isEmpty)
+        #expect(unlocked.map(\.status) == [.off] && mac.frameOf(7) == home && resizer.store.entries.isEmpty)
     }
 
     @Test("the cursor on the stage display: warped home as the window goes back, onWarp just before")
@@ -359,7 +320,7 @@ struct WindowAaResizerStageTests {
         let display = try #require(provider.made.first)
         let stage = mac.displayBounds(display.displayID)
         mac.cursor = CGPoint(x: stage.midX, y: stage.midY)               // the device drove it there
-        _ = await resizer.apply(off)
+        _ = await resizer.apply(off())
         let warp = try #require(mac.calls.firstIndex(of: "warp 700,400"), "back where it was before the stage")
         #expect(mac.calls.firstIndex(of: "onWarp") == warp - 1)
         #expect(mac.cursor == CGPoint(x: 700, y: 400) && provider.removed.count == 1)
@@ -394,12 +355,12 @@ struct WindowAaResizerStageTests {
         #expect(resizer.hostVirtualDisplayChanged(active: true).map(\.status) == [.pending])
         #expect(mac.frameOf(7) == R(0, 25, 800, 500), "dumped on the main display")
         mac.locked = false
-        let result = await resizer.apply(aa(200))
+        let result = await resizer.apply(aa(125))
         #expect(result.status == .applied && !result.staged && !result.restorePending)
         let onDisk = WindowLedgerStore(url: resizer.store.url).entry(7)
         #expect(onDisk?.staged == false && onDisk?.original == home)
-        _ = await resizer.apply(off)
-        #expect(mac.frameOf(7) == home && resizer.store.isEmpty)
+        _ = await resizer.apply(off())
+        #expect(mac.frameOf(7) == home && resizer.store.entries.isEmpty)
     }
 
     @Test("the stage display torn down by the window server: the window put where it belongs")
@@ -407,7 +368,7 @@ struct WindowAaResizerStageTests {
         let (mac, provider, resizer) = await staging()
         _ = await resizer.apply(aa(150))
         #expect(resizer.stageDisplayLost().map(\.status) == [.off])
-        #expect(mac.frameOf(7) == home && provider.removed.count == 1 && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && provider.removed.count == 1 && resizer.store.entries.isEmpty)
     }
 
     @Test("Quit while staged: home and the display gone synchronously")
@@ -416,8 +377,31 @@ struct WindowAaResizerStageTests {
         _ = await resizer.apply(aa(150))
         let t0 = mac.clock
         #expect(resizer.restoreAll().map(\.status) == [.off])
-        #expect(mac.frameOf(7) == home && provider.removed.count == 1 && mac.clock == t0 && resizer.store.isEmpty)
+        #expect(mac.frameOf(7) == home && provider.removed.count == 1 && mac.clock == t0 && resizer.store.entries.isEmpty)
         #expect(mac.emergency == nil, "the exit-time snapshot disarmed")
+    }
+
+    @Test("locked: no stage is made, the window resized in place")
+    func lockedNeverStages() async {
+        let (mac, provider, resizer) = await staging { mac, _ in mac.lockedRefusesWrites = false }
+        mac.locked = true
+        resizer.screenLockChanged(locked: true)
+        let result = await resizer.apply(aa(150))
+        #expect(result.status == .applied && !result.staged && provider.made.isEmpty)
+    }
+
+    @Test("a staging that fails after its move: the display waits for the window to leave it, and Off puts it back whole")
+    func failedStagingWaits() async {
+        let (mac, provider, resizer) = await staging()
+        // The app lands half off the stage display, and the window list shows its way home 0.1 s late.
+        var sentHome = Double.infinity
+        mac.beforeWrite = { [unowned mac] what in if what.hasPrefix("put 7") { sentHome = mac.clock } }
+        mac.listedBounds = { [unowned mac] _ in mac.clock < sentHome + 0.1 ? R(1112, 24, 800, 500) : nil }
+        let result = await resizer.apply(aa(150))
+        #expect(result.status == .applied && !result.staged && provider.removed.count == 1)
+        #expect(provider.dumped.isEmpty, "the window had left the display before it went")
+        _ = await resizer.apply(off())
+        #expect(mac.frameOf(7) == home)
     }
 
     @Test("another window shared: the staged one goes home, the display after it")
@@ -427,44 +411,35 @@ struct WindowAaResizerStageTests {
         _ = await resizer.apply(aa(150))
         let changed = await resizer.captureTargetChanged(windowID: 9)
         #expect(changed.map(\.windowID) == [7] && mac.frameOf(7) == home && provider.removed.count == 1)
-        let nine = await resizer.apply(WindowAaRequest(windowID: 9, enabled: true, aaX100: 150, paneWidth: 1200, paneHeight: 750))
+        let nine = await resizer.apply(aa(150, window: 9))
         #expect(nine.staged && provider.made.count == 2)
     }
 }
 
 @Suite("WindowAaGeometry, VirtualDisplaySize and AXWindowMatch")
 struct WindowAaPureTests {
-    @Test("the scale, the in-place size and its holds")
+    @Test("the in-place size, its holds and the scale it leaves")
     func geometry() {
-        #expect(WindowAaGeometry.scale(aaX100: 10) == 0.25 && WindowAaGeometry.scale(aaX100: 1000) == 4 && WindowAaGeometry.scale(aaX100: 150) == 1.5)
-        let g = WindowAaGeometry.inPlaceSize(pane: CGSize(width: 1200, height: 750), aaX100: 150, visible: CGSize(width: 1512, height: 920))
-        #expect(g.size == CGSize(width: 800, height: 500) && !g.minClamped && !g.maxClamped)
-        let small = WindowAaGeometry.inPlaceSize(pane: CGSize(width: 400, height: 300), aaX100: 400, visible: nil)
-        #expect(small.size == CGSize(width: 320, height: 200) && small.minClamped)
-        let big = WindowAaGeometry.inPlaceSize(pane: CGSize(width: 1200, height: 750), aaX100: 25, visible: CGSize(width: 1512, height: 920))
-        #expect(big.size == CGSize(width: 1512, height: 920) && big.maxClamped)
+        let display = CGSize(width: 1512, height: 920)
+        #expect(WindowAaGeometry.inPlaceSize(CGSize(width: 800, height: 500), visible: display) == (CGSize(width: 800, height: 500), []))
+        #expect(WindowAaGeometry.inPlaceSize(CGSize(width: 100, height: 75), visible: nil) == (CGSize(width: 320, height: 200), .minClamped))
+        #expect(WindowAaGeometry.inPlaceSize(CGSize(width: 4800, height: 3000), visible: display) == (display, .maxClamped))
         #expect(WindowAaGeometry.appliedAaX100(pane: CGSize(width: 1200, height: 750), actual: CGSize(width: 800, height: 500)) == 150)
         #expect(WindowAaGeometry.appliedAaX100(pane: CGSize(width: 1200, height: 750), actual: .zero) == 0)
         #expect(WindowAaGeometry.clamps(asked: CGSize(width: 667, height: 473), took: CGSize(width: 900, height: 600)) == .minClamped)
         #expect(WindowAaGeometry.clamps(asked: CGSize(width: 800, height: 500), took: CGSize(width: 802, height: 499)).isEmpty, "within the tolerance")
         #expect(WindowAaGeometry.clamps(asked: CGSize(width: 800, height: 500), took: CGSize(width: 700, height: 500)) == .maxClamped)
         #expect(WindowAaGeometry.points(-3) == 0 && WindowAaGeometry.points(70_000) == 65535 && WindowAaGeometry.points(.nan) == 0)
-        #expect(WindowAaCaps(accessibility: true, stageAvailable: true, stageEnabled: false, stageDisplayID: 0).flags == 3)
     }
 
-    @Test("the stage display's size and the staged window's (Sill's CaptureScale)")
+    @Test("the stage display's size (Sill's CaptureScale)")
     func virtualDisplaySize() {
         #expect(VirtualDisplaySize.clamp(CGSize(width: 100, height: 5000)) == CGSize(width: 800, height: 4096))
-        #expect(VirtualDisplaySize.envelope(panel: CGSize(width: 1200, height: 750), windowSize: .zero) == CGSize(width: 2400, height: 2400))
-        #expect(VirtualDisplaySize.envelope(panel: nil, windowSize: CGSize(width: 500, height: 300)) == CGSize(width: 800, height: 800))
-        #expect(VirtualDisplaySize.envelope(panel: CGSize(width: 2732, height: 2048), windowSize: .zero) == CGSize(width: 4096, height: 4096))
+        #expect(VirtualDisplaySize.envelope(pane: CGSize(width: 1200, height: 750)) == CGSize(width: 2400, height: 2400))
+        #expect(VirtualDisplaySize.envelope(pane: CGSize(width: 390, height: 300)) == CGSize(width: 800, height: 800))
+        #expect(VirtualDisplaySize.envelope(pane: CGSize(width: 2732, height: 2048)) == CGSize(width: 4096, height: 4096))
         #expect(VirtualDisplaySize.displaySize(envelope: CGSize(width: 4096, height: 4096), menuBar: 30) == CGSize(width: 4096, height: 4096))
         #expect(VirtualDisplaySize.displaySize(envelope: CGSize(width: 900, height: 900), menuBar: 30) == CGSize(width: 900, height: 930))
-        let own = CGSize(width: 1000, height: 700)
-        #expect(VirtualDisplaySize.windowSize(panel: CGSize(width: 1200, height: 750), scale: 1.5, own: own) == CGSize(width: 800, height: 500))
-        #expect(VirtualDisplaySize.windowSize(panel: CGSize(width: 1200, height: 750), scale: 0, own: own) == CGSize(width: 1200, height: 750))
-        #expect(VirtualDisplaySize.windowSize(panel: nil, scale: 2, own: own) == own)
-        #expect(VirtualDisplaySize.windowSize(panel: CGSize(width: CGFloat.infinity, height: 1), scale: 1, own: own) == own)
     }
 
     @Test("matching an Accessibility window: one, or none when it cannot be told apart")

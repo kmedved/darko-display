@@ -1,9 +1,10 @@
 // Adapted from Duo Desktop app/DuoDesktop/ScreenOverview.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §3.3): a SwiftUI sheet over the session, reached from the Source menu's
-// "All Screens…" when the Mac has two or more displays; the map is DuoDerived's `DisplayMapLayout` (every screen
-// where it sits on the Mac, scaled together), each with its latest snapshot (`MultiScreenModel`), and a tap on the
-// map (`DisplayMapLayout.hitTest`) shows that screen with the pointer in its middle.
+// darko-display changes: a SwiftUI sheet over the session, the map DuoDerived's `DisplayMapLayout` with each screen's
+// latest snapshot (`MultiScreenModel`).
+import DarkoCore
+import DarkoViewerEngine
 import DuoDerived
+import GlassActWire
 import SwiftUI
 
 struct AllScreensSheet: View {
@@ -37,7 +38,7 @@ struct AllScreensSheet: View {
                 })
             }
             .overlay(alignment: .bottom) {
-                if let problem = multi.problem {
+                if let problem = multi.problem?.text {
                     Text(problem)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -97,3 +98,39 @@ private struct ScreenTile: View {
         .accessibilityIdentifier("darko.screen.\(screen.id)")
     }
 }
+
+extension MultiScreenModel.Problem {
+    /// Nil: nothing to say.
+    var text: String? {
+        switch self {
+        case .notShown(.notOffered): "The Mac doesn’t offer that screen now."
+        case .notShown(.notNow): "The Mac can’t switch screens right now."
+        case .notShown(.failed): "The Mac couldn’t switch screens."
+        case .noSnapshots(.locked): "The Mac is locked."
+        case .noSnapshots(.noScreenRecording): "The Mac’s host app needs Screen Recording to show its screens."
+        case .notShown, .noSnapshots: nil
+        }
+    }
+}
+
+#if DEBUG
+extension MultiScreenModel {
+    /// `--darko-fake-displays N`: N screens side by side, the first shown, each answer immediate.
+    func fake(displays count: Int) {
+        displayListArrived((0..<max(1, min(count, 6))).map { i in
+            WireDisplay(displayID: UInt32(i + 1), name: i == 0 ? "Built-in Display" : "Display \(i + 1)",
+                        x: Int32(i) * 1920, y: 0, width: 1920, height: 1080, pixelsPerPoint100: 200, isMain: i == 0,
+                        isShown: i == 0)
+        })
+        selectDisplay = { [weak self] id, _ in
+            guard id != 0 else { return true }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.displaySelected(WireDisplaySelection(requestedID: id, status: .ok, displayID: id))
+                }
+            }
+            return true
+        }
+    }
+}
+#endif

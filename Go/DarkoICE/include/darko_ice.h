@@ -46,17 +46,6 @@ enum {
   DARKO_ICE_CLOSED
 };
 
-/* darko_ice_path_t.route: RELAY if either end of the selected pair is a relay candidate. Otherwise
- * the local candidate's type, except that a local host candidate paired with a remote srflx or
- * prflx candidate reports the remote type (the peer is behind a NAT). */
-enum {
-  DARKO_ICE_ROUTE_UNKNOWN,
-  DARKO_ICE_ROUTE_HOST,
-  DARKO_ICE_ROUTE_SRFLX,
-  DARKO_ICE_ROUTE_PRFLX,
-  DARKO_ICE_ROUTE_RELAY
-};
-
 /* darko_ice_path_t.relay_protocol: the transport from this agent to its TURN server when the
  * local candidate is a relay. NONE otherwise, including when only the peer is relayed. */
 enum {
@@ -83,24 +72,18 @@ enum {
 };
 
 typedef struct {
-  /* The signaling Worker's [{"urls":[...] or "...","username":"...","credential":"..."}].
-   * An {"iceServers":[...]} wrapper is also accepted. NULL or "" means host candidates only.
-   * URLs that don't parse are skipped. */
+  /* The signaling Worker's [{"urls":[...],"username":"...","credential":"..."}]. NULL or "" means
+   * host candidates only. URLs that don't parse are skipped. */
   const char *ice_servers_json;
   uint32_t role;       /* DARKO_ICE_CONTROLLING or DARKO_ICE_CONTROLLED */
   uint32_t max_packet; /* largest datagram darko_ice_send accepts; 0 means 1200 */
   uint32_t flags;      /* DARKO_ICE_FLAG_* */
-  /* 0 selects the default: 200 ms, 5000 ms, 15000 ms and 2000 ms respectively. */
-  uint32_t check_interval_ms, disconnected_timeout_ms, failed_timeout_ms, keepalive_ms;
 } darko_ice_config_t;
 
 typedef struct {
-  uint32_t route;          /* DARKO_ICE_ROUTE_* */
+  uint32_t relayed;        /* 1 if either end of the selected pair is a relay candidate */
   uint32_t relay_protocol; /* DARKO_ICE_RELAY_* */
-  uint32_t local_is_ipv6;  /* 1 if the local candidate's address is IPv6 */
-  uint64_t rtt_us;         /* latest STUN round-trip time on the pair; 0 if not yet measured */
-  char local_addr[64];     /* "ip:port" or "[ipv6]:port", NUL-terminated */
-  char remote_addr[64];
+  char remote_addr[64];    /* "ip:port" or "[ipv6]:port", NUL-terminated */
 } darko_ice_path_t;
 
 typedef struct {
@@ -134,7 +117,7 @@ int darko_ice_add_remote_candidate(darko_ice_t h, const char *cand, size_t len);
 
 /* Starts connectivity checks against the peer's credentials and returns at once (Dial when
  * CONTROLLING, Accept when CONTROLLED). Progress arrives through on_state and on_selected_path.
- * After darko_ice_restart, call it again with the peer's new credentials. 0 ok, -1 error. */
+ * Once only. 0 ok, -1 error. */
 int darko_ice_connect(darko_ice_t h, const char *remote_ufrag, const char *remote_pwd);
 
 /* Moves up to max_pkts received datagrams into buf, packed back to back: packet i starts at the sum
@@ -147,24 +130,15 @@ size_t darko_ice_recv_batch(darko_ice_t h, uint8_t *buf, size_t cap, uint16_t *l
  * bounding the queueing delay). When it is full, the OLDEST queued datagram is dropped to make
  * room (drop-head), so the newest (QUIC's latest ACK, PING or input) is always queued.
  * Returns 0 if queued (including after such a drop), -2 if len is 0 or greater than max_packet,
- * -3 if the handle is closed or unknown. -1 (formerly "ring full") is no longer returned. */
+ * -3 if the handle is closed or unknown. */
 int darko_ice_send(darko_ice_t h, const uint8_t *pkt, size_t len);
 
 /* The currently selected pair. 0 ok, -1 none selected yet (or bad handle). */
 int darko_ice_selected_path(darko_ice_t h, darko_ice_path_t *out);
 
-/* ICE restart in place: new local credentials, candidates dropped. A non-empty ice_servers_json
- * replaces the STUN/TURN servers; NULL or "" keeps them. Then read the new credentials, call
- * darko_ice_gather, and darko_ice_connect with the peer's new credentials. The datagram path
- * (rings, writer, reader) survives. 0 ok, -1 error. */
-int darko_ice_restart(darko_ice_t h, const char *ice_servers_json);
-
 /* Closes the agent and its sockets. Idempotent, and safe to call concurrently. No callback
  * runs after it returns (it waits for any callback in flight). */
 void darko_ice_close(darko_ice_t h);
-
-/* "DarkoICE <version> (pion/ice v4.4.10; <go version>)". Static storage, never freed. */
-const char *darko_ice_version(void);
 
 #endif /* DARKO_ICE_NO_PROTOTYPES */
 

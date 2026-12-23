@@ -35,13 +35,13 @@ function derInt(b: Uint8Array): number[] {
 }
 
 /** Raw P1363 `r ‖ s` (WebCrypto) → X9.62 DER (what SecKeyCreateSignature returns). */
-export function rawToDer(raw: Uint8Array): Uint8Array {
+function rawToDer(raw: Uint8Array): Uint8Array {
   const r = derInt(raw.subarray(0, 32));
   const s = derInt(raw.subarray(32, 64));
   return new Uint8Array([0x30, r.length + s.length, ...r, ...s]);
 }
 
-export async function signRaw(priv: CryptoKey, message: string | Uint8Array): Promise<Uint8Array> {
+async function signRaw(priv: CryptoKey, message: string | Uint8Array): Promise<Uint8Array> {
   const data = typeof message === "string" ? utf8.encode(message) : message;
   return new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, priv, data));
 }

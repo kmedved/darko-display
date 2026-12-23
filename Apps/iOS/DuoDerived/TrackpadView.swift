@@ -1,15 +1,8 @@
 // Adapted from Duo Desktop app/DuoDesktop/TrackpadView.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
 // The click buttons are adapted from the same commit's app/DuoDesktop/KeyboardView.swift (`ClickColumn`,
 // `ClickButton`) and MacKeyboard.swift (`BandButton`, `ClickButtonsLayout`).
-// darko-display changes: backed by `DuoDerived.TrackpadEngine` (Packages/DarkoKit); the surface draws its own flat key
-// fill and corner instead of a SwiftUI background; haptics through the iOS 17.5 view-bound feedback generator instead
-// of Duo's `KeyFeedback`; accessibility identifier `darko.trackpad` and direct interaction for VoiceOver; the click
-// column lays out Right click, Scroll and a two-unit Left click in any height, each at least 44 × 44 pt, with
-// identifiers `darko.click.left` / `.right` / `.scroll`; the glass and clear horizontal-view looks are not ported.
-// Carbon Tier 3: a click button's touch is `@GestureState`, so a touch the system cancels lets the button go.
-// Wave 13B: the glide decays per 60th of a second (`ScrollGlide`), not per frame (twice the friction at 120 Hz); the
-// scroll's velocity is smoothed, and a lift glides when the fingers last scrolled within 0.12 s (a finger lifting
-// after the other keeps the flick); the fingers' scroll and the glide end on the engine (kind 8's phases).
+// darko-display changes: backed by `DuoDerived.TrackpadEngine`; the glide decays per 60th of a second (`ScrollGlide`),
+// whatever the display's rate; a touch the system cancels lets a click button go.
 import DuoDerived
 import QuartzCore
 import SwiftUI
@@ -218,8 +211,6 @@ final class TrackpadUIView: UIView {
 /// bar. Accessibility identifier `darko.trackpad` (on the UIKit view, where tests find it).
 struct TrackpadView: UIViewRepresentable {
     let engine: TrackpadEngine
-
-    static let cornerRadius: CGFloat = KeyLook.cornerRadius
 
     func makeUIView(context: Context) -> TrackpadUIView {
         let v = TrackpadUIView()

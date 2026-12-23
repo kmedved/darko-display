@@ -18,7 +18,7 @@ public struct AudioDisplayCandidate: Equatable, Sendable {
 }
 
 /// Which display the audio capture is built on. ScreenCaptureKit needs a display in every filter, and a
-/// stream whose display disappears stops with −3815 (Sill #365): Glass Act's virtual display comes and
+/// stream whose display disappears stops with −3815: Glass Act's virtual display comes and
 /// goes with a session, and physical displays mirroring it may vanish from the shareable content. So the
 /// desktop audio filter is built on a physical display, never on one the caller avoids.
 public enum AudioDisplayChoice {
@@ -47,10 +47,6 @@ import Foundation
 /// `AudioKey` (`.desktop(display:)`, `.app(pid:display:name:)`): when the Host's displays change, a key
 /// computed again tells the pipeline whether the capture must be rebuilt on another display.
 public enum AudioCaptureFilter {
-    public struct Failure: AudioSourceFailure {
-        public let description: String
-    }
-
     /// The whole Mac's sound: every app but the Host itself and those whose bundle ID is in
     /// `excludingBundleIDs` (the Viewer's, for a Viewer on the same Mac: its playout would be captured and
     /// sent back), built on a physical display (`AudioDisplayChoice`), never one in `avoiding` (Glass
@@ -59,7 +55,7 @@ public enum AudioCaptureFilter {
                                preferring: CGDirectDisplayID? = nil) async throws -> (filter: SCContentFilter, displayID: CGDirectDisplayID) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = pick(content.displays, avoiding: avoiding, preferring: preferring) else {
-            throw Failure(description: "no display to build the audio capture on")
+            throw AudioSourceFailure(description: "no display to build the audio capture on")
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excluded = content.applications.filter {
@@ -74,11 +70,11 @@ public enum AudioCaptureFilter {
         -> (filter: SCContentFilter, displayID: CGDirectDisplayID) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let app = content.applications.first(where: { $0.processID == pid }) else {
-            throw Failure(description: "the app (pid \(pid)) is not among the shareable applications")
+            throw AudioSourceFailure(description: "the app (pid \(pid)) is not among the shareable applications")
         }
         let display = content.displays.first { $0.displayID == displayID }
             ?? pick(content.displays, avoiding: avoiding, preferring: nil)
-        guard let display else { throw Failure(description: "no display to build the audio capture on") }
+        guard let display else { throw AudioSourceFailure(description: "no display to build the audio capture on") }
         return (SCContentFilter(display: display, including: [app], exceptingWindows: []), display.displayID)
     }
 

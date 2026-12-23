@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/VirtualStage.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); no ScreenCaptureKit, StreamProtocol, SillDisplays, WindowCatalog, Stats or DisplayMakeGuard: the display comes from an injected StageDisplayProviding (the app's glue over Glass Act's MIT VirtualDisplay, never mirrored), the windows, displays, cursor and clock from an injected WindowAaSystem, so the class is generic over the system's window handle; prepare keeps steps 2–7 without the content filter, the crop, the full-screen capture (a full-screen window is refused instead) or ScreenCaptureKit's listing wait, refuses while Glass Act's own virtual display exists, makes the display at the home display's backing scale, and writes the WindowLedgerStore entry before the first move (write-ahead) and the sizes after; releaseWindow, release and releaseHome report the window they sent home and remove its ledger entry once it is back; evictForeignWindows, the cursorBefore warp, StageRelease's wait and the look after removal are kept; print is replaced by an injected log; EmergencySnapshot is WindowAaEmergency (WindowAaShutdown.swift), armed through the system, and releaseWindow disarms it before its own put (not after), so a put that hangs in a wedged app past the shutdown watchdog never meets the atexit restore's writes into the same app; a window prepare sends home itself (a failure undone, the display made again) whose put did not go through (a busy app) is kept for the orchestrator (`takeUnsettled`) instead of forgotten, a window not staged takes the ledger's staged home over its frame as found (never the stage's coordinates), and a ledger entry that cannot be written stops the staging before the first move (`ledgerUnwritable`).
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/VirtualStage.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -13,9 +13,8 @@ public protocol StageDisplay: AnyObject {
     var heightPoints: Int { get }
 }
 
-/// Where the stage's display comes from: the app's glue (`Apps/MacHost`, MIT) over Glass Act's
-/// `VirtualDisplay.make(widthPoints:heightPoints:scale:)`, so this package never depends on GlassAct.
-/// The display must be an **extended** one: the glue never calls `mirror(true)` on it.
+/// Where the stage's display comes from: the app's glue over Glass Act's `VirtualDisplay`, so this package
+/// never depends on GlassAct. The display must be an **extended** one, never mirrored.
 @MainActor
 public protocol StageDisplayProviding: AnyObject {
     /// The CGVirtualDisplay SPI is present (`VirtualDisplay.isAvailable`).
@@ -36,15 +35,12 @@ public protocol StageDisplayProviding: AnyObject {
 }
 
 /// The stage for per-window Aa: the one owner of the window moved onto an extended virtual display of
-/// its own, and of that display (its size, its menu bar, when it is made again).
+/// its own, and of that display.
 ///
 /// Why: macOS stops repainting a window that is fully covered, so a streamed window buried on the Mac
 /// froze on the device, and an in-place resize changes the Mac's own layout. A window alone on its own
-/// display is never covered and leaves the Mac's layout alone. The stage has that display made (by the
-/// glue), moves the picked window onto it with Accessibility (no activation: AX position and size
-/// writes do not raise or focus anything), and leaves capture to the Host (Glass Act's single-window
-/// capture follows the window). On Aa Off, a switch, the last client leaving, loss of the display or
-/// exit it puts the window back exactly where it was and removes the display.
+/// display is never covered and leaves the Mac's layout alone. AX position and size writes do not raise or
+/// focus anything, and Glass Act's single-window capture follows the window.
 ///
 /// Geometry: the display is sized to an *envelope* (VirtualDisplaySize) and reused as long as the
 /// wanted window fits, so a rotation or an Aa step only re-places the window.
@@ -61,7 +57,6 @@ public final class WindowStage<S: WindowAaSystem> {
         /// Glass Act's own (mirroring) virtual display exists.
         case hostVirtualDisplay
         case accessibilityOff
-        case axWindowNotFound
         /// The window is in a full-screen Space: it refuses moves and sizes.
         case fullScreen
         case displayCreate
@@ -80,7 +75,6 @@ public final class WindowStage<S: WindowAaSystem> {
             case .unavailable: return "unavailable (no CGVirtualDisplay on this Mac)"
             case .hostVirtualDisplay: return "hostVirtualDisplay (the Host's own virtual display mirrors every display)"
             case .accessibilityOff: return "accessibilityOff (Accessibility permission is needed to move the window)"
-            case .axWindowNotFound: return "axWindowNotFound (no single Accessibility window matches)"
             case .fullScreen: return "fullScreen (the window is in a full-screen Space)"
             case .displayCreate: return "displayCreate (the display could not be made)"
             case .neverOnline: return "neverOnline (the stage display never came up)"
@@ -91,19 +85,6 @@ public final class WindowStage<S: WindowAaSystem> {
             case .ledgerUnwritable: return "ledgerUnwritable (the window's way back couldn't be written to the window ledger)"
             }
         }
-    }
-
-    /// Where `prepare` left the window.
-    public struct Placed: Equatable, Sendable {
-        public let windowID: CGWindowID
-        public let displayID: CGDirectDisplayID
-        /// The window's frame on the stage display (global points), as the window server lists it.
-        public let frame: CGRect
-        /// The rectangle asked: `wanted` fitted into the display's usable area.
-        public let dest: CGRect
-        public let wanted: CGSize
-        /// The display was grown once for the app's minimum.
-        public let grew: Bool
     }
 
     /// The window the stage sent home (`releaseWindow`): whether it went through, and enough to try
@@ -118,7 +99,6 @@ public final class WindowStage<S: WindowAaSystem> {
 
     struct Staged {
         let windowID: CGWindowID
-        let pid: pid_t
         let handle: S.W
         var originalFrame: CGRect
         let name: String
@@ -128,25 +108,22 @@ public final class WindowStage<S: WindowAaSystem> {
 
     public let system: S
     public let provider: any StageDisplayProviding
-    public let store: WindowLedgerStore?
+    public let store: WindowLedgerStore
     private let log: @MainActor (String) -> Void
 
     /// The stage's display while it exists.
     public private(set) var display: (any StageDisplay)?
     private var displayScale = 2
     private(set) var placement: Staged?
-    /// The size the window actually took on the display, and the size that was asked for.
-    private var placedSize: CGSize?
-    private var askedSize: CGSize?
-    /// The rectangle that size was asked as (global points): fitted into the display's usable area,
-    /// which the Dock changes while the request stays the same. See `prepare` step (6).
-    private var askedDest: CGRect?
+    /// The rectangle last asked of the window (global points, fitted into the display's usable area) and the
+    /// size it took there. See `prepare` step (6).
+    private var placed: (asked: CGRect, size: CGSize)?
     /// Height of the menu bar macOS draws on the stage display. A guess until measured after the first
     /// display comes up, then cached.
-    public private(set) var menuInset: CGFloat = 24
+    private var menuInset: CGFloat = 24
     private var insetMeasured = false
     /// Set when staging must not be attempted again this run (repeated creation failures).
-    public var disabledReason: String?
+    private(set) var disabledReason: String?
     private var creationFailures = 0
     /// Where the Mac cursor was before the Host first drove it onto the stage display.
     private var cursorBefore: CGPoint?
@@ -165,30 +142,28 @@ public final class WindowStage<S: WindowAaSystem> {
     /// Called just before the stage warps the cursor home (`releaseWindow`): that motion is the
     /// Host's, not the Mac's user taking over the pointer.
     public var onWarp: (() -> Void)?
-    /// No display is made while this says no (default: the console is unlocked).
-    public var mayMakeDisplay: (() -> Bool)?
-    /// The cursor is never warped while this says no (off console the cursor is another user's).
-    public var mayWarp: (() -> Bool)?
+    /// While locked or off the console no display is made and the cursor, the lock screen's or another
+    /// user's then, is never warped.
+    var isLocked: () -> Bool
     /// A window streaming again in place (fitted by the orchestrator) is not put back by the look after
     /// a removal.
     public var isWindowBusy: ((CGWindowID) -> Bool)?
 
-    public init(system: S, provider: any StageDisplayProviding, store: WindowLedgerStore?,
+    public init(system: S, provider: any StageDisplayProviding, store: WindowLedgerStore,
                 log: @escaping @MainActor (String) -> Void = { _ in }) {
         self.system = system
         self.provider = provider
         self.store = store
         self.log = log
+        isLocked = { system.isScreenLocked() }
     }
 
-    public var isStaged: Bool { display != nil && placement != nil }
     public var stagedWindowID: CGWindowID? { placement?.windowID }
-    public var stagedHandle: S.W? { placement?.handle }
     public var displayID: CGDirectDisplayID? { display?.displayID }
 
     /// The windows `prepare` sent home whose put did not go through, handed over once (the orchestrator
     /// keeps them pending).
-    public func takeUnsettled() -> [Released] {
+    func takeUnsettled() -> [Released] {
         defer { unsettled = [] }
         return unsettled
     }
@@ -202,31 +177,15 @@ public final class WindowStage<S: WindowAaSystem> {
     }
 
     /// The staged window's handle when it is `windowID`.
-    public func handle(of windowID: CGWindowID) -> S.W? {
+    func handle(of windowID: CGWindowID) -> S.W? {
         placement?.windowID == windowID ? placement?.handle : nil
     }
 
-    /// True when `windowID` is the staged window and `size` is what was last asked for it (±2 pt), so a
-    /// repeated request needs no move. Compared against the asked size, not the size the app took: an
-    /// app that enforces a minimum would otherwise be moved on every repeat.
-    public func matches(windowID: CGWindowID, size: CGSize) -> Bool {
-        guard let p = placement, p.windowID == windowID, let d = display, provider.isAlive(d), let asked = askedSize else { return false }
-        return abs(asked.width - size.width) <= 2 && abs(asked.height - size.height) <= 2
-    }
-
     /// How much of `rect` lies inside `area`, 0…1.
-    public nonisolated static func fraction(of rect: CGRect, inside area: CGRect) -> CGFloat {
+    private static func fraction(of rect: CGRect, inside area: CGRect) -> CGFloat {
         let i = rect.intersection(area)
         guard !i.isNull, rect.width > 0, rect.height > 0 else { return 0 }
         return (i.width * i.height) / (rect.width * rect.height)
-    }
-
-    private static func close(_ a: CGRect, _ b: CGRect, within t: CGFloat = 2) -> Bool {
-        abs(a.minX - b.minX) <= t && abs(a.minY - b.minY) <= t && abs(a.width - b.width) <= t && abs(a.height - b.height) <= t
-    }
-
-    private static func sameSize(_ a: CGSize, _ b: CGSize, within t: CGFloat = 2) -> Bool {
-        abs(a.width - b.width) <= t && abs(a.height - b.height) <= t
     }
 
     private func ms(since t: Double) -> Int { Int((system.now() - t) * 1000) }
@@ -239,9 +198,9 @@ public final class WindowStage<S: WindowAaSystem> {
     /// undoes what it did (window restored) so the orchestrator can fall back to in-place Aa. `home`:
     /// the way home for a window the orchestrator had sized in place (WindowRestore.stageHome), not the
     /// size the device gave it; nil takes the window's frame as it is found. Only a window not already
-    /// staged takes it.
+    /// staged takes it. Returns the window's frame on the stage display, as the window server lists it.
     public func prepare(windowID: CGWindowID, handle: S.W, wanted: CGSize, envelope: CGSize,
-                        home: CGRect? = nil) async throws(Failure) -> Placed {
+                        home: CGRect? = nil) async throws(Failure) -> CGRect {
         // (1) A run-level decision already made, and the stage's own preconditions.
         if let why = disabledReason { throw .disabled(why) }
         guard provider.isAvailable else { throw .unavailable }
@@ -249,18 +208,17 @@ public final class WindowStage<S: WindowAaSystem> {
 
         // (2) Nothing made yet: check the parts that need no display first.
         guard system.isTrusted() else { throw .accessibilityOff }
-        var a = system
-        if a.isFullScreen(self.handle(of: windowID) ?? handle) { throw .fullScreen }
+        if system.isFullScreen(self.handle(of: windowID) ?? handle) { throw .fullScreen }
         var p: Staged
         if let current = placement, current.windowID == windowID {
             p = current                                       // same window: keep its original frame
         } else {
             guard let listed = system.listedWindow(windowID) else { throw .windowMissing }
-            let found = a.frame(handle) ?? listed.bounds
+            let found = system.frame(handle) ?? listed.bounds
             // A way home the stage could not finish (a busy app timed out its put) is still in the ledger: that,
             // never the frame the window was left at (the stage's coordinates, or wherever macOS dumped it).
-            let stored = store?.entry(windowID).flatMap { $0.staged ? $0.original : nil }
-            p = Staged(windowID: windowID, pid: listed.pid, handle: handle, originalFrame: home ?? stored ?? found, name: a.name(handle))
+            let stored = store.entry(windowID).flatMap { $0.staged ? $0.original : nil }
+            p = Staged(windowID: windowID, handle: handle, originalFrame: home ?? stored ?? found, name: system.name(handle))
         }
 
         // (3) A→B: A goes home first; the display stays for B.
@@ -298,12 +256,10 @@ public final class WindowStage<S: WindowAaSystem> {
 
         // (6) Place the window; grow the display once if the app enforces a larger minimum.
         var live = CGRect.zero
-        var displayBounds = CGRect.zero
         var dest = CGRect.zero
-        var grew = false
         for attempt in 0..<2 {
             guard let d = display, provider.isAlive(d) else { releaseKeepingUnsettled(); throw .neverOnline }
-            displayBounds = system.displayBounds(d.displayID)
+            let displayBounds = system.displayBounds(d.displayID)
             let usable = system.usableArea(ofDisplay: d.displayID) ?? displayBounds.divided(atDistance: menuInset, from: .minYEdge).remainder
             dest = CGRect(origin: usable.origin,
                           size: CGSize(width: min(wanted.width, usable.width), height: min(wanted.height, usable.height)))
@@ -312,10 +268,10 @@ public final class WindowStage<S: WindowAaSystem> {
             // clamps (a fixed width, a minimum) never reaches `dest`, so a repeat finds it there with
             // nothing left to move or wait for. Only on the first try.
             var leftAt: CGRect?
-            if attempt == 0, let placedSize, let askedDest, Self.close(askedDest, dest) {
-                leftAt = CGRect(origin: dest.origin, size: placedSize)
+            if attempt == 0, let placed, WindowRestore.same(placed.asked, dest) {
+                leftAt = CGRect(origin: dest.origin, size: placed.size)
             }
-            if let before, Self.close(before, dest) || leftAt.map({ Self.close(before, $0) }) == true,
+            if let before, WindowRestore.same(before, dest) || leftAt.map({ WindowRestore.same(before, $0) }) == true,
                Self.fraction(of: before, inside: displayBounds) >= 0.9 {
                 live = before                                 // already there: no flicker
             } else {
@@ -335,7 +291,7 @@ public final class WindowStage<S: WindowAaSystem> {
                 // and the deadline is 1 s. When AX reports the old size, the app refused it and
                 // stillness counts at once.
                 var taken: CGRect?
-                if let before, let f = a.frame(p.handle), !Self.sameSize(f.size, before.size) { taken = f }
+                if let before, let f = system.frame(p.handle), !WindowRestore.same(f.size, before.size) { taken = f }
                 var stillnessCounts = taken == nil
                 var settled = false
                 var same = 0
@@ -343,20 +299,20 @@ public final class WindowStage<S: WindowAaSystem> {
                 let deadline = t0 + (taken == nil ? 0.5 : 1.0)
                 while system.now() < deadline {
                     let now = system.listedWindow(p.windowID)?.bounds
-                    if let now, Self.close(now, dest) { last = now; settled = true; break }
-                    if let now, let taken, Self.close(now, taken) { last = now; settled = true; break }
+                    if let now, WindowRestore.same(now, dest) { last = now; settled = true; break }
+                    if let now, let taken, WindowRestore.same(now, taken) { last = now; settled = true; break }
                     // Only the old size is suspect: a window the list no longer shows is not waited for.
-                    if let before, now.map({ Self.sameSize($0.size, before.size) }) != true { stillnessCounts = true }
+                    if let before, now.map({ WindowRestore.same($0.size, before.size) }) != true { stillnessCounts = true }
                     same = (now == last) ? same + 1 : 0
                     last = now
                     if stillnessCounts, same >= 3 { settled = true; break }
                     await system.sleep(seconds: 0.02)
                 }
-                guard let placed = last ?? system.listedWindow(p.windowID)?.bounds else {
+                guard let shown = last ?? system.listedWindow(p.windowID)?.bounds else {
                     releaseKeepingUnsettled()
                     throw .windowMissing
                 }
-                live = placed
+                live = shown
                 log("Moved \(p.name) from \(before.map(WindowRestore.text) ?? "(unlisted)") to \(WindowRestore.text(live)) in \(ms(since: t0)) ms (asked \(WindowRestore.text(dest)))"
                     + (settled ? "" : "; not settled by the deadline"))
             }
@@ -374,7 +330,6 @@ public final class WindowStage<S: WindowAaSystem> {
                 // ensureDisplay sent the window home and forgot it while the display was replaced:
                 // record it again before the second placement.
                 guard record(p, wanted: wanted) else { throw .ledgerUnwritable }
-                grew = true
                 continue
             }
             let inside = Self.fraction(of: live, inside: displayBounds)
@@ -386,15 +341,13 @@ public final class WindowStage<S: WindowAaSystem> {
         }
 
         // (7) Record the sizes and the rectangle asked.
-        placedSize = live.size
-        askedSize = wanted
-        askedDest = dest
-        store?.fitted(p.windowID, record: WindowRestore.Record(original: p.originalFrame, set: live, asked: dest.size, moved: false))
-        guard let d = display, provider.isAlive(d) else {
+        placed = (dest, live.size)
+        store.fitted(p.windowID, record: WindowRestore.Record(original: p.originalFrame, set: live, asked: dest.size, moved: false))
+        guard display.map(provider.isAlive) == true else {
             releaseKeepingUnsettled()
             throw .neverOnline
         }
-        return Placed(windowID: p.windowID, displayID: d.displayID, frame: live, dest: dest, wanted: wanted, grew: grew)
+        return live
     }
 
     /// The stage owns `p`: its placement, the exit-time snapshot and its write-ahead ledger entry (a
@@ -402,14 +355,8 @@ public final class WindowStage<S: WindowAaSystem> {
     /// could not be written: a new window is not taken (nothing moved yet), one already staged stays as
     /// it was, and the caller moves nothing.
     private func record(_ p: Staged, wanted: CGSize) -> Bool {
-        let isNew = store?.entry(p.windowID)?.staged != true
-        guard let store else {
-            placement = p
-            system.armEmergencyRestore(p.handle, to: p.originalFrame)
-            return true
-        }
         let written: Bool
-        if isNew {
+        if store.entry(p.windowID)?.staged != true {
             let r = WindowRestore.Record(original: p.originalFrame, set: p.originalFrame, asked: p.originalFrame.size, moved: false)
             written = store.begin(store.makeEntry(windowID: p.windowID, handle: p.handle, record: r, pendingAsked: wanted, staged: true, on: system))
         } else {
@@ -443,9 +390,8 @@ public final class WindowStage<S: WindowAaSystem> {
         // Making it again under a staged window would let the window server dump it anywhere on a real
         // display until the new one is up: send it home first. prepare records the placement again.
         if placement != nil { releaseKeepingUnsettled() }
-        let mayMake = mayMakeDisplay?() ?? !system.isScreenLocked()
         destroyDisplay()
-        if !mayMake { throw .locked }
+        if isLocked() { throw .locked }
         let t0 = system.now()
         let size = VirtualDisplaySize.displaySize(envelope: env, menuBar: menuInset)
         guard let d = provider.makeStageDisplay(widthPoints: Int(size.width), heightPoints: Int(size.height), scale: scale) else {
@@ -487,27 +433,20 @@ public final class WindowStage<S: WindowAaSystem> {
         log("Stage display \(Int(b.width))×\(Int(b.height)) pt @\(scale)× id \(d.displayID): online in \(ms(since: t0)) ms, menu bar \(Int(menuInset)) pt\(insetMeasured ? "" : " (assumed)")")
     }
 
-    /// Sends every window that is not `keeping` off the stage display to the main display. Full-screen
+    /// Sends every window that is not `keep` off the stage display to the main display. Full-screen
     /// strangers cannot be moved and are only reported; the system's probe windows and anything too
     /// small to be a real window are ignored.
-    public func evictForeignWindows(keeping: CGWindowID? = nil) {
+    private func evictForeignWindows(keeping keep: CGWindowID) {
         guard let d = display else { return }
         let bounds = system.displayBounds(d.displayID)
-        let keep = keeping ?? placement?.windowID
-        let list = system.onScreenWindows()
-        let stagedOnScreen = placement.map { p in list.contains { $0.windowID == p.windowID } } ?? false
-        var a = system
-        for info in list {
+        for info in system.onScreenWindows() {
             guard info.layer == 0, info.alpha > 0, info.windowID != keep, info.pid != system.ownProcessID(),
                   info.bounds.width >= 100, info.bounds.height >= 100, info.bounds.intersects(bounds) else { continue }
-            // When the staged window went off screen because the user clicked another native tab of the
-            // same app (Sill's #366), that tab is the staged window now, not a stranger to evict.
-            if keeping == nil, !stagedOnScreen, let p = placement, info.pid == p.pid { continue }
             if (info.title ?? "").lowercased().contains("layerprobe") { continue }
             // The window just sent home may still be listed at its staged frame (see `lastReleased`):
             // judge it by its own element's live frame, not by matching the listed one.
             var known: (handle: S.W, frame: CGRect)?
-            if let r = lastReleased, r.windowID == info.windowID, let f = a.frame(r.handle) {
+            if let r = lastReleased, r.windowID == info.windowID, let f = system.frame(r.handle) {
                 if !f.intersects(bounds) { continue }   // on its way home; the window list has not caught up
                 known = (r.handle, f)                   // still overlaps (the app kept a larger size): evict it
             }
@@ -515,13 +454,13 @@ public final class WindowStage<S: WindowAaSystem> {
                 log("A \(info.ownerName) window sits on the stage display and could not be matched to move it (window \(info.windowID) at \(WindowRestore.text(info.bounds)))")
                 continue
             }
-            if a.isFullScreen(h) {
+            if system.isFullScreen(h) {
                 log("A \(info.ownerName) window is full screen on the stage display; it cannot be moved from here")
                 continue
             }
             // Centre it by its live size: a stale listed rect would carry the staged size.
             let home = WindowSizer.homeFrame(size: (known?.frame ?? info.bounds).size, main: system.mainDisplayBounds())
-            let result = a.setPosition(h, home.origin)
+            let result = system.setPosition(h, home.origin)
             log("Moved a \(info.ownerName) window off the stage display to \(WindowRestore.text(home)) (\(result))")
         }
     }
@@ -541,20 +480,19 @@ public final class WindowStage<S: WindowAaSystem> {
         system.disarmEmergencyRestore()
         var out: Released?
         if let p = placement {
-            var a = system
-            let ok = a.put(p.handle, at: p.originalFrame)
+            let ok = system.put(p.handle, at: p.originalFrame)
             log(ok ? "Restored \(p.name) to \(WindowRestore.text(p.originalFrame))"
                    : "Could not restore \(p.name) to \(WindowRestore.text(p.originalFrame)); it is not where it was")
             lastReleased = (p.windowID, p.handle)    // for the eviction scan that may follow at once
             homeward = (p, display?.displayID)       // for `releaseHome`: the display waits for it to leave
-            let set = CGRect(origin: askedDest?.origin ?? p.originalFrame.origin, size: placedSize ?? askedSize ?? p.originalFrame.size)
-            let record = WindowRestore.Record(original: p.originalFrame, set: set, asked: askedDest?.size ?? askedSize ?? set.size, moved: false)
-            if ok { store?.remove(p.windowID) }
+            let set = placed.map { CGRect(origin: $0.asked.origin, size: $0.size) } ?? p.originalFrame
+            let record = WindowRestore.Record(original: p.originalFrame, set: set, asked: placed?.asked.size ?? set.size, moved: false)
+            if ok { store.remove(p.windowID) }
             out = Released(windowID: p.windowID, handle: p.handle, record: record, done: ok)
         }
         // The Mac cursor followed the device onto the stage display: bring it back where it was (or to
         // the middle of the main display) so it is not stranded on a screen about to vanish.
-        if mayWarp?() ?? true, let d = display, provider.isAlive(d), let here = system.cursorLocation(),
+        if !isLocked(), let d = display, provider.isAlive(d), let here = system.cursorLocation(),
            system.displayBounds(d.displayID).contains(here) {
             let main = system.mainDisplayBounds()
             onWarp?()
@@ -562,16 +500,14 @@ public final class WindowStage<S: WindowAaSystem> {
         }
         cursorBefore = nil
         placement = nil
-        placedSize = nil
-        askedSize = nil
-        askedDest = nil
+        placed = nil
         return out
     }
 
     /// Removes the display. Call `releaseWindow()` first while both displays exist, so the window goes
     /// exactly where it was instead of wherever the window server dumps it; `releaseHome` also waits
     /// for the window to have left.
-    public func destroyDisplay(note: String? = nil) {
+    private func destroyDisplay(note: String? = nil) {
         guard let d = display else { return }
         display = nil
         provider.removeStageDisplay(d)
@@ -645,27 +581,13 @@ public final class WindowStage<S: WindowAaSystem> {
             case .stay: continue
             case .gone: return
             case .putBack:
-                var a = system
-                let ok = a.put(p.handle, at: p.originalFrame)
+                let ok = system.put(p.handle, at: p.originalFrame)
                 log((ok ? "Put \(p.name) back at \(WindowRestore.text(p.originalFrame))"
                         : "Could not put \(p.name) back at \(WindowRestore.text(p.originalFrame))")
                     + ": macOS had moved it to \(listed.map(WindowRestore.text) ?? "?") as the stage display went.")
                 return
             }
         }
-    }
-
-    /// The window server tore the display down (sleep, display arbitration): the glue calls this. The
-    /// window is already on some real display, so put it where it belongs.
-    @discardableResult
-    public func displayLost() -> Released? {
-        let released = releaseWindow()
-        if let d = display {
-            display = nil
-            provider.removeStageDisplay(d)
-        }
-        homeward = nil
-        return released
     }
 }
 #endif

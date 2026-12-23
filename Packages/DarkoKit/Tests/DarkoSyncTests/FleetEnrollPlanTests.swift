@@ -1,9 +1,9 @@
 import DarkoCore
-import DarkoSync
+@testable import DarkoSync
 import Foundation
 import Testing
 
-/// DEC-05 / DEC-06: `hosts enroll` never saves a key over another one unless `--expect-old-key` names it; the same
+/// `hosts enroll` never saves a key over another one unless `--expect-old-key` names it; the same
 /// key enrolled again keeps its per-Mac settings; `hosts remove` acts only on one unambiguous match.
 @Suite("Fleet enroll plan")
 struct FleetEnrollPlanTests {

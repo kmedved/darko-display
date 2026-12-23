@@ -1,4 +1,4 @@
-// darko-display (MIT). The Host's Direct Wireless (AWDL) listener (M3 blueprint §3.1, §3.3).
+// darko-display (MIT). The Host's Direct Wireless (AWDL) listener.
 //
 // AWDL hurts jitter for every session on the radio, and the kernel turns it on for a peer-to-peer Bonjour
 // registration and off about 30 s after none remain. So the setting is off by default, and when it's on the listener
@@ -9,12 +9,6 @@
 // tag nonce, so a Mac left on with the setting on doesn't broadcast one identity for days; never during a session or
 // the pairing window (a rotation due then waits for its end). A listener that fails (`.failed`: Wi-Fi off,
 // mDNSResponder gone) goes down at once and is retried after 5 s, doubling to 60 s, while it should exist.
-//
-// - `LinkScope`: which endpoints and interfaces are peer-to-peer (awdl*, llw*; both report `.wifi` like en0, so
-//   only the name tells them apart).
-// - `DirectWirelessHostCore`: the pure lifecycle and admission rules, driven with explicit times.
-// - `DirectWirelessHost` (macOS): the core around a real `NWListener`, handing accepted connections to the Host as
-//   `NWPacketTransport`s. The app glue (Apps/MacHost/HostDirect.swift) wires its hooks to `HostControls`.
 import DarkoSync
 // Foundation is public API only in the macOS listener (`UserDefaults`); iOS uses it internally, and an unused
 // `public import` is a warning (an error here).
@@ -24,6 +18,7 @@ public import Foundation
 import Foundation
 #endif
 public import GlassActTransport
+import GlassActWire
 public import Network
 #if os(macOS)
 import SystemConfiguration
@@ -32,7 +27,8 @@ import SystemConfiguration
 // MARK: - Peer-to-peer scope (pure)
 
 public enum LinkScope {
-    /// awdl0 (AWDL) and llw0 (low-latency WLAN) are the peer-to-peer interfaces.
+    /// awdl0 (AWDL) and llw0 (low-latency WLAN) are the peer-to-peer interfaces. Both report `.wifi` like en0: only
+    /// the name tells them apart.
     public static func isPeerToPeer(interfaceName: String) -> Bool {
         interfaceName.hasPrefix("awdl") || interfaceName.hasPrefix("llw")
     }
@@ -44,32 +40,16 @@ public enum LinkScope {
     }
 
     /// The interface an endpoint's address is scoped to: the address's own interface, else the text after `%`.
-    public static func scope(of endpoint: NWEndpoint) -> String? {
+    static func scope(of endpoint: NWEndpoint) -> String? {
         switch endpoint {
-        case .hostPort(let host, _):
-            return scope(of: host)
-        case .service(_, _, _, let interface):
-            return interface?.name
-        default:
-            return scope(text: endpoint.debugDescription)
-        }
-    }
-
-    public static func scope(of host: NWEndpoint.Host) -> String? {
-        switch host {
-        case .ipv6(let address):
-            return address.interface?.name ?? scope(text: "\(address)")
-        case .ipv4(let address):
-            return address.interface?.name ?? scope(text: "\(address)")
-        case .name(let name, let interface):
-            return interface?.name ?? scope(text: name)
-        @unknown default:
-            return scope(text: "\(host)")
+        case .service(_, _, _, let interface): interface?.name
+        case .hostPort(.ipv6(let address), _): address.interface?.name ?? scope(text: "\(address)")
+        default: scope(text: endpoint.debugDescription)
         }
     }
 
     /// The interface name after `%` (`"fe80::1%awdl0.5000"` → `"awdl0"`, `"[fe80::1%llw0]:5000"` → `"llw0"`).
-    public static func scope(text: String) -> String? {
+    static func scope(text: String) -> String? {
         guard let percent = text.firstIndex(of: "%") else { return nil }
         let name = text[text.index(after: percent)...].prefix { $0.isASCII && ($0.isLetter || $0.isNumber) }
         return name.isEmpty ? nil : String(name)
@@ -215,7 +195,7 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
 
     /// A session began on a path of `kind`; unless it's AWDL, the listener goes down (and a failed one's retry is
     /// off). An AWDL session's listener stays up and keeps its name and tag until the session ends.
-    public mutating func sessionBegan(kind: PacketPathInfo.Kind, now: ContinuousClock.Instant) -> [Action] {
+    public mutating func sessionBegan(kind: PacketPathInfo.Kind) -> [Action] {
         session = .live(kind)
         failures = 0
         guard !wantsListener else { return [] }
@@ -314,7 +294,7 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
         var txt = ["v": "1", "t": P2PTag.make(fingerprint: fingerprint, nonce: nonce)]
         if pairing {
             txt["p"] = "1"
-            txt["n"] = truncated(computerName, maxBytes: maxComputerNameBytes)
+            txt["n"] = String(computerName.utf8Prefix(maxComputerNameBytes))
         }
         return txt
     }
@@ -323,19 +303,6 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
     public static func instanceName(using generator: inout some RandomNumberGenerator) -> String {
         let alphabet = Array("abcdefghijklmnopqrstuvwxyz0123456789")
         return "Darko " + String((0..<6).map { _ in alphabet.randomElement(using: &generator)! })
-    }
-
-    /// `text` cut to at most `maxBytes` of UTF-8 on a character boundary.
-    public static func truncated(_ text: String, maxBytes: Int) -> String {
-        var out = ""
-        var bytes = 0
-        for character in text {
-            let size = String(character).utf8.count
-            guard bytes + size <= maxBytes else { break }
-            out.append(character)
-            bytes += size
-        }
-        return out
     }
 }
 
@@ -419,9 +386,6 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
     }
 
     public private(set) var core: DirectWirelessHostCore
-    /// The advertised instance name and TXT while listening.
-    public private(set) var advertisedName: String?
-    public private(set) var advertisedTXT: [String: String] = [:]
 
     private let fingerprint: String
     private let hooks: Hooks
@@ -457,18 +421,12 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
 
     /// The persisted setting.
     public var isEnabled: Bool { defaults.bool(forKey: Self.enabledDefaultsKey) }
-    public var isPairingWindowOpen: Bool { core.isPairingOpen(at: .now) }
 
     /// Launch: applies the persisted setting.
     public func start() {
         guard !started else { return }
         started = true
         apply(core.setEnabled(isEnabled, now: .now))
-    }
-
-    public func stop() {
-        started = false
-        apply(core.setEnabled(false, now: .now))
     }
 
     /// The menu's "Direct Wireless Connection" checkmark (persisted).
@@ -488,7 +446,7 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
     }
 
     public func sessionBegan(kind: PacketPathInfo.Kind) {
-        apply(core.sessionBegan(kind: kind, now: .now))
+        apply(core.sessionBegan(kind: kind))
     }
 
     public func sessionEnded() {
@@ -505,16 +463,18 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
             hooks.onStatus("direct wireless: \(endpoint.debugDescription) refused (\(why))")
             connection.cancel()
         case .attachLocal:
-            let path = NWPacketTransport(accepted: connection, kind: .peerToPeer)
-            paths.append(WeakPath(path: path))
             hooks.onStatus("direct wireless: \(endpoint.debugDescription) attached (pairing window)")
-            hooks.attachLocalPath(path)
+            hooks.attachLocalPath(path(over: connection))
         case .attachRemote:
-            let path = NWPacketTransport(accepted: connection, kind: .peerToPeer)
-            paths.append(WeakPath(path: path))
             hooks.onStatus("direct wireless: \(endpoint.debugDescription) attached (approved keys only)")
-            hooks.attachRemotePath(path)
+            hooks.attachRemotePath(path(over: connection))
         }
+    }
+
+    private func path(over connection: NWConnection) -> NWPacketTransport {
+        let path = NWPacketTransport(accepted: connection, kind: .peerToPeer)
+        paths.append(WeakPath(path: path))
+        return path
     }
 
     /// The listener `generation` failed (the advertiser's report, hopped to the main actor).
@@ -556,8 +516,6 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
                         onFailed: { [weak self] reason in
                             Task { @MainActor in self?.advertiserFailed(reason, generation: listener) }
                         })
-                    advertisedName = name
-                    advertisedTXT = txt
                     hooks.onStatus("direct wireless: advertising \(name)\(pairing ? " (pairing window)" : "")")
                 } catch {
                     queue += failed("\(error)")
@@ -565,8 +523,6 @@ public struct DirectWirelessHostCore: Sendable, Equatable {
             case .stopListener:
                 generation += 1
                 advertiser.stop()
-                advertisedName = nil
-                advertisedTXT = [:]
                 hooks.onStatus("direct wireless: listener down")
             case .cancelLiveSession:
                 hooks.onStatus("direct wireless: turned off; ending the AWDL session")

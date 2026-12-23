@@ -1,7 +1,7 @@
 // darko-display (MIT). One relay signaling socket (Server/SignalingWorker): connect, answer the challenge with a
 // signed hello, then a stream of frames, a 25 s keepalive and, for the Host, reconnects with backoff.
 //
-// The socket is only a rendezvous. Media runs over ICE/TURN independently of it (Carbon #1): a closed socket never
+// The socket is only a rendezvous. Media runs over ICE/TURN independently of it: a closed socket never
 // ends a connected `ICEPacketTransport` — see `ICESession`.
 public import Foundation
 
@@ -142,12 +142,11 @@ public actor SignalingClient {
     public nonisolated let role: RelayRole
 
     private let url: URL
-    private let signer: any RelaySigning
+    private let signer: RelaySigner
     private let deviceName: String
     private let policy: SignalingReconnectPolicy
     private let pingInterval: Duration
     private let connector: SignalingConnector
-    private let nowMS: @Sendable () -> Int64
     private let eventSink: AsyncStream<SignalingEvent>.Continuation
     private let outbox: AsyncStream<Outgoing>
     private let outboxSink: AsyncStream<Outgoing>.Continuation
@@ -174,11 +173,10 @@ public actor SignalingClient {
     /// - Parameters:
     ///   - baseURL: the Worker, `wss://…` (`RelayDefaults.signalingBaseURL`).
     ///   - room: `RelayRoom.id(…)`; signed into the hello.
-    ///   - deviceName: `hello.dev` (cut to 64 UTF-8 bytes: `SignalingMessage.Hello.deviceField`).
-    public init(baseURL: URL, room: String, role: RelayRole, signer: any RelaySigning, deviceName: String = "",
+    ///   - deviceName: `hello.dev` (cut to 64 UTF-8 bytes: `SignalingMessage.Hello.signed`).
+    public init(baseURL: URL, room: String, role: RelayRole, signer: RelaySigner, deviceName: String = "",
                 reconnect: SignalingReconnectPolicy = .never, pingInterval: Duration = .seconds(25),
-                connector: @escaping SignalingConnector = URLSessionSignalingTransport.connector,
-                nowMS: @escaping @Sendable () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }) {
+                connector: @escaping SignalingConnector = URLSessionSignalingTransport.connector) {
         self.url = RelayDefaults.roomURL(base: baseURL, room: room)
         self.room = room
         self.role = role
@@ -187,13 +185,12 @@ public actor SignalingClient {
         self.policy = reconnect
         self.pingInterval = pingInterval
         self.connector = connector
-        self.nowMS = nowMS
         (events, eventSink) = AsyncStream.makeStream(of: SignalingEvent.self, bufferingPolicy: .unbounded)
         (outbox, outboxSink) = AsyncStream.makeStream(of: Outgoing.self, bufferingPolicy: .unbounded)
     }
 
-    /// True while a socket is open and authenticated (hello sent).
-    public var isConnected: Bool { socket != nil }
+    /// Tests: a socket is open and authenticated (hello sent).
+    var isConnected: Bool { socket != nil }
 
     /// Opens the socket. Once only.
     public func start() {
@@ -235,12 +232,6 @@ public actor SignalingClient {
         outboxSink.finish()
         outboxTask?.cancel()
         if !started { eventSink.finish() } // run() finishes it otherwise
-    }
-
-    /// Closes the current socket; the policy decides whether another opens (tests, a network change).
-    public func dropConnection() {
-        socket?.close()
-        opening?.close()
     }
 
     /// Tests: replaces the wait between sockets (set before `start()`).
@@ -297,7 +288,7 @@ public actor SignalingClient {
             guard case .challenge(let nonce, _) = try? SignalingMessage.decode(first) else {
                 return SocketEnd(reason: "no challenge")
             }
-            let hello = try SignalingMessage.Hello.signed(role: role, room: room, nonce: nonce, timestampMS: nowMS(),
+            let hello = try SignalingMessage.Hello.signed(role: role, room: room, nonce: nonce, timestampMS: Date.nowMS,
                                                           signer: signer, deviceName: deviceName)
             try await conn.send(SignalingMessage.hello(hello).encoded())
             guard !stopped else { return SocketEnd(reason: "stopped") }
@@ -342,4 +333,9 @@ public actor SignalingClient {
             }
         }
     }
+}
+
+extension Date {
+    /// Unix milliseconds, as the relay protocol counts time.
+    static var nowMS: Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
 }

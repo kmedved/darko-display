@@ -1,6 +1,7 @@
 // darko-display (MIT). A `DirectLinks` released without `stop()` cancels what it started: both `NWBrowser`s (which
 // otherwise browse, and hold their sockets, for the life of the process) and the Nearby policy's timer.
 @testable import DarkoDirect
+import DarkoTestSupport
 import Foundation
 import Network
 import Testing

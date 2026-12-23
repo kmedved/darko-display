@@ -1,16 +1,13 @@
-// DarkoAudio tests — the packetizer, AudioSourceRule, PCMLayout, the tally; the display choice, labels and
+// DarkoAudio tests — the packetizer, AudioSourceRule, ScreenCaptureKit's buffers; the display choice, labels and
 // the screen-lock reading.
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Tests/checks/audio-packetizer/main.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Swift Testing: each section is a @Test; `check` is an expectation with Sill's wording.
-// - `AudioKey.desktop` is `.desktop()` (it carries a display), with new checks for desktop displays.
-// - New: AudioDisplayChoice, AudioLabel.clean and ScreenLockReading.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
-import DarkoAudioHost
+import CoreAudio
+@testable import DarkoAudioHost
 import DarkoAudioWire
 import Foundation
 import Testing
@@ -56,7 +53,6 @@ struct AudioPacketizerTests {
             check(ok, "480-frame chunks: one block a chunk, holding exactly its frames in order")
             check(stamps, "480-frame chunks: block n stamped at input frame 480 n − 240 (±1 µs)")
             check(starts == [true] + Array(repeating: false, count: 49), "only the first block starts a segment")
-            check(p.gaps == 0, "no gap counted")
         }
         do {   // the first block starts the priming before the chunk: its sign
             var p = AudioPacketizer(framesPerPacket: 480, priming: 240, channels: 2, sampleRate: rate)
@@ -107,7 +103,7 @@ struct AudioPacketizerTests {
             _ = p.push(chunk(480, at: 10, first: 0))
             // The next chunk 2 ms later than contiguous (within 2.5 ms): the same segment, stamped by its own time.
             let out = p.push(chunk(480, at: 10.012, first: 480))
-            check(out.count == 1 && !out[0].segmentStart && p.gaps == 0, "2 ms late is jitter: the same segment")
+            check(out.count == 1 && !out[0].segmentStart, "2 ms late is jitter: the same segment")
             // Block 1's first frame is input frame 240, in the first chunk (frames 0–479): the first anchor.
             check(near(out[0].hostTime, 10 + 240 / rate), "a block whose frame falls in the first chunk takes the first chunk's anchor: \(out.first?.hostTime ?? -1)")
             let next = p.push(chunk(480, at: 10.022, first: 960))
@@ -122,7 +118,7 @@ struct AudioPacketizerTests {
                 starts += p.push(chunk(480, at: t, first: 480 * n)).filter(\.segmentStart).count
                 t += 0.012
             }
-            check(starts == 1 && p.gaps == 0, "each chunk 2 ms later than the one before ended: one segment (\(starts) starts, \(p.gaps) gaps)")
+            check(starts == 1, "each chunk 2 ms later than the one before ended: one segment (\(starts) starts)")
         }
         // Jitter everywhere: every block is stamped from the chunk its first decoded frame falls in (an oracle
         // over 441- and 1024-frame chunks, each chunk up to ±1 or ±1.5 ms off, well within the tolerance).
@@ -143,7 +139,7 @@ struct AudioPacketizerTests {
                     made += 1
                 }
             }
-            check(wrong == 0 && starts == 1 && p.gaps == 0,
+            check(wrong == 0 && starts == 1,
                   "\(chunkFrames)-frame chunks with jitter: every one of \(made) blocks stamped from the chunk its frame falls in (\(wrong) wrong)")
         }
         // The tolerance: a quarter of the chunk, ± 0.1 ms, later and earlier.
@@ -151,7 +147,7 @@ struct AudioPacketizerTests {
             var p = AudioPacketizer(framesPerPacket: 480, priming: 240, channels: 2, sampleRate: rate)
             _ = p.push(chunk(480, at: 20, first: 0))
             let out = p.push(chunk(480, at: 20.01 + offset, first: 480))
-            check((out.first?.segmentStart ?? false) == gap && p.gaps == (gap ? 1 : 0),
+            check((out.first?.segmentStart ?? false) == gap,
                   "480 frames \(offset >= 0 ? "+" : "")\(offset * 1000) ms from contiguous: \(gap ? "a new segment" : "jitter")")
         }
         for (offset, gap) in [(0.0052, false), (0.0054, true), (-0.0052, false), (-0.0054, true)] {   // 1024 frames: 5.33 ms
@@ -169,7 +165,7 @@ struct AudioPacketizerTests {
             _ = p.push(chunk(480, at: 0, first: 0))
             _ = p.push(chunk(480, at: 0.01, first: 480))
             let out = p.push(chunk(480, at: 0.03, first: 1440))   // the chunk at 0.02 never came
-            check(out.count == 1 && out[0].segmentStart && out[0].index == 0 && p.gaps == 1, "a missing chunk: the next starts a segment")
+            check(out.count == 1 && out[0].segmentStart && out[0].index == 0, "a missing chunk: the next starts a segment")
             check(contiguous(out[0], from: 1440, count: 480), "no zeros for the gap: the new segment's block is the new chunk's frames")
             check(near(out[0].hostTime, 0.03 - 240 / rate), "the new segment is stamped from its own first chunk, priming before it")
         }
@@ -190,9 +186,9 @@ struct AudioPacketizerTests {
             var p = AudioPacketizer(framesPerPacket: 480, priming: 240, channels: 2, sampleRate: rate)
             _ = p.push(chunk(480, at: 5, first: 0))
             let out = p.push(chunk(480, at: 5.004, first: 480))
-            check(out.count == 1 && out[0].segmentStart && p.gaps == 1, "a chunk 6 ms early: a new segment")
+            check(out.count == 1 && out[0].segmentStart, "a chunk 6 ms early: a new segment")
         }
-        do {   // the gaps count, and a new segment after each
+        do {   // a new segment after each
             var p = AudioPacketizer(framesPerPacket: 480, priming: 240, channels: 2, sampleRate: rate)
             var starts = 0, t = 0.0
             for n in 0..<20 {
@@ -200,7 +196,7 @@ struct AudioPacketizerTests {
                 starts += p.push(chunk(480, at: t, first: 480 * n)).filter(\.segmentStart).count
                 t += 0.01
             }
-            check(starts == 3 && p.gaps == 2, "two gaps: three segments, two counted (\(starts), \(p.gaps))")
+            check(starts == 3, "two gaps: three segments (\(starts))")
         }
     }
 
@@ -212,8 +208,9 @@ struct AudioPacketizerTests {
         check(!p.takes(chunk(480, at: 0.01, first: 480, channels: 1)), "another channel count is another epoch")
         check(p.push(chunk(480, at: 0.01, first: 480, rate: 44_100)).isEmpty, "a chunk of another format is ignored")
         let out = p.push(chunk(480, at: 0.01, first: 480))
-        check(out.count == 1 && !out[0].segmentStart && p.gaps == 0, "and changes nothing for the next chunk of this format")
-        check(p.push(PCMChunk(samples: [], channels: 2, sampleRate: rate, hostTime: 9)).isEmpty && p.gaps == 0, "an empty chunk is ignored")
+        check(out.count == 1 && !out[0].segmentStart, "and changes nothing for the next chunk of this format")
+        check(p.push(PCMChunk(samples: [], channels: 2, sampleRate: rate, hostTime: 9)).isEmpty
+              && p.push(chunk(480, at: 0.02, first: 960)).allSatisfy { !$0.segmentStart }, "an empty chunk is ignored")
     }
 }
 
@@ -243,125 +240,100 @@ struct AudioSourceRuleTests {
         check(rule(safari, .running, music) == .start, "another app: a new stream")
         check(rule(safari, .ended, since: 1, music) == .start, "another app after one that ended: at once")
         check(rule(safari, .running, .desktop()) == .start, "the Desktop after an app: a new stream")
-        check(rule(.desktop(), .running, .desktop()) == .keep && rule(.test, .running, .test) == .keep, "the Desktop and the tone kept while running")
-        check(rule(.desktop(), .running, .test) == .start && rule(.test, .running, .desktop()) == .start, "the tone and the Desktop are different sources")
+        check(rule(.desktop(), .running, .desktop()) == .keep, "the Desktop kept while running")
         check(rule(safari, .running, .none) == .stop && rule(safari, .starting, .none) == .stop && rule(safari, .ended, .none) == .stop,
               "none wanted: stop, whatever the phase")
         check(R.retryInterval == 10, "the retry is 10 s")
-        check(safari == safariRenamed && safari != music && AudioKey.desktop() != .test && AudioKey.none != .desktop(), "keys: an app by its pid")
+        check(safari == safariRenamed && safari != music && AudioKey.none != .desktop(), "keys: an app by its pid")
     }
 
-    @Test("displays (Sill #365, and the desktop's display)")
+    @Test("displays")
     func displays() {
         let safariStaged = AudioKey.app(pid: 501, display: 77, name: "Safari")
         let safariRemade = AudioKey.app(pid: 501, display: 78, name: "Safari")
         check(safari != safariStaged && safariStaged != safariRemade && safariStaged == AudioKey.app(pid: 501, display: 77, name: "Safari TP"),
-              "#365: an app moved to the virtual display, or that display remade under a new ID, is a new source")
+              "an app moved to the virtual display, or that display remade under a new ID, is a new source")
         check(rule(safari, .running, safariStaged) == .start && rule(safari, .ended, since: 0.2, safariStaged) == .start,
-              "#365: moving to the virtual display starts the sound there at once, even 0.2 s after an ended start")
+              "moving to the virtual display starts the sound there at once, even 0.2 s after an ended start")
         check(rule(safariStaged, .running, AudioKey.app(pid: 501, display: 77, name: "Safari")) == .keep
               && rule(safariStaged, .ended, since: 3, AudioKey.app(pid: 501, display: 77, name: "Safari")) == .keep,
-              "#365: the same app on the same display: kept running, and not started again 3 s after it ended")
-        check(AudioKey.app(pid: 501, name: "Safari") == AudioKey.app(pid: 501, display: 0, name: "Safari"), "#365: no display given is display 0")
-        // The desktop's display (darko-display): a filter rebuilt on another physical display is a new source.
+              "the same app on the same display: kept running, and not started again 3 s after it ended")
+        check(AudioKey.app(pid: 501, name: "Safari") == AudioKey.app(pid: 501, display: 0, name: "Safari"), "no display given is display 0")
+        // The desktop's display: a filter rebuilt on another physical display is a new source.
         check(AudioKey.desktop() == .desktop(display: 0) && AudioKey.desktop(display: 1) == .desktop(display: 1), "the desktop: no display given is display 0")
         check(AudioKey.desktop(display: 1) != .desktop(display: 2) && AudioKey.desktop(display: 1) != .desktop(), "the desktop on another display is another source")
         check(rule(.desktop(display: 1), .running, .desktop(display: 2)) == .start && rule(.desktop(display: 1), .running, .desktop(display: 1)) == .keep,
               "the desktop moved to another display: a new stream; on the same one: kept")
-        check(AudioKey.desktop().description == "desktop" && AudioKey.desktop(display: 5).description == "desktop (display 5)"
-              && safari.description == "Safari (pid 501)", "the keys' words")
     }
 
     @Test("retries")
     func retries() {
-        check(near(retryIn(now: 100.3) ?? -1, 9.7) && retryIn(now: 100.25) == 9.75, "#365: failed 0.3 s in: retry in 9.7 s")
-        check(retryIn(now: 125) == 0 && retryIn(now: 110) == 0, "#365: ended after 25 s of running: retry at once (and at exactly 10 s)")
-        check(retryIn(now: 90) == 10, "#365: a start stamped after now waits the whole wait, never more")
+        check(near(retryIn(now: 100.3) ?? -1, 9.7) && retryIn(now: 100.25) == 9.75, "failed 0.3 s in: retry in 9.7 s")
+        check(retryIn(now: 125) == 0 && retryIn(now: 110) == 0, "ended after 25 s of running: retry at once (and at exactly 10 s)")
+        check(retryIn(now: 90) == 10, "a start stamped after now waits the whole wait, never more")
         check(retryIn(.running, now: 102) == nil && retryIn(.starting, now: 102) == nil && retryIn(.idle, now: 102) == nil
               && retryIn(.ended, AudioKey.none, now: 102) == nil,
-              "#365: only an ended source that is still wanted schedules a retry")
-        check(retryIn(failures: 0, now: 101) == 9 && retryIn(failures: -2, now: 101) == 9, "#365: no failure counted is the first's wait, 10 s")
+              "only an ended source that is still wanted schedules a retry")
+        check(retryIn(failures: 0, now: 101) == 9 && retryIn(failures: -2, now: 101) == 9, "no failure counted is the first's wait, 10 s")
         check(retryIn(failures: 2, now: 100) == 20 && retryIn(failures: 3, now: 100) == 40 && retryIn(failures: 4, now: 100) == 80
-              && retryIn(failures: 5, now: 100) == 160, "#365: the wait doubles with each failure in a row: 20, 40, 80, 160 s")
+              && retryIn(failures: 5, now: 100) == 160, "the wait doubles with each failure in a row: 20, 40, 80, 160 s")
         check(retryIn(failures: 6, now: 100) == 160 && retryIn(failures: 60, now: 100) == 160 && retryIn(failures: Int.max, now: 100) == 160,
-              "#365: and is never more than 160 s, however many")
-        check(R.retryCap == 160, "#365: the cap is 160 s")
+              "and is never more than 160 s, however many")
+        check(R.retryCap == 160, "the cap is 160 s")
         check(retryIn(failures: 3, now: 130) == 10 && retryIn(failures: 3, now: 140) == 0 && retryIn(failures: 5, now: 90) == 160,
-              "#365: the wait counts from the last start")
-        check(R.failures(after: 0, ranFor: nil) == 1 && R.failures(after: 3, ranFor: nil) == 4, "#365: a start that failed is one more")
-        check(R.failures(after: 2, ranFor: 0.4) == 3 && R.failures(after: 2, ranFor: 9.99) == 3, "#365: an end within 10 s of the start is one more")
+              "the wait counts from the last start")
+        check(R.failures(after: 0, ranFor: nil) == 1 && R.failures(after: 3, ranFor: nil) == 4, "a start that failed is one more")
+        check(R.failures(after: 2, ranFor: 0.4) == 3 && R.failures(after: 2, ranFor: 9.99) == 3, "an end within 10 s of the start is one more")
         check(R.failures(after: 4, ranFor: 10) == 1 && R.failures(after: 4, ranFor: 600) == 1 && R.failures(after: 0, ranFor: 25) == 1,
-              "#365: an end after 10 s or more of running is the first of a new run")
-        check(R.failures(after: -3, ranFor: nil) == 1, "#365: a count below 0 is none")
+              "an end after 10 s or more of running is the first of a new run")
+        check(R.failures(after: -3, ranFor: nil) == 1, "a count below 0 is none")
     }
 }
 
-@Suite("PCMLayout and the tally")
-struct PCMLayoutTests {
-    private func raw<T>(_ values: [T]) -> Data { values.withUnsafeBytes { Data($0) } }
-    private let floatPlanar = PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1 | 8 | 32, bitsPerChannel: 32, channels: 2)
+#if os(macOS)
+@Suite("ScreenCaptureKit's buffers")
+struct CapturedBufferTests {
+    private func format(_ flags: AudioFormatFlags, bits: UInt32 = 32, channels: UInt32 = 2,
+                        id: AudioFormatID = kAudioFormatLinearPCM) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription(mSampleRate: rate, mFormatID: id, mFormatFlags: flags, mBytesPerPacket: 0, mFramesPerPacket: 1,
+                                    mBytesPerFrame: 0, mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0)
+    }
 
-    @Test("layouts read from the description")
+    @Test("the layout read: native-endian 32-bit float stereo, planar or interleaved; nothing else")
     func layouts() {
-        check(floatPlanar == PCMLayout(sample: .float32, channels: 2, interleaved: false) && floatPlanar?.description == "32-bit float, non-interleaved",
-              "ScreenCaptureKit's documented buffer: 32-bit float, a buffer per channel")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 4 | 8, bitsPerChannel: 16, channels: 2) == PCMLayout(sample: .int16, channels: 2, interleaved: true),
-              "16-bit signed integers, interleaved")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 4, bitsPerChannel: 32, channels: 1) == PCMLayout(sample: .int32, channels: 1, interleaved: true),
-              "32-bit signed integers, mono")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1 | 2, bitsPerChannel: 32, channels: 2) == nil, "big endian: not converted")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1, bitsPerChannel: 64, channels: 2) == nil, "64-bit float: not converted")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 4, bitsPerChannel: 24, channels: 2) == nil, "24-bit integers: not converted")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 8, bitsPerChannel: 16, channels: 2) == nil, "unsigned integers: not converted")
-        check(PCMLayout.from(formatID: 0x6161_6320, flags: 0, bitsPerChannel: 0, channels: 2) == nil, "AAC: not PCM")
-        check(PCMLayout.from(formatID: PCMLayout.linearPCM, flags: 1, bitsPerChannel: 32, channels: 0) == nil, "no channels")
-    }
-
-    @Test("conversions to interleaved stereo")
-    func conversions() {
-        let left: [Float] = [0.5, -0.25, 1], right: [Float] = [-0.5, 0.25, -1]
-        let l = raw(left), r = raw(right)
-        let out = l.withUnsafeBytes { lb in r.withUnsafeBytes { rb in floatPlanar?.stereo(frames: 3, buffers: [lb, rb]) } }
-        check(out == [0.5, -0.5, -0.25, 0.25, 1, -1], "planar float → interleaved stereo: \(out ?? [])")
-        let short = l.withUnsafeBytes { lb in r.withUnsafeBytes { rb in floatPlanar?.stereo(frames: 4, buffers: [lb, rb]) } }
-        check(short == nil, "buffers shorter than the frames: nil")
-        let one = l.withUnsafeBytes { lb in floatPlanar?.stereo(frames: 3, buffers: [lb]) }
-        check(one == nil, "one buffer for two planar channels: nil")
-        let mono = PCMLayout(sample: .float32, channels: 1, interleaved: false)
-        check(l.withUnsafeBytes { mono.stereo(frames: 3, buffers: [$0]) } == [0.5, 0.5, -0.25, -0.25, 1, 1], "mono doubled into both channels")
-        let six = PCMLayout(sample: .float32, channels: 6, interleaved: true)
-        let sixFrames = raw((0..<12).map { Float($0) })
-        check(sixFrames.withUnsafeBytes { six.stereo(frames: 2, buffers: [$0]) } == [0, 1, 6, 7], "six channels: the first two")
-        let ints = PCMLayout(sample: .int16, channels: 2, interleaved: true)
-        let i16 = raw([Int16.max, Int16.min, 16_384, 0] as [Int16])
-        let got = i16.withUnsafeBytes { ints.stereo(frames: 2, buffers: [$0]) } ?? []
-        check(got.count == 4 && near(Double(got[0]), 32_767.0 / 32_768) && got[1] == -1 && got[2] == 0.5 && got[3] == 0,
-              "16-bit integers scaled by 32,768: \(got)")
-        let i32 = raw([Int32.min, Int32.max / 2 + 1] as [Int32])
-        let got32 = i32.withUnsafeBytes { PCMLayout(sample: .int32, channels: 1, interleaved: true).stereo(frames: 2, buffers: [$0]) } ?? []
-        check(got32 == [-1, -1, 0.5, 0.5], "32-bit integers scaled by 2^31, mono doubled: \(got32)")
-    }
-
-    @Test("the first minute's tally")
-    func tally() {
-        var t = AudioBufferTally()
-        var time = 0.0
-        for n in 0..<100 {
-            let jitter = n == 40 ? 0.0003 : 0
-            t.add(frames: 480, sampleRate: rate, hostTime: time + jitter, silent: n % 2 == 0)
-            time += 0.01
-            if n == 70 { time += 0.01 }   // a buffer lost
+        let float = kAudioFormatFlagIsFloat, packed = kAudioFormatFlagIsPacked, planar = kAudioFormatFlagIsNonInterleaved
+        check(AudioCapture.isStereoFloat32(format(float | packed | planar)), "32-bit float, a buffer per channel")
+        check(AudioCapture.isStereoFloat32(format(float | packed)), "32-bit float, interleaved")
+        for (what, refused) in [("big endian", format(float | kAudioFormatFlagIsBigEndian)), ("64-bit float", format(float, bits: 64)),
+                                ("integers", format(kAudioFormatFlagIsSignedInteger)), ("mono", format(float, channels: 1)),
+                                ("AAC", format(0, bits: 0, id: kAudioFormatMPEG4AAC))] {
+            check(!AudioCapture.isStereoFloat32(refused), "\(what): not read")
         }
-        check(t.buffers == 100 && t.gaps == 1 && t.silent == 50, "100 buffers, one lost, half silent: \(t.buffers) \(t.gaps) \(t.silent)")
-        check(near(t.worstJitter, 0.0003, 1e-9), "the worst jitter is the 0.3 ms one: \(t.worstJitter)")
-        check(t.line == "Audio: first minute: 100 buffers, time stamps at most 0.3 ms from contiguous, 1 gap, 50 silent.", "the line: \(t.line)")
-        var q = AudioBufferTally()
-        q.add(frames: 1024, sampleRate: rate, hostTime: 0, silent: false)
-        q.add(frames: 1024, sampleRate: rate, hostTime: 1024 / rate + 0.005, silent: false)
-        check(q.gaps == 0 && near(q.worstJitter, 0.005) && q.line.hasSuffix("5.0 ms from contiguous, 0 gaps, 0 silent."),
-              "1024-frame buffers take 5.3 ms of jitter: \(q.line)")
+    }
+
+    @Test("interleaved stereo from planar and interleaved buffers; nil for one too short")
+    func conversions() {
+        /// `AudioCapture.interleaved` over buffers holding `samples`.
+        func read(_ samples: [[Float]], frames: Int) -> [Float]? {
+            let list = AudioBufferList.allocate(maximumBuffers: samples.count)
+            let copies = samples.map { UnsafeMutableBufferPointer<Float>.allocate(capacity: $0.count) }
+            defer {
+                copies.forEach { $0.deallocate() }
+                free(list.unsafeMutablePointer)
+            }
+            for (i, copy) in copies.enumerated() {
+                _ = copy.initialize(from: samples[i])
+                list[i] = AudioBuffer(copy, numberOfChannels: samples.count == 1 ? 2 : 1)
+            }
+            return AudioCapture.interleaved(list, frames: frames)
+        }
+        let left: [Float] = [0.5, -0.25, 1], right: [Float] = [-0.5, 0.25, -1], both: [Float] = [0.5, -0.5, -0.25, 0.25, 1, -1]
+        check(read([left, right], frames: 3) == both, "planar")
+        check(read([both], frames: 3) == both, "interleaved")
+        check(read([left, right], frames: 4) == nil && read([both], frames: 4) == nil, "shorter than the frames: nil")
     }
 }
+#endif
 
 @Suite("Host helpers")
 struct HostHelperTests {
@@ -412,22 +384,24 @@ struct HostHelperTests {
               && ScreenLockReading.claims["com.apple.sessionDidMoveOnConsole"] == .onConsole, "fast user switching")
         check(!ScreenLockReading.Claim.onConsole.isMet(by: .offConsole) && ScreenLockReading.Claim.onConsole.isMet(by: .locked),
               "back on the console is no unlock: the login window may still be locked")
-        check(ScreenLockReading.locked(onConsole: nil, screenIsLocked: nil, hasDictionary: false), "no session dictionary: locked")
-        check(ScreenLockReading.locked(onConsole: false, screenIsLocked: false, hasDictionary: true), "off the console: locked")
-        check(ScreenLockReading.locked(onConsole: nil, screenIsLocked: nil, hasDictionary: true), "no console key: locked")
-        check(ScreenLockReading.locked(onConsole: true, screenIsLocked: true, hasDictionary: true), "the screen locked: locked")
-        check(!ScreenLockReading.locked(onConsole: true, screenIsLocked: false, hasDictionary: true), "on the console, unlocked")
-        check(!ScreenLockReading.locked(onConsole: true, screenIsLocked: nil, hasDictionary: true), "on the console, no lock key: unlocked")
-        check(ScreenLockReading.state(onConsole: false, screenIsLocked: true, hasDictionary: true) == .offConsole,
+        typealias R = ScreenLockReading
+        check(R.state(onConsole: false, screenIsLocked: false, hasDictionary: true) == .offConsole, "off the console")
+        check(R.state(onConsole: nil, screenIsLocked: nil, hasDictionary: true) == .offConsole, "no console key: off the console")
+        check(R.state(onConsole: true, screenIsLocked: true, hasDictionary: true) == .locked, "the screen locked: locked")
+        check(R.state(onConsole: true, screenIsLocked: false, hasDictionary: true) == .unlocked, "on the console, unlocked")
+        check(R.state(onConsole: true, screenIsLocked: nil, hasDictionary: true) == .unlocked, "on the console, no lock key: unlocked")
+        check(ScreenLockState.offConsole.isLocked && ScreenLockState.locked.isLocked && !ScreenLockState.unlocked.isLocked,
+              "locked or off the console: nobody here can use the screen")
+        check(R.state(onConsole: false, screenIsLocked: true, hasDictionary: true) == .offConsole,
               "off the console wins over locked")
-        check(ScreenLockReading.state(onConsole: nil, screenIsLocked: nil, hasDictionary: false) == .locked, "no session dictionary: locked")
-        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": NSNumber(value: true),
+        check(R.state(onConsole: nil, screenIsLocked: nil, hasDictionary: false) == .locked, "no session dictionary: locked")
+        check(R.state(sessionDictionary: ["kCGSSessionOnConsoleKey": NSNumber(value: true),
                                                           "CGSSessionScreenIsLocked": NSNumber(value: true)]) == .locked,
               "the dictionary's NSNumbers: locked")
-        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": "yes"]) == .locked,
+        check(R.state(sessionDictionary: ["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": "yes"]) == .locked,
               "a lock key that is no Bool: locked")
-        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": "yes"]) == .offConsole,
+        check(R.state(sessionDictionary: ["kCGSSessionOnConsoleKey": "yes"]) == .offConsole,
               "a console key that is no Bool: off the console")
-        check(ScreenLockReading.state(sessionDictionary: ["kCGSSessionOnConsoleKey": true]) == .unlocked, "on the console, no lock key")
+        check(R.state(sessionDictionary: ["kCGSSessionOnConsoleKey": true]) == .unlocked, "on the console, no lock key")
     }
 }

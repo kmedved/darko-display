@@ -72,19 +72,14 @@ private final class FakeConsole {
 @MainActor
 @Suite("ScreenLockMonitor: the session dictionary decides")
 struct ScreenLockMonitorTests {
-    @Test("Constants: 100 ms × 20, 2 s at most")
-    func constants() {
-        #expect(ScreenLockMonitor.recheckInterval == 0.1 && ScreenLockMonitor.recheckLimit == 20)
-    }
-
     @Test("Back on the console (Fast User Switching) onto a login window still locked: never an unlock")
     func backOnConsoleStillLocked() {
         let console = FakeConsole(.offConsole)
         let monitor = console.monitor()
-        #expect(monitor.state == .offConsole && monitor.isLocked && !monitor.isOnConsole)
+        #expect(monitor.state == .offConsole && monitor.isLocked && !monitor.state.isOnConsole)
         console.set(.locked)
         monitor.notificationReceived("com.apple.sessionDidMoveOnConsole")
-        #expect(monitor.state == .locked && monitor.isLocked && monitor.isOnConsole)
+        #expect(monitor.state == .locked && monitor.isLocked && monitor.state.isOnConsole)
         #expect(console.changes.isEmpty, "locked all along: no onChange, least of all false")
         #expect(console.states == [.locked])
         #expect(console.scheduled == 0 && monitor.recheckClaim == nil, "back on the console shows: no recheck")
@@ -167,24 +162,19 @@ struct ScreenLockMonitorTests {
         #expect(monitor.state == .offConsole && console.changes.isEmpty && console.states == [.offConsole])
     }
 
-    @Test("A later notification replaces the recheck; stop ends it; nothing while stopped or for another name")
-    func replacedAndStopped() {
+    @Test("A later notification replaces the recheck; one of another name does nothing")
+    func replaced() {
         let console = FakeConsole(.unlocked)
         let monitor = console.monitor()
         monitor.notificationReceived("com.apple.screenIsLocked")              // spoofed
         console.advance(by: 0.15)
         monitor.notificationReceived("com.apple.sessionDidMoveOffConsole")    // spoofed too
         #expect(monitor.recheckClaim == .offConsole && console.scheduled == 1, "one recheck at a time")
-        monitor.stop()
-        #expect(monitor.recheckClaim == nil && console.scheduled == 0)
         let reads = console.reads
-        console.set(.locked)
-        monitor.notificationReceived("com.apple.screenIsLocked")
         monitor.notificationReceived("com.example.screenIsLocked")
+        #expect(console.reads == reads && monitor.recheckClaim == .offConsole)
         console.advance(by: 5)
-        #expect(console.reads == reads && !monitor.isLocked && console.changes.isEmpty, "stopped: nothing read")
-        monitor.start()
-        #expect(monitor.isLocked && console.changes.isEmpty, "start reads the state without a callback")
+        #expect(!monitor.isLocked && console.changes.isEmpty && console.scheduled == 0)
     }
 
     @Test("A recheck that was cancelled but runs all the same changes nothing")

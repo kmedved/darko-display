@@ -1,11 +1,7 @@
 // Adapted from Duo Desktop app/DuoDesktop/AutoUnlockSection.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §2.5): one Mac's "Unlock Automatically" in a Form section of
-// `MacSettingsSheet`, keyed by that Mac's key fingerprint; saving goes through DuoDerived's `AutoUnlockSetting`
-// (only with the app lock on, after a fresh device-owner check, into this device's Keychain only), turning off
-// deletes the password at once; a Mac stopped after a confirmed wrong password keeps its switch dimmed until the
-// password is saved again; the password field is cleared whatever happens. Fable review: behind the app lock nothing
-// here changes (the switch, Save Password Again and Save are off, and turning off is refused: a Mac's saved password
-// is never deleted from behind the lock), and the field is cleared as it locks.
+// darko-display changes: one Mac's "Unlock Automatically" in a Form section, keyed by its key fingerprint, over
+// DuoDerived's `AutoUnlockSetting`. Behind the app lock nothing here changes, so a saved password can't be deleted from
+// there.
 import DarkoCore
 import DuoDerived
 import Foundation

@@ -1,33 +1,28 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/MenuPolicy.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: public and Sendable, compiled on every platform (pure: Foundation only); MenuCache keeps MirroredMenuItems; RequestRate serves one subscriber (the Glass Act session) instead of one per connection; MenuRefusal adds .locked (Sill's LockPolicy.menuNote) and .notAllowed (the session's last word before a press) and maps to MenuOutcome and MenuStatus, and its Accessibility note names Darko Host; RequestDeadline, SubmenuRecord, TopLevel, ShownTitle, PressDecision and MenuLog are Sill's rules unchanged; MenuLimits gathers the reader's and the mirror's caps (Sill's MenuReader.maxMenus/maxItems/readBudget and MenuMirror.maxKept), with darko-display's split Accessibility timeouts (0.25 s an attribute read, 1.0 s a menu's first children read and AXPress, where Sill used 1.0 s for every call).
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/MenuPolicy.swift at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
+public import DarkoCore
 import Foundation
+import SillText
 
-// The Mac's menus (Sill's docs/menu-bar-plan.md §4.2): the mirror's decisions as values, so they can
-// be checked without Accessibility. Pure: Foundation only.
+// The mirror's decisions as values, so they can be checked without Accessibility. Pure.
 
 /// The caps every read keeps to, and the Accessibility timeouts it sets per element (never the
 /// process-wide one, which would change every other Accessibility client of the Host's too).
-public enum MenuLimits {
-    /// The bar's menus read, the Apple menu not counted.
-    public static let maxMenus = 32
-    /// Items read of one menu; `more` counts the rest.
-    public static let maxItems = 500
-    /// The deepest path (a menu's or an item's).
-    public static let maxDepth = MenuPath.maxDepth
+enum MenuLimits {
     /// The elements the mirror keeps (for presses and for opening submenus) in one version.
-    public static let maxKept = 5_000
+    static let maxKept = 5_000
     /// Seconds for one Accessibility attribute read of an element (its title, its role, the bar's
     /// children). The app answers on its main thread: a slow one (Blender: 6 ms a call) stays far
     /// inside it.
-    public static let attributeTimeout: Float = 0.25
+    static let attributeTimeout: Float = 0.25
     /// Seconds for the first read of a menu's children, which makes the app validate the menu
     /// (`menuNeedsUpdate:`, `validateMenuItem:` for each item), and for AXPress, which an app may answer
     /// only after its action.
-    public static let openTimeout: Float = 1.0
+    static let openTimeout: Float = 1.0
     /// Seconds for one menu's items: past it the read stops after the item in hand and `more` counts the
     /// rest. One call can take up to `openTimeout`, so a read ends by about 2.5 s, inside a Viewer's 4 s.
-    public static let readBudget = 1.5
+    static let readBudget = 1.5
 }
 
 /// One menu's items as last read, per path, with the title the menu had then. AppKit validates a menu
@@ -41,49 +36,48 @@ public enum MenuLimits {
 /// what a Viewer asks for is the menu it was shown there.
 public struct MenuCache: Sendable {
     /// A read answers fetches for this long.
-    public static let lifetime = 1.0
-    /// AppKit validates a menu again only after about a second: Sill's probe's reads 0.43 and 0.83 s
+    static let lifetime = 1.0
+    /// AppKit validates a menu again only after about a second: measured, reads 0.43 and 0.83 s
     /// after a validation got none, 1.03, 1.29 and 1.83 s after did.
-    public static let revalidation = 1.05
+    static let revalidation = 1.05
 
     public struct Entry: Equatable, Sendable {
         /// The menu's own title when it was read (the item that opens it, as a Viewer is shown it).
         public let title: String
-        public let items: [MirroredMenuItem]
+        public let items: [DarkoMenuBarItem]
         public let more: Int
         public let at: Double
         public let appWasFrontmost: Bool
-        public init(title: String, items: [MirroredMenuItem], more: Int, at: Double, appWasFrontmost: Bool) {
+        public init(title: String, items: [DarkoMenuBarItem], more: Int, at: Double, appWasFrontmost: Bool) {
             self.title = title; self.items = items; self.more = more; self.at = at; self.appWasFrontmost = appWasFrontmost
         }
     }
 
-    private var entries: [String: Entry] = [:]
+    private var entries: [MenuPath: Entry] = [:]
 
     public init() {}
 
-    public mutating func store(_ id: String, _ entry: Entry) { entries[id] = entry }
+    public mutating func store(_ path: MenuPath, _ entry: Entry) { entries[path] = entry }
 
     /// An entry to answer from: read less than `lifetime` ago while the app was frontmost; or while
     /// it was not, when `frontmostNow` is false too (AppKit would answer a read now from that same
     /// validation). Asked with `frontmostNow: true` before the app is brought forward, and again
     /// after with what that found. Only for `title`, the one the menu was read under.
-    public func fresh(_ id: String, title: String, now: Double, frontmostNow: Bool) -> Entry? {
-        guard let e = entries[id], ShownTitle.matches(now: e.title, shown: title), now - e.at < Self.lifetime,
+    public func fresh(_ path: MenuPath, title: String, now: Double, frontmostNow: Bool) -> Entry? {
+        guard let e = entries[path], ShownTitle.matches(now: e.title, shown: title), now - e.at < Self.lifetime,
               e.appWasFrontmost || !frontmostNow else { return nil }
         return e
     }
 
-    /// How long to wait before reading `id` again, the app now frontmost: the rest of
+    /// How long to wait before reading `path` again, the app now frontmost: the rest of
     /// `revalidation` after a read made while it was not (a read sooner would return that inactive
     /// validation); else 0.
-    public func wait(_ id: String, now: Double) -> Double {
-        guard let e = entries[id], !e.appWasFrontmost, now - e.at < Self.revalidation else { return 0 }
+    public func wait(_ path: MenuPath, now: Double) -> Double {
+        guard let e = entries[path], !e.appWasFrontmost, now - e.at < Self.revalidation else { return 0 }
         return Self.revalidation - (now - e.at)
     }
 
     public mutating func clear() { entries = [:] }
-    public var isEmpty: Bool { entries.isEmpty }
 }
 
 /// Whether the item at a path is still the one a Viewer was shown there: its title now (as a Viewer
@@ -96,30 +90,14 @@ public enum ShownTitle {
     }
 }
 
-/// How long a Viewer waits for the answer to a fetch: 4 s, or four of its worst recent round trips
-/// on a slow link. Requests are served one at a time, so a fetch can wait its turn behind others (a
-/// pointer sweeping the iPad's bar opens a menu at a time, and a slow app takes a while each): one
-/// whose answer could no longer reach its Viewer in time is not read at all, since the Viewer has
-/// settled it and drops the answer, and a read stops in time for its answer to arrive. A press that
-/// waited that long is refused (`late`) rather than made seconds after it was chosen.
+/// How long after a request arrived its answer can still reach a Viewer, which waits
+/// `DarkoMenuWire.answerTimeout`. Requests are served one at a time, so a fetch can wait its turn behind others
+/// (a pointer sweeping the iPad's bar opens a menu at a time, and a slow app takes a while each): one
+/// whose answer would come too late is not read at all, and a read stops in time for its answer to arrive.
+/// A press that waited that long is refused (`late`) rather than made seconds after it was chosen.
 public enum RequestDeadline {
-    public static let deviceWait = 4.0
-    /// An answer is sent at least this long before it would reach its Viewer too late.
-    public static let margin = 0.1
-
-    /// The Viewer's wait, from the connection's worst round trip of a recent second, in ms (nil or
-    /// negative: none measured yet).
-    public static func wait(rttMs: Int?) -> Double { max(deviceWait, 4 * seconds(rttMs)) }
-
-    /// How long after a request arrived its answer can still go out: the Viewer's wait, less one
-    /// round trip (its clock started half of one before the request arrived, and the answer takes
-    /// the other half) and `margin`.
-    public static func answerBy(rttMs: Int?) -> Double { wait(rttMs: rttMs) - seconds(rttMs) - margin }
-
-    /// Whether a request that has waited `waited` seconds for its turn is past `answerBy`.
-    public static func expired(waited: Double, rttMs: Int?) -> Bool { waited >= answerBy(rttMs: rttMs) }
-
-    private static func seconds(_ rttMs: Int?) -> Double { Double(max(0, rttMs ?? 0)) / 1000 }
+    static let answerBy = DarkoMenuWire.answerTimeout - 0.1
+    public static func expired(waited: Double) -> Bool { waited >= answerBy }
 }
 
 /// The submenus read in the current tree version: at each path, the title a Viewer was shown for it.
@@ -131,36 +109,31 @@ public enum RequestDeadline {
 /// title. At most `limit` places: past that the version moves too, and the record starts again.
 public struct SubmenuRecord: Sendable {
     public static let limit = 20_000
-    /// The mirror keeps at most this many elements in one version (`MenuLimits.maxKept`).
-    public static let maxKept = MenuLimits.maxKept
-    /// By the menu's id, each submenu's title by its index there.
-    private var byMenu: [String: [Int: String]] = [:]
+    /// By its menu's path, each submenu's title by its index there.
+    private var byMenu: [[UInt16]: [UInt16: String]] = [:]
     public private(set) var count = 0
 
     public init() {}
 
-    /// A read of the menu `menu` found these items among its first `examined` children: each one's
-    /// index, the title a Viewer is shown, and whether it opens a menu. False when a submenu recorded
-    /// at one of those places is not there now, or not under its title: the tree changed, and
+    /// A read of the menu `menu` found `items` among its first `examined` children. False when a submenu
+    /// recorded at one of those places is not there now, or not under its title: the tree changed, and
     /// nothing is recorded. Otherwise every submenu found is recorded.
-    public mutating func read(menu: String, found: [(index: Int, title: String, submenu: Bool)], examined: Int) -> Bool {
-        let recorded = byMenu[menu] ?? [:]
-        var now: [Int: String] = [:]
-        for f in found where f.submenu && now[f.index] == nil { now[f.index] = f.title }
+    public mutating func read(menu: MenuPath, items: [DarkoMenuBarItem], examined: Int) -> Bool {
+        let recorded = byMenu[menu.indexes] ?? [:]
+        let now = Dictionary(items.filter(\.hasSubmenu).map { ($0.index, $0.title) }, uniquingKeysWith: { first, _ in first })
         for (index, title) in recorded where index < examined && now[index] != title { return false }
         let merged = recorded.merging(now) { _, new in new }
         let added = merged.count - recorded.count
         guard count + added <= Self.limit else { return false }
         count += added
-        byMenu[menu] = merged
+        byMenu[menu.indexes] = merged
         return true
     }
 
-    /// The title recorded for the submenu at `id` ("4.21"), or nil: none read there in this version
-    /// (or `id` is one of the bar's menus, which the top level has).
-    public func title(of id: String) -> String? {
-        guard let dot = id.lastIndex(of: "."), let index = Int(id[id.index(after: dot)...]) else { return nil }
-        return byMenu[String(id[..<dot])]?[index]
+    /// The title recorded for the submenu at `path`, or nil: none read there in this version
+    /// (or it is one of the bar's menus, which the top level has).
+    public func title(of path: MenuPath) -> String? {
+        path.indexes.last.flatMap { byMenu[Array(path.indexes.dropLast())]?[$0] }
     }
 
     public mutating func clear() { byMenu = [:]; count = 0 }
@@ -170,7 +143,7 @@ public struct SubmenuRecord: Sendable {
 /// iPad's bar opens a menu at a time; a person chooses far fewer), and one "ignored" line a second at
 /// most. What is refused does not count.
 public struct RequestRate: Sendable {
-    public static let fetchesPerSecond = 20, pressesPerSecond = 4
+    static let fetchesPerSecond = 20, pressesPerSecond = 4
 
     private var fetches: [Double] = []
     private var presses: [Double] = []
@@ -197,10 +170,9 @@ public struct RequestRate: Sendable {
 }
 
 /// The bar's menus as last read: only a change here (with the app's own change) moves the version.
-public struct TopLevel: Equatable, Sendable {
-    public var titles: [String]
-    public var enabled: [Bool]
-    public init(titles: [String], enabled: [Bool]) { self.titles = titles; self.enabled = enabled }
+struct TopLevel: Equatable {
+    let titles: [String]
+    let enabled: [Bool]
 }
 
 /// Why a fetch or a press was not served: the words the Viewer shows (`note`), and the log line's.
@@ -226,19 +198,19 @@ public enum MenuRefusal: Equatable, Sendable {
     /// The session's peer may not use the menus (a view-only key or an agent): the session's own last
     /// word right before a press (`MenuMirror.canCommit`).
     case notAllowed
-    /// Any other Accessibility error, by its name.
+    /// Any other Accessibility error, in the log's words.
     case failed(String)
 
-    public static let changedNote = "The menus changed. Open the menu again."
-    public static let unavailableNote = "It isn’t available right now."
+    static let changedNote = "The menus changed. Open the menu again."
+    static let unavailableNote = "It isn’t available right now."
     public static let tooManyNote = "Too many requests. Open the menu again."
-    public static let lockedNote = "The Mac is locked."
+    static let lockedNote = "The Mac is locked."
     public static let notAllowedNote = "This connection can’t use the Mac’s menus."
     /// The Host's macOS names the pane: "System & App Protection Override" from 27.3 (the Accessibility TCC
     /// service), "Accessibility" before macOS 27. The Viewer can't tell which, so it names both.
-    public static let noAccessNote = "Allow Darko Host to control the Mac (System Settings › Privacy & Security › System & App Protection Override, or Accessibility on older macOS)."
-    public static func notRespondingNote(_ app: String) -> String { "\(app.isEmpty ? "The app" : app) isn’t responding." }
-    public static func goneNote(_ app: String) -> String { "\(app.isEmpty ? "The app" : app) is no longer open." }
+    static let noAccessNote = "Allow Darko Host to control the Mac (System Settings › Privacy & Security › System & App Protection Override, or Accessibility on older macOS)."
+    static func notRespondingNote(_ app: String) -> String { "\(app.isEmpty ? "The app" : app) isn’t responding." }
+    static func goneNote(_ app: String) -> String { "\(app.isEmpty ? "The app" : app) is no longer open." }
 
     /// What the Viewer shows as it is.
     public func note(app: String) -> String {
@@ -255,7 +227,7 @@ public enum MenuRefusal: Equatable, Sendable {
     }
 
     /// The press's outcome on the wire.
-    public var outcome: MenuOutcome {
+    public var outcome: DarkoMenuOutcome {
         switch self {
         case .disabled: .disabled
         case .changed: .changed
@@ -271,7 +243,7 @@ public enum MenuRefusal: Equatable, Sendable {
     }
 
     /// A fetch's status on the wire.
-    public var status: MenuStatus {
+    public var status: DarkoMenuStatus {
         switch self {
         case .disabled, .changed: .changed
         case .gone: .gone
@@ -286,7 +258,7 @@ public enum MenuRefusal: Equatable, Sendable {
     }
 
     /// The end of the Host's "Menu … refused: …" line.
-    public func logReason(app: String) -> String {
+    func logReason(app: String) -> String {
         switch self {
         case .disabled: "disabled"
         case .changed: "the menus changed"
@@ -302,33 +274,22 @@ public enum MenuRefusal: Equatable, Sendable {
     }
 }
 
-public enum PressDecision: Equatable, Sendable {
-    /// The kept element, its title still the one shown.
-    case press
-    /// Found again by its path, its title the one shown.
-    case pressFound
-    case refuse(MenuRefusal)
-
-    /// `elementValid`: the kept element answered; `current`: the item's title now (the kept
-    /// element's, or the one found at the path; nil: nothing there); `shown`: the Viewer's;
-    /// `enabled`: its AXEnabled; `hasChildren`: it has a submenu (or a custom view's children).
+public enum PressDecision {
+    /// Why the item found may not be pressed; nil: press it. `current`: its title now; `shown`: the
+    /// Viewer's; `enabled`: its AXEnabled; `hasChildren`: it has a submenu (or a custom view's children).
     /// In order:
     /// 1. The title now must be the one shown, for a kept element as for one found again: a
     ///    delegate that fills its menu with `menu:updateItem:atIndex:shouldCancel:` keeps its
     ///    NSMenuItems and rewrites them, so after the validation the press's own read sets off the
-    ///    same element can stand for another command. An empty or missing title never matches: no
-    ///    Viewer was shown one. An item retitled meanwhile ("Undo Typing" → "Undo Paste") is
-    ///    refused too, which is what a Viewer that showed the old title should hear.
+    ///    same element can stand for another command. An item retitled meanwhile ("Undo Typing" → "Undo
+    ///    Paste") is refused too, which is what a Viewer that showed the old title should hear.
     /// 2. A leaf only: AXPress on an item with children opens its menu on the Mac, and the app then
     ///    sits in menu tracking until someone closes it.
     /// 3. Enabled: a disabled item is refused (after the title, so a retitled and disabled item
     ///    reads as changed).
-    public static func decide(elementValid: Bool, current: String?, shown: String?, enabled: Bool?,
-                              hasChildren: Bool) -> PressDecision {
-        guard ShownTitle.matches(now: current, shown: shown) else { return .refuse(.changed) }
-        if hasChildren { return .refuse(.changed) }
-        if enabled == false { return .refuse(.disabled) }
-        return elementValid ? .press : .pressFound
+    public static func refusal(current: String?, shown: String, enabled: Bool?, hasChildren: Bool) -> MenuRefusal? {
+        guard ShownTitle.matches(now: current, shown: shown), !hasChildren else { return .changed }
+        return enabled == false ? .disabled : nil
     }
 }
 
@@ -337,10 +298,10 @@ public enum PressDecision: Equatable, Sendable {
 /// the path's id.
 public enum MenuLog {
     public static func path(app: String, titles: [String?]) -> String? {
-        var parts = [MenuText.label(app)]
+        var parts = [SafeText.label(app)]
         for t in titles {
             guard let t else { return nil }
-            let clean = MenuText.label(t)
+            let clean = SafeText.label(t)
             guard !clean.isEmpty else { return nil }
             parts.append(clean)
         }

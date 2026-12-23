@@ -2,14 +2,8 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Tests/checks/audio-codec/main.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Swift Testing; `check` is an expectation with Sill's wording.
-// - One clock, the Host's: the tone's clicks are at whole seconds of it (`TestTone.clockAtFrame0`), and
-//   each packet is placed by the `captureUS` it carries on the wire (an AUDIO_PACKETS message encoded
-//   and parsed), not by a host-to-wall mapping.
-// - The decoder's codec list is DarkoAudioWire's `AudioCodecID.supported`.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 import DarkoAudioCodec
 import DarkoAudioHost
@@ -69,7 +63,7 @@ private func run(chunk: Int, seconds: Double, gapAt: Int? = nil, gapChunks: Int 
     r.cookie = enc.cookie
     let dec = try AudioDecoder(framesPerPacket: enc.framesPerPacket, cookie: enc.cookie)
     var packetizer = AudioPacketizer(framesPerPacket: enc.framesPerPacket, priming: enc.priming, channels: 2, sampleRate: rate)
-    // Frame 0 at a Host time a quarter second past a whole one, as SyntheticAudio starts anywhere.
+    // Frame 0 at a Host time a quarter second past a whole one.
     let host0 = 5_000.25
     let tone = TestTone(sampleRate: rate, clockAtFrame0: host0)
     let total = Int(seconds * rate) / chunk
@@ -96,7 +90,7 @@ private func run(chunk: Int, seconds: Double, gapAt: Int? = nil, gapChunks: Int 
             guard let (left, _) = dec.decode(wirePacket) else { r.decodedPerPacket = false; continue }
             if left.count != enc.framesPerPacket { r.decodedPerPacket = false }
             // The stamp: the Host time of the packet's first decoded frame, from captureUS.
-            let stamp = got.captureSeconds(ofPacket: 0, framesPerPacket: enc.framesPerPacket, sampleRate: rate)
+            let stamp = Double(got.captureUS) / 1_000_000
             let at = Int(((stamp - host0) * rate).rounded())
             // A segment's first `priming` frames are the codec's own, before its first captured frame.
             let skip = got.segmentStart ? enc.priming : 0
@@ -204,7 +198,6 @@ struct AudioCodecTests {
         check((try? AudioEncoder(framesPerPacket: 480))?.encode([Float](repeating: 0, count: 959)) == nil, "a block of the wrong size makes no packet")
         check((try? AudioDecoder(framesPerPacket: 0, cookie: Data())) == nil, "a decoder for 0-frame packets is refused")
         check((try? AudioDecoder(framesPerPacket: 8193, cookie: Data())) == nil, "a decoder for more than 8192 frames a packet is refused")
-        check(AudioCodecID.supported == [.aacELD] && AudioCodecID.aacELD.description == "aac-eld", "the decoder plays aac-eld")
         let enc = try AudioEncoder(framesPerPacket: 480)
         check((try? AudioDecoder(framesPerPacket: 480, cookie: enc.cookie))?.decode(Data()) == nil, "an empty packet decodes to nothing")
         // The format the Host announces for this encoder is one the Viewer plays.

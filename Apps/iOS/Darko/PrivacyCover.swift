@@ -1,6 +1,6 @@
-// darko-display (MIT). The privacy cover (UI blueprint §12): while the scene isn't active, nothing of the Macs is on
-// screen, so the app-switcher snapshot (taken after `.inactive`) shows a shield instead of a Mac's desktop. Drawn
-// synchronously from the scene phase (no animation), over every layout, the Duo's cover display included.
+// darko-display (MIT). The privacy cover: while the scene isn't active nothing of the Macs is on screen, so the
+// app-switcher snapshot (taken after `.inactive`) shows a shield. Drawn synchronously from the scene phase, with no
+// animation.
 import SwiftUI
 
 struct PrivacyCover: View {

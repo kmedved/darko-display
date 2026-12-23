@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyCurtain.swift at 16a7d44 (PointerHider and PointerCalls, lines 180–330). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public and main-actor; PointerCalls is a value of injectable closures (the property, CGDisplayHideCursor, CGDisplayShowCursor, CGCursorIsVisible) with `live` looked up by name as Sill does (CoreGraphics, then SkyLight; never linked), so tests stand a recorder in for the window server; `renew` has no cause (the policy renews after display changes and wakes); Stats and print are replaced by `hides`/`shows` counts and an injected log, its lines once a run as Sill's.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyCurtain.swift (PointerHider and PointerCalls) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -18,36 +18,27 @@ public struct PointerCalls: Sendable {
     public var hideCursor: @Sendable () -> Int32
     /// `CGDisplayShowCursor`. Answers a CGError.
     public var showCursor: @Sendable () -> Int32
-    /// `CGCursorIsVisible` (the window server's shared state), nil when this macOS has none.
-    public var isVisible: (@Sendable () -> Bool)?
 
     public init(setsCursorInBackground: (@Sendable (Bool) -> Int32)?, hideCursor: @escaping @Sendable () -> Int32,
-                showCursor: @escaping @Sendable () -> Int32, isVisible: (@Sendable () -> Bool)? = nil) {
+                showCursor: @escaping @Sendable () -> Int32) {
         self.setsCursorInBackground = setsCursorInBackground
         self.hideCursor = hideCursor
         self.showCursor = showCursor
-        self.isVisible = isVisible
     }
 
     /// `CGSConnectionID CGSMainConnectionID(void)`.
     private typealias MainConnectionID = @convention(c) () -> Int32
     /// `CGError CGSSetConnectionProperty(CGSConnectionID, CGSConnectionID, CFStringRef, CFTypeRef)`.
     private typealias SetConnectionProperty = @convention(c) (Int32, Int32, CFString, CFBoolean) -> Int32
-    /// `boolean_t CGCursorIsVisible(void)`: public but deprecated, so looked up rather than called by name.
-    private typealias CursorIsVisible = @convention(c) () -> Int32
 
     /// Where each private call is looked for, in order, and its names there. On macOS 27.2.1 CoreGraphics
     /// re-exports both from SkyLight.
-    public static let places: [(image: String, main: String, set: String)] = [
+    private static let places: [(image: String, main: String, set: String)] = [
         ("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", "CGSMainConnectionID", "CGSSetConnectionProperty"),
         ("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", "SLSMainConnectionID", "SLSSetConnectionProperty"),
     ]
-    public static let readPlaces: [(image: String, name: String)] = [
-        ("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", "CGCursorIsVisible"),
-        ("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", "SLCursorIsVisible"),
-    ]
     /// The property that lets an app in the background set the pointer, hidden included.
-    public static let property = "SetsCursorInBackground"
+    private static let property = "SetsCursorInBackground"
 
     /// The window server's own calls.
     public static let live: PointerCalls = {
@@ -63,18 +54,9 @@ public struct PointerCalls: Sendable {
             }
             break
         }
-        var reader: (@Sendable () -> Bool)? = nil
-        for place in readPlaces {
-            guard let handle = dlopen(place.image, RTLD_LAZY | RTLD_NOLOAD) ?? dlopen(place.image, RTLD_LAZY),
-                  let symbol = dlsym(handle, place.name) else { continue }
-            let read = unsafeBitCast(symbol, to: CursorIsVisible.self)
-            reader = { read() != 0 }
-            break
-        }
         return PointerCalls(setsCursorInBackground: setter,
                             hideCursor: { CGDisplayHideCursor(CGMainDisplayID()).rawValue },
-                            showCursor: { CGDisplayShowCursor(CGMainDisplayID()).rawValue },
-                            isVisible: reader)
+                            showCursor: { CGDisplayShowCursor(CGMainDisplayID()).rawValue })
     }()
 }
 
@@ -92,23 +74,17 @@ public struct PointerCalls: Sendable {
 /// says so once. The Viewer's own pointer is unaffected: Glass Act draws it from where the Mac's is.
 @MainActor
 public final class PointerHider {
-    public let calls: PointerCalls
+    private let calls: PointerCalls
     /// One log line (each failure once a run).
     public var log: (@MainActor (String) -> Void)?
     /// The Host's own hide is outstanding (one at most).
     public private(set) var hidden = false
-    /// Hides and shows made (a renewal makes one of each), for the balance's check.
-    public private(set) var hides = 0
-    public private(set) var shows = 0
     private var saidUnavailable = false
     private var saidRefused = false
 
-    public init(calls: PointerCalls = .live) {
+    public init(calls: PointerCalls) {
         self.calls = calls
     }
-
-    /// The private call is there: the pointer can be hidden from the background.
-    public var available: Bool { calls.setsCursorInBackground != nil }
 
     /// Hides the pointer now, once: the property first, then the hide; a hide that fails takes the
     /// property back.
@@ -129,7 +105,6 @@ public final class PointerHider {
             refused(hid)
             return
         }
-        hides += 1
         hidden = true
     }
 
@@ -142,8 +117,6 @@ public final class PointerHider {
         guard property == 0 else { refused(property); return }
         _ = calls.showCursor()
         _ = calls.hideCursor()
-        shows += 1
-        hides += 1
     }
 
     /// Shows it again now, if the Host hid it: the show (tried twice), then the property back. A show
@@ -153,7 +126,6 @@ public final class PointerHider {
         guard hidden else { return }
         var shown = calls.showCursor()
         if shown != 0 { shown = calls.showCursor() }
-        shows += 1
         hidden = false
         guard shown == 0 else {
             log?("Curtain: couldn’t show this Mac’s pointer again (error \(shown)); it comes back when Darko Host quits.")
@@ -161,19 +133,6 @@ public final class PointerHider {
         }
         _ = calls.setsCursorInBackground?(false)
     }
-
-    /// At a wake while hidden: a show and a hide, so the count stays at one, in case the window server
-    /// let the hide go.
-    public func reassert() {
-        guard hidden else { return }
-        _ = calls.showCursor()
-        _ = calls.hideCursor()
-        shows += 1
-        hides += 1
-    }
-
-    /// Whether the pointer reads as showing now; nil when this macOS has no such call.
-    public func showing() -> Bool? { calls.isVisible?() }
 
     private func refused(_ code: Int32) {
         guard !saidRefused else { return }

@@ -1,18 +1,6 @@
-// darko-display (MIT). The window's root (UI blueprint §8, §12): reads the Duo's posture (SillPosture's
-// `DuoPosture.read`, or the DEBUG harness's stand-in), turns it into DarkoCore's `PostureInput`, resolves the layout
-// (`ClientLayoutResolver`, with the sticky "known Duo" flag), and shows the session, the cover's host list or the
-// connect screen. Over every layout, the cover included: the Single Window picker (a sheet, which a Single Window dial
-// opens from the connect screen before any picture), the app lock (`LockedView`, which also pauses the picture),
-// and the privacy cover whenever the scene isn't active, drawn synchronously so the app-switcher snapshot never shows
-// a Mac.
-// M2 / Carbon A.3: the pane a new dial asks for is exactly the session's picture pane in the resolved layout
-// (`SessionContainer.pictureSlotSize`, the safe area measured on a reader that keeps to it), so no RESIZE follows the
-// first picture; the window's app lock feeds the session's Mac Auto-Unlock (its context, and each time it opens).
-// M3: the window's app lock feeds Picture in Picture (whether it is on, its relock time, its state and when the app
-// went to the background; locking it at a due restore), and a change to its settings looks again at the offer.
-// Carbon Tier 1: the lock is the app's one (`SharedAppLock`). Behind it nothing under it takes a key, a shortcut or a
-// tap (`disabled`), and nothing presents over it: every sheet, popover and alert reads `appLocked` and goes the moment
-// it locks (the Connection popover's and All Screens' state is cleared too), and none opens while it is up.
+// darko-display (MIT). The window's root: turns the Duo's posture (or the DEBUG harness's stand-in) into a layout, and
+// shows the session, the cover's host list or the connect screen in it. Over every layout: the Single Window picker,
+// the app lock, and the privacy cover, drawn synchronously whenever the scene isn't active.
 import DarkoCore
 import DuoDerived
 import LocalAuthentication
@@ -44,27 +32,17 @@ struct RootRouter: View {
             .environment(\.appLocked, lock.locked)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
-                // The whole display: the posture and the fold in the display's own space. The safe area is measured
-                // as the session measures it (an outer reader that keeps to it, an inner one that fills the display).
-                GeometryReader { safe in
-                    let safeFrame = safe.frame(in: .global)
-                    let safeInsets = safe.safeAreaInsets
-                    GeometryReader { geo in
-                        let inputs = LayoutInputs(posture: Self.postureInput(DuoPosture.read(geo, duoEnvironment),
-                                                                             size: geo.size),
-                                                  size: geo.size, compact: sizeClass == .compact,
-                                                  insets: SessionContainer.insets(safe: safeFrame,
-                                                                                  full: geo.frame(in: .global),
-                                                                                  reported: [safeInsets,
-                                                                                             geo.safeAreaInsets]))
-                        Color.clear
-                            .onChange(of: inputs, initial: true) { _, new in resolve(new) }
-                            .onAppear {
-                                model.noteScreen(size: geo.size, scale: displayScale)
-                                model.applyLaunchArguments(CommandLine.arguments)
-                            }
-                    }
-                    .ignoresSafeArea()
+                // The whole display: the posture and the fold in the display's own space.
+                WholeDisplayReader { display, insets in
+                    let posture = Self.postureInput(DuoPosture.read(display, duoEnvironment), size: display.size)
+                    Color.clear
+                        .onChange(of: LayoutInputs(posture: posture, size: display.size,
+                                                   compact: sizeClass == .compact, insets: insets),
+                                  initial: true) { _, new in resolve(new) }
+                        .onAppear {
+                            model.noteScreen(size: display.size, scale: displayScale)
+                            model.applyLaunchArguments(CommandLine.arguments)
+                        }
                 }
             }
             // The Single Window picker, over whichever screen is up: a Single Window dial lists the Mac's windows
@@ -144,7 +122,7 @@ struct RootRouter: View {
         var size: CGSize
         var compact: Bool
         /// The display's safe area (the status bar, the home indicator, a landscape iPhone's island).
-        var insets = EdgeInsets()
+        var insets: EdgeInsets
     }
 
     private func resolve(_ inputs: LayoutInputs) {
@@ -163,7 +141,7 @@ struct RootRouter: View {
 
     /// The picture pane a new connection asks for before the canvas has measured it: exactly the session's picture
     /// pane in this layout (`SessionContainer.pictureSlotSize`: the controls bar, the deck and its band, the side
-    /// column, the safe area and the fold taken off), so the first picture needs no RESIZE (Carbon A.3).
+    /// column, the safe area and the fold taken off), so the first picture needs no RESIZE.
     static func estimatedPane(layout: ClientLayout, size: CGSize, insets: EdgeInsets = EdgeInsets(),
                               showsDeck: Bool = true) -> CGSize {
         let slot = SessionContainer.pictureSlotSize(layout: layout, size: size, insets: insets, showsDeck: showsDeck)
@@ -181,7 +159,7 @@ struct RootRouter: View {
         case .closedUpright: .closedUpright
         case .closedSide: .closedSide
         }
-        let band = posture.info(in: size).band
+        let band = posture.band(in: size)
         return PostureInput(pose: pose,
                             horizontalBand: pose == .laptop ? band : nil,
                             verticalBand: pose == .book ? band : nil,

@@ -1,5 +1,5 @@
-// DarkoAudio tests — the audio review's findings: a still screen's picture lag (F-A), pictures whose stamps
-// are off from the sound's (F-C), and a start the Mac refused.
+// DarkoAudio tests — a still screen's picture lag, pictures whose stamps are off from the sound's, and a start
+// the system refused.
 // Copyright 2026 darko-display contributors. Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 import DarkoAudioCodec
@@ -10,12 +10,12 @@ import Testing
 
 private func ms(_ s: Double) -> String { String(format: "%.1f ms", s * 1000) }
 
-/// A model at home as a Viewer has it 10 s in: the presented lead, 480-frame packets, a 5 ms IO buffer, no output
+/// A model at home as a Viewer has it 10 s in: 480-frame packets, a 5 ms IO buffer, no output
 /// latency, and a floor of 20 ms. Its need is the cover's start 40 + a packet 10 + IO 5 + 2 = 57 ms.
 private func homeModel() -> AudioPlayout {
     var m = AudioPlayout()
     _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-    m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+    m.latency(output: 0, io: 0.005, refresh: 1.0 / 60)
     _ = m.packet(epoch: 1, seq: 0, stamp: 9.980, segmentStart: true, now: 10)
     return m
 }
@@ -26,14 +26,14 @@ private func present(_ m: inout AudioPlayout, captureTimestampsUS: [UInt64], pre
     m.frame(stamp: f.stamp, arrival: f.arrival)
 }
 
-/// 60 ordinary pictures at 60 fps from 10.0 (30 ms after their capture), then one slow repaint at 11.0 (240 tiles
-/// of one capture, 180 ms after it): Astra #5's feed.
-private func astraFive(_ m: inout AudioPlayout, tiles: Int = 240) {
+/// 60 ordinary pictures at 60 fps from 10.0 (30 ms after their capture), then one slow repaint at 11.0: `tiles`
+/// captured at `stamp` (180 ms before it), and one captured at each of `others`.
+private func slowRepaint(_ m: inout AudioPlayout, tiles: Int = 240, stamp: UInt64 = 10_820_000, others: [UInt64] = []) {
     for k in 0..<60 {
         let presented = UInt64(10_000_000 + k * 16_667)
         present(&m, captureTimestampsUS: [presented - 30_000], presentedUS: presented)
     }
-    present(&m, captureTimestampsUS: [UInt64](repeating: 11_000_000 - 180_000, count: tiles), presentedUS: 11_000_000)
+    present(&m, captureTimestampsUS: others + [UInt64](repeating: stamp, count: tiles), presentedUS: 11_000_000)
 }
 
 /// A 10 ms packet stream on an ideal clock (floor 20 ms) from 5 s to `until`, with `pictures` (when shown, and how
@@ -48,7 +48,7 @@ private struct Played {
 private func play(pictures: [(at: Double, raw: Double)], until end: Double) -> Played {
     var m = AudioPlayout()
     _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-    m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+    m.latency(output: 0, io: 0.005, refresh: 1.0 / 60)
     _ = m.played(sample: 0, at: 5.0, now: 5.0)
     var r = Played()
     var seq: UInt32 = 0
@@ -76,12 +76,16 @@ private func play(pictures: [(at: Double, raw: Double)], until end: Double) -> P
     return r
 }
 
-@Suite("Playout: a still screen's picture lag (review F-A)")
+@Suite("Playout: a still screen's picture lag")
 struct AudioReviewStillScreenTests {
-    @Test("F-A static: after one slow repaint and a still screen, the delay stays at the need (57 ms)")
+    @Test("After one slow repaint and a still screen, the delay stays at the need (57 ms)")
     func stillAfterSlowRepaint() {
         var m = homeModel()
-        astraFive(&m)
+        slowRepaint(&m)
+        var once = homeModel()
+        slowRepaint(&once, tiles: 1)
+        #expect(m.delay(now: 11, lag: m.pictureLag(now: 11)) == once.delay(now: 11, lag: once.pictureLag(now: 11)),
+                "240 tiles are one picture")
         for now in [11.0, 12.0, 12.9, 12.99, 13.5, 20.0, 70.0, 600.0] {
             let lag = m.pictureLag(now: now)
             let d = m.delay(now: now, lag: lag)
@@ -90,10 +94,26 @@ struct AudioReviewStillScreenTests {
         }
     }
 
-    @Test("F-A minimal: the window drained to the slow repaint alone (takeSecond at 12.99) leaves the lag where it was")
+    @Test("A picture's stamp: the newest of its tiles, none for no stamp")
+    func pictureStamp() {
+        let f = AudioPlayout.presentedFrame(captureTimestampsUS: [10_900_000, 10_970_000, 0, 10_950_000],
+                                            presentedUS: 11_000_000)
+        #expect(f.map { abs($0.stamp - 10.970) < 1e-12 && abs($0.arrival - 11.0) < 1e-12 } == true,
+                "the newest capture (a late repair tile in the same flip adds nothing)")
+        #expect(AudioPlayout.presentedFrame(captureTimestampsUS: [], presentedUS: 11_000_000) == nil, "no tiles: no frame")
+        #expect(AudioPlayout.presentedFrame(captureTimestampsUS: [0, 0], presentedUS: 11_000_000) == nil, "no stamps: no frame")
+
+        // A flip of mixed captures is one frame at the newest: the window holds one more frame, at 30 ms.
+        var m = homeModel()
+        slowRepaint(&m, tiles: 200, stamp: 10_600_000, others: [10_970_000])
+        let lag = m.pictureLag(now: 11.0) ?? .nan
+        #expect(abs(lag - (0.030 - 0.020 + 0.5 / 60)) < 1e-9, "late tiles in the flip leave the lag alone (\(ms(lag)))")
+    }
+
+    @Test("The window drained to the slow repaint alone (takeSecond at 12.99) leaves the lag where it was")
     func drainedToTheSlowOne() {
         var m = homeModel()
-        astraFive(&m, tiles: 1)
+        slowRepaint(&m, tiles: 1)
         _ = m.takeSecond(now: 12.99)      // AudioOutput.closeSecond; each packet's place() expires the same way
         let later = m.delay(now: 13.5, lag: m.pictureLag(now: 13.5))
         #expect(abs(later - 0.057) < 1e-9, "the delay 2.5 s after the one slow repaint: \(ms(later))")
@@ -101,11 +121,11 @@ struct AudioReviewStillScreenTests {
         #expect(abs(m.delay(now: 60, lag: m.pictureLag(now: 60)) - 0.057) < 1e-9)
     }
 
-    @Test("F-A start: a session that opens on a still screen with one slow first picture has no guard from it")
+    @Test("A session that opens on a still screen with one slow first picture has no guard from it")
     func slowFirstPicture() {
         var m = AudioPlayout()
         _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-        m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        m.latency(output: 0, io: 0.005, refresh: 1.0 / 60)
         m.frame(stamp: 9.750, arrival: 10.0)   // the first paint: 250 ms after its capture
         _ = m.packet(epoch: 1, seq: 0, stamp: 10.48, segmentStart: true, now: 10.5)
         for now in [10.5, 11.0, 13.0, 60.0] {
@@ -128,7 +148,7 @@ struct AudioReviewStillScreenTests {
         #expect(abs(lag - (0.300 - 0.020 + 0.5 / 60)) < 1e-9, "the first window it trusts is taken at once: \(ms(lag))")
     }
 
-    @Test("F-A played: one slow repaint, a still screen for 20 s, pictures again: no jump, nothing dropped")
+    @Test("Played: one slow repaint, a still screen for 20 s, pictures again: no jump, nothing dropped")
     func playedThrough() {
         var pictures: [(at: Double, raw: Double)] = []
         for k in 0..<60 { pictures.append((10.0 + Double(k) * 0.016667, 0.030)) }
@@ -142,7 +162,7 @@ struct AudioReviewStillScreenTests {
         #expect(delays == [37_000], "the delay stays at the need: \(delays.sorted())")
     }
 
-    @Test("F-A wake: the first picture after a still screen is a slow one: no jump, nothing dropped", arguments: [0.180, 0.100, 0.080])
+    @Test("The first picture after a still screen is a slow one: no jump, nothing dropped", arguments: [0.180, 0.100, 0.080])
     func wakeWithSlowPicture(slow: Double) {
         var pictures: [(at: Double, raw: Double)] = []
         for k in 0..<60 { pictures.append((10.0 + Double(k) * 0.016667, 0.030)) }
@@ -155,7 +175,7 @@ struct AudioReviewStillScreenTests {
     @Test("A still screen's few late pictures move the lag at most 20 ms a second, no further than the window lasts; a full window sets it at once")
     func sparseWindowSlews() {
         var m = homeModel()
-        astraFive(&m, tiles: 1)
+        slowRepaint(&m, tiles: 1)
         let ordinary = 0.030 - 0.020 + 0.5 / 60
         // Still until 31.0, then five pictures 180 ms late (a menu's first repaints) and still again.
         for k in 0..<5 { let a = 31.0 + Double(k) * 0.1; m.frame(stamp: a - 0.180, arrival: a) }
@@ -182,7 +202,7 @@ struct AudioReviewStillScreenTests {
     }
 }
 
-@Suite("Playout: pictures whose stamps are off from the sound's (review F-C)")
+@Suite("Playout: pictures whose stamps are off from the sound's")
 struct AudioReviewBoundsTests {
     @Test("The lag is held within 0–600 ms: pictures stamped an hour early or an hour late")
     func bounds() {
@@ -200,7 +220,7 @@ struct AudioReviewBoundsTests {
     func playedAnHourOff() {
         var m = AudioPlayout()
         _ = m.format(epoch: 1, framesPerPacket: 480, primingFrames: 240, cookie: Data())
-        m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+        m.latency(output: 0, io: 0.005, refresh: 1.0 / 60)
         _ = m.played(sample: 0, at: 5.0, now: 5.0)
         var furthest = 0.0, scheduled = 0
         var nextPicture = 5.0
@@ -232,7 +252,7 @@ struct AudioReviewBoundsTests {
         for _ in 0..<100 {
             var m = AudioPlayout()
             _ = m.format(epoch: 1, framesPerPacket: g.next() % 2 == 0 ? 480 : 512, primingFrames: 240, cookie: Data())
-            m.latency(output: 0, io: 0.005, refresh: 1.0 / 60, streamFPS: 60)
+            m.latency(output: 0, io: 0.005, refresh: 1.0 / 60)
             var now = base
             _ = m.played(sample: 0, at: now, now: now)
             var seq = UInt32(truncatingIfNeeded: g.next())
@@ -261,12 +281,12 @@ struct AudioReviewBoundsTests {
 
 @Suite("Output: a start the system refused")
 struct AudioReviewActivationTests {
-    @Test("The rule: macOS tries again after 1 s, doubling to 30 s; an event or a start clears it; iOS waits for its events")
+    @Test("The rule: tried again after 1 s, doubling to 30 s; an event or a start clears it; an interruption waits for its events")
     func rule() {
         var a = OutputActivation()
         var retried = a.retry(at: 0)
         #expect(!a.blocked && a.retryAt == nil && !retried)
-        a.refused(at: 100, retries: true)
+        a.refused(at: 100)
         #expect(a.blocked && a.retryAt == 101)
         retried = a.retry(at: 100.99)
         #expect(!retried && a.blocked)
@@ -275,26 +295,23 @@ struct AudioReviewActivationTests {
         var waits: [Double] = []
         var now = 200.0
         for _ in 0..<7 {
-            a.refused(at: now, retries: true)
+            a.refused(at: now)
             waits.append((a.retryAt ?? now) - now)
             now += 100
             retried = a.retry(at: now)
             #expect(retried)
         }
         #expect(waits == [2, 4, 8, 16, 30, 30, 30], "refused again and again: \(waits)")
-        a.refused(at: now, retries: true)
+        a.refused(at: now)
         a.clear()                                       // the default output device changed, a session, unmuting
         retried = a.retry(at: now + 1000)
         #expect(!a.blocked && a.retryAt == nil && !retried)
         a.started()
-        a.refused(at: 0, retries: true)
+        a.refused(at: 0)
         #expect(a.retryAt == 1, "a start that worked puts the wait back to 1 s")
-        a.refused(at: 0, retries: false)                // iOS: the session refused
-        retried = a.retry(at: 1e9)
-        #expect(a.blocked && a.retryAt == nil && !retried, "iOS: only its events clear it")
-        a.clear()
         a.interrupted()
-        #expect(a.blocked && a.retryAt == nil)
+        retried = a.retry(at: 1e9)
+        #expect(a.blocked && a.retryAt == nil && !retried, "an interruption: only an event clears it")
     }
 
     #if os(macOS)
@@ -308,15 +325,15 @@ struct AudioReviewActivationTests {
             encoder = try AudioEncoder(framesPerPacket: 480)
             output.setForTesting(sink: .manual, refuseStarts: refusals)
             output.sessionStarted(away: false)
-            output.format(AudioFormatMessage(epoch: 1, framesPerPacket: 480, primingFrames: UInt16(encoder.priming),
-                                             source: .test, cookie: encoder.cookie, label: "test"))
+            output.receive(.format(AudioFormatMessage(epoch: 1, framesPerPacket: 480, primingFrames: UInt16(encoder.priming),
+                                                      source: .test, cookie: encoder.cookie, label: "test")))
         }
 
         func packet() throws {
             let data = try #require(encoder.encode([Float](repeating: 0, count: 960)))
             let now = UInt64(ViewerClock.now() * 1_000_000)
-            output.packets(AudioPacketsMessage(epoch: 1, seq: seq, segmentStart: seq == 0, captureUS: now - 20_000, packets: [data]),
-                           arrivalUS: now)
+            output.receive(.packets(AudioPacketsMessage(epoch: 1, seq: seq, segmentStart: seq == 0, captureUS: now - 20_000,
+                                                        packets: [data])), arrivalUS: now)
             seq += 1
             _ = output.activationForTesting      // waits for the queue
         }

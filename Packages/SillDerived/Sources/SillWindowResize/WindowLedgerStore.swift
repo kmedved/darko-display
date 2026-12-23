@@ -2,19 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The persistent half of per-window Aa's restore ledger: every window the Host is about to move is
-// written here before the first Accessibility write, so a crash, SIGKILL or power loss can be undone
-// at the next launch (`recoverAtLaunch`). Sill keeps its ledger in memory on purpose ("a frame applied
-// at the next launch, perhaps days later, would be worse than none"); this file answers that by acting
+// written here before the first Accessibility write, so a crash or SIGKILL can be undone at the next launch
+// (`recoverAtLaunch`). A frame applied days later would be worse than none, so recovery acts
 // on an entry only when it is provably stranded and untouched: the same boot, the same process (pid
 // and start time), the window still listed and matched to exactly one Accessibility window, less than
-// seven days old, and Sill's own "untouched since" rule (WindowRestore.decide). Window titles are never
-// stored, only a hash.
+// seven days old, and WindowRestore's "untouched since" rule. Window titles are never stored, only a hash.
 //
 // One Host owns the file at a time: an exclusive advisory lock (`flock` on `window-ledger.json.lock`), taken at
 // launch recovery or the first write and held for the process's life (the kernel lets go of it when the process
 // ends, a crash included). A second Host (a second copy, `open -n`, a debug build) never "recovers" the windows a
-// live Host holds, and moves none of its own (its writes fail, so `begin` says no). Each write is flushed to the
-// disk itself (`F_FULLFSYNC`), the directory too, before it counts.
+// live Host holds, and moves none of its own (its writes fail, so `begin` says no).
 
 #if os(macOS)
 public import CoreGraphics
@@ -161,7 +158,7 @@ public struct WindowLedgerRecovery: Equatable, Sendable {
     }
 }
 
-/// The rules recovery adds to Sill's `decide`. Pure.
+/// The rules recovery adds to `WindowRestore.decide`. Pure.
 public enum WindowLedgerRecoveryRule {
     /// The record as a crash left it: a size the Host was about to ask (`pendingAsked`) counts as its
     /// own when the window has it.
@@ -191,7 +188,7 @@ public enum WindowLedgerRecoveryRule {
 
 /// The ledger file and its write-ahead protocol: `begin` (before any Accessibility write), `willAsk`
 /// (before a re-fit's write), `fitted` (after the write, with what the app took), `remove` (once the
-/// restore went through). Every change is written at once, atomically, mode 0600, and flushed to the disk;
+/// restore went through). Every change is written at once, atomically, mode 0600;
 /// a write that fails (or a ledger another live Host holds) answers false, and the caller moves nothing.
 @MainActor
 public final class WindowLedgerStore {
@@ -235,7 +232,6 @@ public final class WindowLedgerStore {
     }
 
     public func entry(_ id: CGWindowID) -> WindowLedgerEntry? { entries[id] }
-    public var isEmpty: Bool { entries.isEmpty }
 
     /// Reads the file again (the init does). A file this build cannot read is set aside as empty.
     public func load() {
@@ -323,7 +319,7 @@ public final class WindowLedgerStore {
     // MARK: Recovery
 
     /// First thing at launch, before any window is shared: the ledger's lock taken (held from now on),
-    /// then every entry checked against the safety gates and put back as Sill's rules say, or discarded.
+    /// then every entry checked against the safety gates and put back as WindowRestore's rules say, or discarded.
     /// Returns what became of each, in window ID order. Nothing when another live Host holds the lock:
     /// those windows are its own, still sized for its Viewer.
     public func recoverAtLaunch<S: WindowAaSystem>(on system: S) -> [WindowLedgerRecovery] {
@@ -362,13 +358,12 @@ public final class WindowLedgerStore {
         guard let w = system.matchWindow(windowID: entry.windowID, pid: entry.pid, frame: listed.bounds, titleHash: entry.titleHash) else {
             return .discarded(.ambiguous)
         }
-        var a = system
-        let current = a.frame(w) ?? listed.bounds
-        let fullScreen = a.isFullScreen(w)
+        let current = system.frame(w) ?? listed.bounds
+        let fullScreen = system.isFullScreen(w)
         let r = WindowLedgerRecoveryRule.record(for: entry, current: current)
         var decision = entry.staged
             ? WindowLedgerRecoveryRule.stagedDecision(r, current: current, fullScreen: fullScreen)
-            : WindowRestore.decide(r, current: current, fullScreen: fullScreen, area: a.visibleArea(around: current))
+            : WindowRestore.decide(r, current: current, fullScreen: fullScreen, area: system.visibleArea(around: current))
         // The original's display is gone: the original size, kept on the main display.
         if let uuid = entry.homeDisplayUUID, !system.displayExists(uuid: uuid), let main = system.mainVisibleArea() {
             switch decision {
@@ -384,9 +379,9 @@ public final class WindowLedgerStore {
         case .home: return .home
         case .leave(let why): return .left(why)
         case .restore(let frame, let whole):
-            if a.put(w, at: frame) { return .restored(frame, whole: whole) }
+            if system.put(w, at: frame) { return .restored(frame, whole: whole) }
         case .settle(let frame):
-            if a.put(w, at: frame) { return .settled(frame) }
+            if system.put(w, at: frame) { return .settled(frame) }
         }
         let attempts = entry.attempts + 1
         return attempts >= Self.maxAttempts ? .dropped : .failed(attempts: attempts)
@@ -463,47 +458,19 @@ public final class WindowLedgerStore {
         }
     }
 
-    /// Writes `data` to a new file beside `url` created with mode 0600, flushes it to the disk itself
-    /// (`F_FULLFSYNC`: `fsync` alone leaves it in the drive's cache, which a power loss empties), then
-    /// renames it over `url` and flushes the directory: a reader sees the old ledger or the new one, never
-    /// part of one, and never a moment of wider permissions. The directory is made 0700 when missing.
+    /// Writes `data` to a file beside `url`, mode 0600, then renames it over `url`: a reader sees the old
+    /// ledger or the new one, never part of one. Not flushed to the disk: recovery uses an entry only in the
+    /// boot that wrote it, and the file cache outlives the Host's own crash. The directory is made 0700 when
+    /// missing.
     public nonisolated static func atomicWrite(_ data: Data, to url: URL) throws {
-        let dir = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(getpid()).\(UInt32.random(in: 0...UInt32.max)).tmp")
-        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        var renamed = false
-        defer { if !renamed { unlink(tmp.path) } }
-        do {
-            try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-                guard let base = buffer.baseAddress else { return }
-                var offset = 0
-                while offset < buffer.count {
-                    let n = write(fd, base + offset, buffer.count - offset)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    }
-                    offset += n
-                }
-            }
-            // A file system without F_FULLFSYNC (some network volumes) takes fsync.
-            if fcntl(fd, F_FULLFSYNC) != 0 {
-                guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            }
-        } catch {
-            close(fd)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let tmp = url.appendingPathExtension("tmp")
+        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]),
+              rename(tmp.path, url.path) == 0 else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            unlink(tmp.path)
             throw error
-        }
-        close(fd)
-        guard rename(tmp.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        renamed = true
-        // The rename itself, on disk.
-        let dfd = open(dir.path, O_RDONLY | O_CLOEXEC)
-        if dfd >= 0 {
-            if fcntl(dfd, F_FULLFSYNC) != 0 { _ = fsync(dfd) }
-            close(dfd)
         }
     }
 }

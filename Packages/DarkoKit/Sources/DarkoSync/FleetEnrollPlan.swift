@@ -1,4 +1,4 @@
-// darko-display (MIT). The fleet command line's directory decisions (DEC-05 / DEC-06), pure so they're tested here:
+// darko-display (MIT). The fleet command line's directory decisions, pure so they're tested here:
 // what `Darko Viewer --fleet hosts enroll` would save, or which saved key it would contradict; which saved Mac
 // `hosts remove` means; and an address as typed. The command line computes the plan once to describe it (dry run)
 // and again under the directory's owner lock against the file as it is then, before anything is written.
@@ -26,12 +26,6 @@ public struct FleetEnrollPlan: Equatable, Sendable {
         /// The address (`pinKey`) or the name.
         public var subject: String
         public var oldFingerprint: String
-
-        public init(basis: Basis, subject: String, oldFingerprint: String) {
-            self.basis = basis
-            self.subject = subject
-            self.oldFingerprint = oldFingerprint
-        }
     }
 
     /// What `save` gets.
@@ -127,24 +121,10 @@ public enum FleetHostMatch: Equatable, Sendable {
 }
 
 extension HostAddress {
-    /// `pinKey` with an IPv6 literal (bracketed or not) in its canonical text (RFC 5952, as `inet_ntop` writes it,
-    /// `%scope` kept), as `KnownHosts.canonicalHost` keys a pin: `2001:DB8:0:0::89` and `2001:db8::89` are one
-    /// endpoint, so another spelling never slips past a saved Mac's address. Anything else is `pinKey`.
+    /// `pinKey` with an IPv6 literal in its canonical text, as `KnownHosts.canonicalHost` keys a pin, so another
+    /// spelling never slips past a saved Mac's address.
     public var endpointKey: String {
-        var host = Substring(host.trimmingCharacters(in: .whitespaces).lowercased())
-        if host.hasPrefix("["), host.hasSuffix("]") { host = host.dropFirst().dropLast() }
-        guard host.contains(":") else { return pinKey }
-        var address = host
-        var scope: Substring = ""
-        if let percent = host.firstIndex(of: "%") {
-            address = host[..<percent]
-            scope = host[percent...]
-        }
-        var v6 = in6_addr()
-        guard inet_pton(AF_INET6, String(address), &v6) == 1 else { return pinKey }
-        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        guard inet_ntop(AF_INET6, &v6, &text, socklen_t(text.count)) != nil else { return pinKey }
-        return text.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } + scope + ":\(port)"
+        TypedHostMatch.canonicalIPv6(TypedHostMatch.hostKey(host)).map { "\($0):\(port)" } ?? pinKey
     }
 
     /// An address as typed on the command line: `host`, `host:port`, `[v6]:port` or a bare IPv6 literal; the port

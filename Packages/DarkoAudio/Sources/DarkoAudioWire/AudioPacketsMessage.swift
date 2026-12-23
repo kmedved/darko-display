@@ -2,17 +2,11 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/StreamProtocol/Audio.swift
 // (`AudioPackets`). Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see
-// LICENSE and NOTICE). Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Little-endian (blueprint §3) instead of big-endian, with no type byte in the body (the TLV framing
-//   carries it).
-// - A `captureUS u64` field on the Host's mach µs clock (the clock of Glass Act's FRAME captureUS)
-//   replaces Sill's StreamMessage wall-clock header stamp.
-// - `epoch` is UInt16; count is 1...32 (was 1...255); an empty packet is malformed; the body is capped
-//   at `AudioStreamMessage.maxBodyLength`. Encoding throws instead of silently truncating.
+// LICENSE and NOTICE). Modified by darko-display contributors. Modifications Copyright 2026
+// darko-display contributors, under the same license.
 
 public import Foundation
+import DarkoCore
 
 /// Host → Viewer: one or more codec packets of one epoch, back to back.
 ///
@@ -50,11 +44,6 @@ public struct AudioPacketsMessage: Hashable, Sendable {
         self.packets = packets
     }
 
-    /// The Host time, in seconds, of packet `index`'s first decoded sample.
-    public func captureSeconds(ofPacket index: Int, framesPerPacket: Int, sampleRate: Double = 48_000) -> Double {
-        Double(captureUS) / 1_000_000 + Double(index * framesPerPacket) / sampleRate
-    }
-
     // MARK: Encoding
 
     public func encodedBody() throws(AudioWireError) -> Data {
@@ -65,41 +54,33 @@ public struct AudioPacketsMessage: Hashable, Sendable {
             guard p.count <= Self.maxPacketLength else { throw .packetTooLong(index: i, length: p.count) }
             total += 2 + p.count
         }
-        guard total <= Int(AudioStreamMessage.maxBodyLength) else { throw .bodyTooLong(total) }
-        var w = WireWriter(reserving: total)
-        w.u16(epoch)
-        w.u32(seq)
-        w.u8(segmentStart ? Self.segmentStartFlag : 0)
-        w.u64(captureUS)
-        w.u8(UInt8(packets.count))
+        guard total <= DarkoStream.maxBodyLength else { throw .bodyTooLong(total) }
+        var w = DarkoByteWriter()
+        w(epoch, seq, segmentStart ? Self.segmentStartFlag : 0, captureUS, UInt8(packets.count))
         for p in packets {
-            w.u16(UInt16(p.count))
-            w.append(p)
+            w(UInt16(p.count))
+            w.bytes(p)
         }
         return Data(w.bytes)
     }
 
     // MARK: Decoding
 
-    /// The message, or nil for a body over `AudioStreamMessage.maxBodyLength`, a header cut short, a
+    /// The message, or nil for a body over `DarkoStream.maxBodyLength`, a header cut short, a
     /// count outside 1...32, an empty packet, a length past the end, or bytes left over. Never traps.
-    public static func parse(body: UnsafeRawBufferPointer) -> AudioPacketsMessage? {
-        guard body.count <= Int(AudioStreamMessage.maxBodyLength) else { return nil }
-        var r = WireReader(body)
-        guard let epoch = r.u16(), let seq = r.u32(), let flags = r.u8(), let captureUS = r.u64(),
-              let count = r.u8(), (1...maxCount).contains(Int(count)) else { return nil }
+    public static func parse(body: Data) -> AudioPacketsMessage? {
+        guard body.count <= DarkoStream.maxBodyLength else { return nil }
+        var r = DarkoByteReader([UInt8](body)[...])
+        guard let epoch: UInt16 = try? r(), let seq: UInt32 = try? r(), let flags: UInt8 = try? r(),
+              let captureUS: UInt64 = try? r(), let count = try? r(in: 1 ... UInt8(maxCount)) else { return nil }
         var packets: [Data] = []
         packets.reserveCapacity(Int(count))
         for _ in 0..<count {
-            guard let length = r.u16(), length > 0, let bytes = r.bytes(Int(length)) else { return nil }
+            guard let length: UInt16 = try? r(in: 1 ... .max), let bytes = try? r.take(Int(length)) else { return nil }
             packets.append(Data(bytes))
         }
-        guard r.remaining == 0 else { return nil }   // the layout is fixed: a change is a new type
+        guard r.isAtEnd else { return nil }   // the layout is fixed: a change is a new type
         return AudioPacketsMessage(epoch: epoch, seq: seq, segmentStart: flags & segmentStartFlag != 0,
                                    captureUS: captureUS, packets: packets)
-    }
-
-    public static func parse(body: Data) -> AudioPacketsMessage? {
-        body.withUnsafeBytes { parse(body: $0) }
     }
 }

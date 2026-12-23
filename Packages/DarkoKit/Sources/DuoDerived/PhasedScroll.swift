@@ -1,7 +1,7 @@
-// darko-display (MIT). INPUT kind 8 for the picture's touch and the trackpad deck (Wave 13B): a touch scroll goes to
-// the Mac as a trackpad's gesture, its fingers' phases and its glide's momentum on every event, so the Mac's apps
-// scroll elastically and tell a flick from a drag. DuoDerived doesn't import GlassActWire (InputGate.swift), so the
-// types here mirror Glass Act's `WireScrollPhase`, `WireMomentumPhase` and `PhasedScroll`
+// darko-display (MIT). INPUT kind 8 for the picture's touch and the trackpad deck: a touch scroll goes to the Mac as a
+// trackpad's gesture, its fingers' phases and its glide's momentum on every event, so the Mac's apps scroll elastically
+// and tell a flick from a drag. DuoDerived doesn't import GlassActWire (InputGate.swift), so the types here mirror
+// Glass Act's `WireScrollPhase`, `WireMomentumPhase` and `PhasedScroll`
 // (vendor/glassact/Sources/GlassActWire/ScrollPhases.swift) bit for bit; DarkoDisplayTests checks them against it.
 import CoreGraphics
 import Foundation
@@ -42,16 +42,6 @@ public struct PhasedScroll: Equatable, Sendable {
         self.dy = dy
         self.phase = phase
         self.momentum = momentum
-    }
-
-    /// From a kind-8 INPUT's `a` and `b` (as `InputSink` carries them); unknown phases read as `none`.
-    public init(a: Int, b: Int) {
-        let ua = UInt32(truncatingIfNeeded: a)
-        let ub = UInt32(truncatingIfNeeded: b)
-        dx = Int16(bitPattern: UInt16(truncatingIfNeeded: ua))
-        dy = Int16(bitPattern: UInt16(truncatingIfNeeded: ua >> 16))
-        phase = ScrollPhase(rawValue: UInt8(truncatingIfNeeded: ub)) ?? .none
-        momentum = MomentumPhase(rawValue: UInt8(truncatingIfNeeded: ub >> 8)) ?? .none
     }
 
     /// INPUT's `a`: Glass Act's `Int32`, widened with its sign.
@@ -124,6 +114,69 @@ struct ScrollOutput {
     /// fingers' cancelled, then the glide ended.
     mutating func close() -> [PhasedScroll] {
         [end(momentum: false, cancelled: true), end(momentum: true, cancelled: false)].compactMap { $0 }
+    }
+}
+
+/// The scrolling half of the picture's touch and of the trackpad deck. Scroll amounts are Mac points, unscaled (kinds 7
+/// and 8), the content following the fingers.
+@MainActor
+public class ScrollSender {
+    public let sink: any InputSink
+    /// Scrolls go out with their gesture's phases (kind 8): the session's Host takes them (Glass Act's
+    /// `ViewerController.sendsScrollPhases`). Otherwise kind 7, and a gesture's ends send nothing.
+    public var sendsScrollPhases = false
+    private var scrollOut = ScrollOutput()
+
+    init(sink: any InputSink) { self.sink = sink }
+
+    /// Where the Mac scrolls, canvas pixels.
+    var scrollPoint: (Int, Int) { (0, 0) }
+    /// Mac points per unit the view scrolls in.
+    var scrollScale: CGFloat { 1 }
+
+    /// The fingers moved. With phases, the gesture opens with its first whole point (`began`) and carries `changed`
+    /// after.
+    public func scroll(dx: CGFloat, dy: CGFloat) { scrollBy(dx: dx, dy: dy, momentum: false) }
+
+    /// The fingers lifted: with phases, the gesture's end (`ended`, no delta). Fractions left go.
+    public func endScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: false)) }
+
+    /// The system took the touches: with phases, the gesture's `cancelled`.
+    public func cancelScroll() { sendScroll(scrollOut.end(momentum: false, cancelled: true)) }
+
+    /// One frame of the glide after a flick: with phases, the momentum's (`began` on the first, `changed` after);
+    /// without, a scroll like the fingers'.
+    public func glide(dx: CGFloat, dy: CGFloat) { scrollBy(dx: dx, dy: dy, momentum: true) }
+
+    /// The glide slowed to a stop: with phases, the momentum's `ended`.
+    public func endGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: false)) }
+
+    /// The glide was cut short (a touch, the Scroll button's release, a release of everything): with phases, the
+    /// momentum's `cancelled`.
+    public func cancelGlide() { sendScroll(scrollOut.end(momentum: true, cancelled: true)) }
+
+    public func resetScroll() { scrollOut.resetRemainder() }
+
+    /// Whatever scroll gesture is open ends (the fingers' cancelled, the glide ended), as the Host ends one.
+    func closeScroll() { for scroll in scrollOut.close() { sendScroll(scroll) } }
+
+    private func scrollBy(dx: CGFloat, dy: CGFloat, momentum: Bool) {
+        let k = scrollScale
+        for out in scrollOut.move(dx: dx * k, dy: dy * k, momentum: momentum, phased: sendsScrollPhases) {
+            switch out {
+            case let .points(sx, sy):
+                let p = scrollPoint
+                sink.sendInput(kind: InputKind.scrollPoints, x: p.0, y: p.1, a: sx, b: sy)
+            case let .phased(scroll):
+                sendScroll(scroll)
+            }
+        }
+    }
+
+    private func sendScroll(_ scroll: PhasedScroll?) {
+        guard let scroll else { return }
+        let p = scrollPoint
+        sink.sendInput(kind: PhasedScroll.kind, x: p.0, y: p.1, a: scroll.a, b: scroll.b)
     }
 }
 

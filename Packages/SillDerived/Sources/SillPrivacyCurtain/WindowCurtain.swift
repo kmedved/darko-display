@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyCurtain.swift at 16a7d44 (WindowCurtain and CurtainView, lines 20–185). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); public and main-actor; raising is two steps, `prepare` (windows ordered in at alpha 0, so the capture lists them and their CGWindowIDs can be excluded; a window added while the others show waits at alpha 0 too) and `show` (full black, or CurtainPolicy.debugAlpha in a DEBUG build), with `drop` for the screens that went, so nothing shows before the exclusion is confirmed; a DEBUG build being traced by a debugger (sysctl P_TRACED) prepares nothing (CurtainDebug); `liftNow` is the synchronous lift a quit or a signal handler calls first; `perform` carries out CurtainPolicy's window, pointer and hint actions; the pointer hider is injected; the hint's words are CurtainPolicy.Words; the `.left` hint and the previews are left out.
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/PrivacyCurtain.swift (WindowCurtain and CurtainView) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -11,7 +11,7 @@ import Darwin
 /// Control and Show Desktop leave them in place), out of the window cycle and the Window menu, never
 /// hidden with the Host (Hide Others in another app leaves them up), ordered in without activating the
 /// Host and without animation, at `CurtainPolicy.windowLevel`: above everything but the lock screen, so a
-/// lock shows over them. They go with the process when the Host ends (Sill's G0: 14 and 16 ms).
+/// lock shows over them. They go with the process when the Host ends (measured: 14 and 16 ms).
 ///
 /// Nothing here touches gamma or calls `CGDisplayRestoreColorSyncSettings()`.
 @MainActor
@@ -24,36 +24,27 @@ public final class WindowCurtain {
     private var fading: Task<Void, Never>?
     /// The pointer over the black.
     public let pointer: PointerHider
-    /// While shown: the Mac's wake, at which the pointer's hide is made again.
-    private var wakeObservers: [any NSObjectProtocol] = []
 
-    public init(pointer: PointerHider = PointerHider()) {
+    public init(pointer: PointerHider) {
         self.pointer = pointer
     }
 
-    /// The screens with a window now.
-    public var screens: [UInt32] { Array(windows.keys).sorted() }
     /// Every curtain window's CGWindowID, for the capture's exclusion.
     public var windowIDs: [UInt32] { windows.values.map { UInt32(truncatingIfNeeded: $0.windowNumber) } }
-    /// The black shows.
-    public var isShowing: Bool { shown }
 
-    /// Carries out one of CurtainPolicy's actions that is the curtain's own (`prepare`, `show`, `drop`,
-    /// `lift`, `pointer`, `renewPointer`, `hint`). False for the glue's (`requestExclusion`, `lock`,
-    /// `state`, `line`).
-    @discardableResult
-    public func perform(_ action: CurtainPolicy.Action) -> Bool {
+    /// Carries out one of CurtainPolicy's actions; the glue's own (`requestExclusion`, `lock`, `state`,
+    /// `line`) do nothing here.
+    public func perform(_ action: CurtainPolicy.Action) {
         switch action {
         case .prepare(let screens): prepare(screens)
         case .show: show()
         case .drop(let screens): drop(screens)
         case .lift: liftNow()
-        case .pointer(let hidden): setPointer(hidden: hidden)
+        case .pointer(let hidden): if hidden, shown { pointer.hide() } else { pointer.show() }
         case .renewPointer: if shown { pointer.renew() }
         case .hint(let hint, let seconds): self.hint(hint, for: seconds)
-        case .requestExclusion, .lock, .state, .line: return false
+        case .requestExclusion, .lock, .state, .line: break
         }
-        return true
     }
 
     /// New windows on `screens` (those without one), ordered in at alpha 0: on screen, so the capture
@@ -64,7 +55,7 @@ public final class WindowCurtain {
     /// black. A window at full black before that could be captured, a black picture on the Viewer (and a
     /// virtual display is the very screen the Viewer sees); the price is that screen uncovered here for
     /// the exclusion's round trip. CurtainPolicy neither counts it nor reports the virtual display meanwhile.
-    public func prepare(_ screens: [UInt32]) {
+    private func prepare(_ screens: [UInt32]) {
         if CurtainDebug.refusesCurtain { return }
         for id in screens where windows[id] == nil {
             let window = Self.makeWindow(on: id)
@@ -81,25 +72,17 @@ public final class WindowCurtain {
     }
 
     /// Every window to full black (a DEBUG build: `CurtainPolicy.debugAlpha`), now that the exclusion holds.
-    public func show() {
+    private func show() {
         guard !windows.isEmpty else { return }
         shown = true
         for window in windows.values {
             window.alphaValue = CurtainDebug.shownAlpha
             window.orderFrontRegardless()
         }
-        if wakeObservers.isEmpty {
-            let center = NSWorkspace.shared.notificationCenter
-            wakeObservers = [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification].map { name in
-                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.pointer.reassert() }
-                }
-            }
-        }
     }
 
     /// The windows of screens that went, ordered out (after the new ones show).
-    public func drop(_ screens: [UInt32]) {
+    private func drop(_ screens: [UInt32]) {
         for id in screens {
             windows.removeValue(forKey: id)?.orderOut(nil)
         }
@@ -111,8 +94,6 @@ public final class WindowCurtain {
     public func liftNow() {
         shown = false
         pointer.show()
-        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        wakeObservers = []
         fading?.cancel()
         fading = nil
         hintUntil = nil
@@ -120,13 +101,8 @@ public final class WindowCurtain {
         windows = [:]
     }
 
-    /// The pointer hidden (only while shown) or shown.
-    public func setPointer(hidden: Bool) {
-        if hidden, shown { pointer.hide() } else { pointer.show() }
-    }
-
     /// The hint's two lines on every window for `seconds`, then a fade.
-    public func hint(_ hint: CurtainPolicy.Hint, for seconds: Double) {
+    private func hint(_ hint: CurtainPolicy.Hint, for seconds: Double) {
         guard !windows.isEmpty else { return }
         self.hint = hint
         hintUntil = Date().addingTimeInterval(seconds)
@@ -145,7 +121,7 @@ public final class WindowCurtain {
         let window = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
-        window.isOpaque = CurtainPolicy.windowOpaque
+        window.isOpaque = true
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.level = NSWindow.Level(rawValue: CurtainPolicy.windowLevel)
@@ -162,7 +138,7 @@ public final class WindowCurtain {
     /// A display's frame in AppKit's coordinates (origin at the main display's bottom left, y up) from
     /// CoreGraphics' bounds (origin at its top left, y down), which are current as soon as the
     /// reconfiguration callback runs, before AppKit's list of screens follows.
-    public static func frame(of display: UInt32) -> NSRect {
+    private static func frame(of display: UInt32) -> NSRect {
         let bounds = CGDisplayBounds(display)
         let main = CGDisplayBounds(CGMainDisplayID())
         return NSRect(x: bounds.minX, y: main.height - bounds.maxY, width: bounds.width, height: bounds.height)
@@ -172,10 +148,10 @@ public final class WindowCurtain {
 /// What each black window shows: black, and while the hint shows its two lines in the middle (15 pt,
 /// 35 % white, CurtainPolicy.Words), faded out after its time.
 @MainActor
-public final class CurtainView: NSView {
+private final class CurtainView: NSView {
     private let label = NSTextField(wrappingLabelWithString: "")
 
-    public override init(frame: NSRect) {
+    override init(frame: NSRect) {
         super.init(frame: frame)
         label.font = .systemFont(ofSize: 15)
         label.textColor = NSColor(white: 1, alpha: 0.35)
@@ -188,16 +164,16 @@ public final class CurtainView: NSView {
         addSubview(label)
     }
 
-    public required init?(coder: NSCoder) { nil }
+    required init?(coder: NSCoder) { nil }
 
-    public override var isOpaque: Bool { true }
+    override var isOpaque: Bool { true }
 
-    public override func draw(_ dirtyRect: NSRect) {
+    override func draw(_ dirtyRect: NSRect) {
         NSColor.black.setFill()
         dirtyRect.fill()
     }
 
-    public override func layout() {
+    override func layout() {
         super.layout()
         let width = max(0, min(640, bounds.width - 40))
         let height = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000)).height ?? 40
@@ -205,14 +181,14 @@ public final class CurtainView: NSView {
     }
 
     /// The hint's two lines, now.
-    public func showHint(_ hint: CurtainPolicy.Hint) {
-        label.stringValue = CurtainPolicy.Words.hintFirst(hint) + "\n" + CurtainPolicy.Words.hintSecond(hint)
+    func showHint(_ hint: CurtainPolicy.Hint) {
+        label.stringValue = CurtainPolicy.Words.hint(hint)
         label.alphaValue = 1
         needsLayout = true
     }
 
     /// The hint fades out.
-    public func fadeHint() {
+    func fadeHint() {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.6
             self.label.animator().alphaValue = 0
@@ -239,7 +215,7 @@ public enum CurtainDebug {
     public static var refusesCurtain: Bool { isDebugBuild && isTraced() }
 
     /// Whether a debugger traces this process (sysctl's P_TRACED).
-    public static func isTraced() -> Bool {
+    private static func isTraced() -> Bool {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]

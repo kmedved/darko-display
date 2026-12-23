@@ -1,37 +1,25 @@
-// Darko Host: what the running Host does for the fleet command line (DEC-05 / DEC-06; HostFleetCLI.swift).
+// Darko Host: the running Host's half of the fleet command line (HostFleetCLI.swift).
 //
-// - `HostApprovalsWatcher`: `Darko Host --fleet approvals add|revoke` edits `approved_viewers` (under its
-//   `FileStoreLock`) and then raises `approvals.rev`. The running Host watches its data folder for that (a vnode
-//   source, and a 500 ms look in case an event is missed; `approved_viewers` changing without a new revision counts
-//   too), takes the file's list (`reconcileExternalApprovalsChange`: a revoked viewer's session or handshake ends; a
-//   file it can't read confirms nothing and is tried again), waits for the relay to ack the new allowlist (its
-//   Worker ends the revoked viewer's relay sessions and TURN credentials before it acks), and writes
-//   `approvals.applied`, which the command line waits for. Once at launch too, so a change made while the Host was
-//   quit is confirmed.
-// - `HostStatusWriter`: `host-status.json`, what `--fleet status` and `diag` report about the running Host (its PID
-//   proves it's running), at launch, on every phase, approval or applied change, and every 5 s; removed at Quit.
+// - `HostApprovalsWatcher` takes approvals changed outside the Host and confirms them in `approvals.applied`, which
+//   the command line waits for.
+// - `host-status.json` is what `--fleet status` and `diag` report about the running Host; its PID proves it's running.
 //
 // Every file is JSON, 0600, replaced whole (`FleetFiles.writeJSON`).
 
 import AppKit
 import ApplicationServices
 import DarkoCore
+import DarkoRelay
 import Foundation
 import GlassActTransport
 
 /// The fleet files in the Host's data folder, and what's in them.
 enum HostFleetFiles {
-    static let revisionName = "approvals.rev"
-    static let appliedName = "approvals.applied"
-    static let statusName = "host-status.json"
-    static let auditName = "fleet-audit.log"
-
     static var folder: URL { AppPaths.dataDirectory }
     static var approvedViewersURL: URL { folder.appending(path: IdentityFiles.approvedViewers) }
-    static var revisionURL: URL { folder.appending(path: revisionName) }
-    static var appliedURL: URL { folder.appending(path: appliedName) }
-    static var statusURL: URL { folder.appending(path: statusName) }
-    static var auditURL: URL { folder.appending(path: auditName) }
+    static var revisionURL: URL { folder.appending(path: "approvals.rev") }
+    static var appliedURL: URL { folder.appending(path: "approvals.applied") }
+    static var statusURL: URL { folder.appending(path: "host-status.json") }
 
     /// `approvals.rev`: raised after every approvals change made outside the Host.
     struct Revision: Codable, Sendable {
@@ -60,7 +48,7 @@ enum HostFleetFiles {
     }
 
     /// `host-status.json`.
-    struct Status: Codable, Sendable {
+    struct Status: FleetStatus {
         struct Relay: Codable, Sendable {
             /// "off", "notSetUp", "unavailable", "connecting" or "online".
             var state: String
@@ -76,11 +64,7 @@ enum HostFleetFiles {
         var relay: Relay
         /// Where the key is kept ("key in the Secure Enclave").
         var identityStorage: String
-        /// The key, abbreviated ("ga1qz8fw3k5… …0d2yhqw4").
-        var keyAbbrev: String
         var lastStatusLine: String
-        /// The last `approvals.rev` the Host applied.
-        var appliedRevision: Int64?
     }
 
     /// The current `approvals.rev` (0 when none).
@@ -98,13 +82,6 @@ enum HostFleetFiles {
         }
     }
 
-    /// The running Host's status: nil when there's none, or its process is gone.
-    static func liveStatus() -> Status? {
-        guard let status = FleetFiles.readJSON(Status.self, from: statusURL), status.pid != getpid(),
-              FleetFiles.isAlive(pid: status.pid) else { return nil }
-        return status
-    }
-
     /// This process's own reading of the two permissions (from SSH, macOS may judge the session rather than the app:
     /// prefer the running Host's own reading in `Status.host`).
     static var screenRecordingGranted: Bool { CGPreflightScreenCaptureAccess() }
@@ -113,21 +90,22 @@ enum HostFleetFiles {
 
 // MARK: - Approvals
 
-/// Takes `approvals.rev` changes into the running Host and confirms each in `approvals.applied`.
+/// Takes changes to `approved_viewers` made outside the running Host and confirms each in `approvals.applied`. At
+/// launch too, for a change made while the Host was quit.
 @MainActor
 final class HostApprovalsWatcher {
     private weak var controller: HostController?
     private let relay: HostRelay
-    private var source: (any DispatchSourceFileSystemObject)?
-    private var timer: Timer?
+    private var folder: FolderWatcher?
     private var applying = false
-    private(set) var appliedRevision: Int64?
-    /// `approved_viewers` as last reconciled (modified, size, inode): an edit whose `approvals.rev` never came (the
-    /// command line died between the two writes) is taken anyway.
+    private var retry: Task<Void, Never>?
+    private var appliedRevision: Int64?
+    /// `approved_viewers` as last reconciled: an edit whose `approvals.rev` never came (the command line died between
+    /// the two writes) is taken anyway.
     private var appliedFileStamp: FileStamp?
     /// The last reload failure said (once, not on every retry).
     private var reloadFailure: String?
-    /// After each `approvals.applied` (the status writer).
+    /// After each `approvals.applied`.
     var onApplied: (() -> Void)?
 
     init(controller: HostController, relay: HostRelay) {
@@ -135,29 +113,16 @@ final class HostApprovalsWatcher {
         self.relay = relay
     }
 
-    /// Main, at launch (after the relay started): reconciles once, then watches.
+    /// Main, at launch, after the relay started: a revocation waits for its ack.
     func start() {
-        let fd = open(HostFleetFiles.folder.path(percentEncoded: false), O_EVTONLY)
-        if fd >= 0 {
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
-                                                                   eventMask: [.write, .rename, .delete, .link],
-                                                                   queue: .main)
-            source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.check() } }
-            source.setCancelHandler { close(fd) }
-            source.resume()
-            self.source = source
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.check() }
-        }
-        check(force: true)
+        folder = FolderWatcher(HostFleetFiles.folder) { [weak self] in self?.check() }
+        check()
     }
 
     func stop() {
-        source?.cancel()
-        source = nil
-        timer?.invalidate()
-        timer = nil
+        folder?.stop()
+        folder = nil
+        retry?.cancel()
     }
 
     /// What identifies one version of `approved_viewers` without reading it (nil fields: no file).
@@ -173,33 +138,39 @@ final class HostApprovalsWatcher {
         }
     }
 
-    private func check(force: Bool = false) {
-        guard !applying else { return } // `apply` looks again when it ends
+    private func check() {
+        guard !applying else { return } // looked at again when it ends
         let revision = HostFleetFiles.currentRevision()
         let stamp = FileStamp.current(HostFleetFiles.approvedViewersURL)
-        guard force || revision != appliedRevision || stamp != appliedFileStamp else { return }
+        guard revision != appliedRevision || stamp != appliedFileStamp else { return }
         applying = true
-        Task { await apply(revision, stamp: stamp) }
+        Task {
+            let applied = await apply(revision, stamp: stamp)
+            applying = false
+            if applied {
+                check()
+            } else {
+                retry?.cancel()
+                retry = Task {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if !Task.isCancelled { check() }
+                }
+            }
+        }
     }
 
-    /// `stamp` is read before the reload, so an edit landing during it differs next time and is taken then.
-    private func apply(_ revision: Int64, stamp: FileStamp) async {
-        var retryLater = false
-        defer {
-            applying = false
-            if !retryLater { check() } // a failed reload waits for the next tick, not a tight loop
-        }
-        guard let controller else { return }
+    /// False when the list couldn't be read: nothing is confirmed. `stamp` is read before the reload, so an edit
+    /// landing during it differs next time and is taken then.
+    private func apply(_ revision: Int64, stamp: FileStamp) async -> Bool {
+        guard let controller else { return false }
         let outcome: (removed: [String], disconnectedSessions: Int)
         do {
             outcome = try controller.reconcileExternalApprovalsChange()
         } catch {
-            // Not applied: no `approvals.applied`, and `appliedRevision` stays, so the timer tries again.
             let message = "fleet: approvals not reloaded (retrying): \(error.localizedDescription)"
             if message != reloadFailure { controller.onStatus(message) }
             reloadFailure = message
-            retryLater = true
-            return
+            return false
         }
         reloadFailure = nil
         appliedFileStamp = stamp
@@ -224,60 +195,16 @@ final class HostApprovalsWatcher {
         }
         appliedRevision = revision
         onApplied?()
+        return true
     }
 }
 
 // MARK: - Status
 
-/// Keeps `host-status.json` current while the Host runs.
-@MainActor
-final class HostStatusWriter {
-    private weak var controller: HostController?
-    private let relay: HostRelay
-    private let session: @MainActor () -> RedactedDiagnostics.Session
-    private let appliedRevision: @MainActor () -> Int64?
-    private var timer: Timer?
-    private var pending = false
-    private var stopped = false
-
-    /// `session`: the Darko session's picture and path, as diagnostics.
-    init(controller: HostController, relay: HostRelay, session: @escaping @MainActor () -> RedactedDiagnostics.Session,
-         appliedRevision: @escaping @MainActor () -> Int64?) {
-        self.controller = controller
-        self.relay = relay
-        self.session = session
-        self.appliedRevision = appliedRevision
-    }
-
-    func start() {
-        write()
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.write() }
-        }
-    }
-
-    /// Something changed: written on the next main turn (once, however many pokes came).
-    func poke() {
-        guard !pending else { return }
-        pending = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                self?.pending = false
-                self?.write()
-            }
-        }
-    }
-
-    /// Quit: the file goes, so nothing reads a Host that isn't there.
-    func stop() {
-        stopped = true
-        timer?.invalidate()
-        timer = nil
-        try? FileManager.default.removeItem(at: HostFleetFiles.statusURL)
-    }
-
-    private func write() {
-        guard !stopped, let controller else { return }
+extension HostFleetFiles.Status {
+    /// The running Host now. `session`: the Darko session's picture and path, as diagnostics.
+    @MainActor
+    init(controller: HostController, relay: HostRelay, session: RedactedDiagnostics.Session) {
         let snapshot = controller.liveSnapshot
         let relayHost = relay.relay
         let target = snapshot.captureTarget
@@ -292,24 +219,18 @@ final class HostStatusWriter {
             relayAllowedCount: relayHost?.allowedViewers.count ?? 0,
             relayLiveSessions: relayHost?.liveSessionCount ?? 0,
             screenRecording: HostFleetFiles.screenRecordingGranted, accessibility: HostFleetFiles.accessibilityGranted)
-        let status = HostFleetFiles.Status(
-            pid: getpid(), updatedAt: Date(),
-            build: RedactedDiagnostics.sanitizedBuild(version: BuildInfo.version, build: BuildInfo.build,
-                                                      commit: BuildInfo.commit),
-            host: host, session: snapshot.inSession ? session() : .idle,
-            relay: .init(state: relay.fleetState, publishedAllowVersion: relayHost?.publishedAllowVersion ?? 0,
-                         ackedAllowVersion: relayHost?.ackedAllowVersion ?? 0),
-            identityStorage: snapshot.identityStorage,
-            keyAbbrev: snapshot.identityFingerprint.isEmpty ? "" : FleetKey.short(snapshot.identityFingerprint),
-            lastStatusLine: snapshot.lastStatusLine, appliedRevision: appliedRevision())
-        try? FleetFiles.writeJSON(status, to: HostFleetFiles.statusURL)
+        self.init(pid: getpid(), updatedAt: Date(), build: BuildInfo.fleetStamp, host: host,
+                  session: snapshot.inSession ? session : .idle,
+                  relay: .init(state: relay.fleetState, publishedAllowVersion: relayHost?.publishedAllowVersion ?? 0,
+                               ackedAllowVersion: relayHost?.ackedAllowVersion ?? 0),
+                  identityStorage: snapshot.identityStorage, lastStatusLine: snapshot.lastStatusLine)
     }
 }
 
 extension HostRelay {
     /// The relay's state in one word, for `host-status.json`.
     var fleetState: String {
-        guard Self.deviceSettingOn else { return "off" }
+        guard RelayDefaults.isOnForDevice() else { return "off" }
         guard let relay else { return problem == nil ? "notSetUp" : "unavailable" }
         return relay.isOnline ? "online" : "connecting"
     }

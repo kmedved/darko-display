@@ -1,33 +1,43 @@
+// Copyright 2026 darko-display contributors. Licensed under the Apache License 2.0.
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 darko-display contributors. Written for darko-display (not derived from Sill's sources):
+//
 // MacMenuModel (the Viewer's side) against a fake MacMenuSource whose answers the test releases.
 //
 // Equal openings join one fetch; a top level of another version settles what waits with "changed"; a
 // reset settles it with "Not connected."; a bar menu built from an older top level asks by its title;
 // presses carry the row's version and app; a stale app refuses on the iPad, the Mac's refusal is told.
 
+import DarkoCore
 import SillMenuUI
 import Testing
 
+private func item(_ index: UInt16, _ title: String, _ flags: DarkoMenuItemFlags = [], key: String = "") -> DarkoMenuBarItem {
+    DarkoMenuBarItem(index: index, flags: flags, title: title, key: key)
+}
+
+private func tree(_ version: UInt32, app: String = "Notes", stale: Bool = false, path: [UInt16] = [], _ items: [DarkoMenuBarItem] = []) -> DarkoMenuBarTree {
+    DarkoMenuBarTree(token: 0, version: version, appPID: 42, flags: stale ? .stale : [], path: path, app: app, items: items)!
+}
+
 @MainActor
 final class FakeMacMenuSource: MacMenuSource {
-    var fetches: [(path: [Int], title: String, version: UInt32)] = []
-    var presses: [(path: [Int], title: String, version: UInt32, appPID: Int32)] = []
+    var fetches: [(path: [UInt16], title: String, version: UInt32)] = []
+    var presses: [(path: [UInt16], title: String, version: UInt32, appPID: Int32)] = []
     var pressAnswer: MacMenuPressOutcome = .pressed
-    private var pending: [CheckedContinuation<Result<MacMenuPage, MacMenuNote>, Never>] = []
+    private var pending: [CheckedContinuation<Result<DarkoMenuBarTree, MacMenuNote>, Never>] = []
 
     var waiting: Int { pending.count }
 
-    func fetch(path: [Int], shownTitle: String, version: UInt32) async -> Result<MacMenuPage, MacMenuNote> {
+    func fetch(path: [UInt16], shownTitle: String, version: UInt32) async -> Result<DarkoMenuBarTree, MacMenuNote> {
         fetches.append((path, shownTitle, version))
         return await withCheckedContinuation { pending.append($0) }
     }
 
-    func answer(_ result: Result<MacMenuPage, MacMenuNote>) {
+    func answer(_ result: Result<DarkoMenuBarTree, MacMenuNote>) {
         pending.removeFirst().resume(returning: result)
     }
 
-    func press(path: [Int], shownTitle: String, version: UInt32, appPID: Int32) async -> MacMenuPressOutcome {
+    func press(path: [UInt16], shownTitle: String, version: UInt32, appPID: Int32) async -> MacMenuPressOutcome {
         presses.append((path, shownTitle, version, appPID))
         return pressAnswer
     }
@@ -36,16 +46,12 @@ final class FakeMacMenuSource: MacMenuSource {
 @MainActor
 @Suite("Menus: MacMenuModel")
 struct SillMenuModelTests {
-    let top = MacMenuTop(version: 3, appPID: 42, app: "Notes",
-                         menus: [MacMenuItem(index: 2, title: "File", submenu: true), MacMenuItem(index: 3, title: "Edit", submenu: true)])
-    let file = MacMenuPage(version: 3, appPID: 42, path: [2],
-                           items: [MacMenuItem(index: 0, title: "New Note", key: "⌘N"),
-                                   MacMenuItem(index: 1, title: "", separator: true),
-                                   MacMenuItem(index: 2, title: "Open Recent", submenu: true),
-                                   MacMenuItem(index: 3, title: "Print…", enabled: false)])
+    let top = tree(3, [item(2, "File", .submenu), item(3, "Edit", .submenu)])
+    let file = tree(3, path: [2], [item(0, "New Note", key: "⌘N"), .separator(index: 1), item(2, "Open Recent", .submenu),
+                                   item(3, "Print…", .disabled)])
 
     func rows(_ content: MacMenuState.Content) -> [MacMenuState.Row] {
-        guard case .sections(let sections, _) = content else { return [] }
+        guard case .sections(let sections) = content else { return [] }
         return sections.flatMap { $0 }
     }
 
@@ -84,7 +90,7 @@ struct SillMenuModelTests {
         model.receiveTop(top)
         let a = Task { await model.open(path: [2], title: "File", version: 3) }
         await until { model.waitingCount == 1 && source.waiting == 1 }
-        model.receiveTop(MacMenuTop(version: 4, appPID: 42, app: "Notes", menus: top.menus))
+        model.receiveTop(tree(4, top.items))
         #expect(await a.value == .message(MacMenuState.changedNote))
         #expect(changes == 2)
         source.answer(.success(file))                                    // nobody waits on it any more
@@ -99,19 +105,19 @@ struct SillMenuModelTests {
         let model = MacMenuModel(source: source)
         var changes = 0
         model.onTopChanged = { _ in changes += 1 }
-        let newer = MacMenuTop(version: 5, appPID: 42, app: "Notes", menus: [MacMenuItem(index: 4, title: "View", submenu: true)])
+        let newer = tree(5, [item(4, "View", .submenu)])
         model.receiveTop(newer)
         let a = Task { await model.open(path: [4], title: "View", version: 5) }
         await until { model.waitingCount == 1 && source.waiting == 1 }
         model.receiveTop(top)                                            // version 3, late
         #expect(model.state.version == 5 && model.state.menus.map(\.title) == ["View"])
         #expect(changes == 1 && model.waitingCount == 1, "nothing redrawn, nothing waiting settled")
-        source.answer(.success(MacMenuPage(version: 5, appPID: 42, path: [4], items: [MacMenuItem(index: 0, title: "Zoom")])))
+        source.answer(.success(tree(5, path: [4], [item(0, "Zoom")])))
         #expect(rows(await a.value).map(\.title) == ["Zoom"])
         // The same version refreshes it (the app stopped answering); a newer one replaces it.
-        model.receiveTop(MacMenuTop(version: 5, appPID: 42, app: "Notes", menus: newer.menus, stale: true))
+        model.receiveTop(tree(5, stale: true, newer.items))
         #expect(model.state.stale && changes == 2)
-        model.receiveTop(MacMenuTop(version: 6, appPID: 42, app: "Notes", menus: top.menus))
+        model.receiveTop(tree(6, top.items))
         #expect(model.state.version == 6 && changes == 3)
     }
 
@@ -123,13 +129,12 @@ struct SillMenuModelTests {
         #expect(!MacMenuState.isCurrentOrNewer(.max, than: 0))
         #expect(!MacMenuState.isCurrentOrNewer(1 << 31, than: 0), "exactly 2³¹ apart: behind")
         var state = MacMenuState()
-        let first = state.receive(MacMenuTop(version: .max, app: "A"))
-        let wrapped = state.receive(MacMenuTop(version: 1, app: "B"))
+        let first = state.receive(tree(.max, app: "A"), note: nil)
+        let wrapped = state.receive(tree(1, app: "B"), note: nil)
         #expect(first && wrapped && state.version == 1, "past the wrap: newer")
-        let back = state.receive(MacMenuTop(version: .max, app: "A"))
+        let back = state.receive(tree(.max, app: "A"), note: nil)
         #expect(!back && state.app == "B" && state.version == 1, "back before the wrap: dropped")
-        state.reset()
-        #expect(state.accepts(MacMenuTop(version: 0)), "after a reset any version is the first")
+        #expect(MacMenuState().accepts(tree(0)), "after a reset any version is the first")
     }
 
     @Test("A reset settles what waits with \"Not connected.\"")
@@ -153,15 +158,13 @@ struct SillMenuModelTests {
         var rebuilds = 0
         model.receiveTop(top)
         model.onTopChanged = { _ in rebuilds += 1 }
-        model.receiveTop(MacMenuTop(version: 5, appPID: 42, app: "Notes",
-                                    menus: [MacMenuItem(index: 2, title: "Notes", submenu: true),
-                                            MacMenuItem(index: 3, title: "File", submenu: true)]))
-        let a = Task { await model.openTopMenu(builtPath: [2], title: "File", builtVersion: 3) }
+        model.receiveTop(tree(5, [item(2, "Notes", .submenu), item(3, "File", .submenu)]))
+        let a = Task { await model.openTopMenu(builtPath: [2], title: "File") }
         await until { source.waiting == 1 }
         #expect(source.fetches.last?.path == [3] && source.fetches.last?.version == 5)
-        source.answer(.success(MacMenuPage(version: 5, appPID: 42, path: [3], items: [MacMenuItem(index: 0, title: "Close")])))
+        source.answer(.success(tree(5, path: [3], [item(0, "Close")])))
         #expect(rows(await a.value).map(\.path) == [[3, 0]])
-        #expect(await model.openTopMenu(builtPath: [3], title: "Edit", builtVersion: 3) == .message(MacMenuState.changedNote))
+        #expect(await model.openTopMenu(builtPath: [3], title: "Edit") == .message(MacMenuState.changedNote))
         #expect(rebuilds == 2)                                           // the new top level, then no "Edit" now
     }
 
@@ -169,7 +172,7 @@ struct SillMenuModelTests {
     func choose() async {
         let source = FakeMacMenuSource()
         let model = MacMenuModel(source: source)
-        var refusals: [MacMenuState.Refusal] = []
+        var refusals: [String] = []
         model.onRefusal = { refusals.append($0) }
         model.receiveTop(top)
         let a = Task { await model.open(path: [2], title: "File", version: 3) }
@@ -186,12 +189,11 @@ struct SillMenuModelTests {
 
         source.pressAnswer = .refused(MacMenuNote("The Mac is locked."))
         await model.choose(got[0])
-        #expect(refusals.last == MacMenuState.Refusal(title: "New Note", id: "2.0", note: "The Mac is locked.", byMac: true))
-        #expect(refusals.last?.announcement == "Couldn’t choose New Note. The Mac is locked.")
+        #expect(refusals == ["Couldn’t choose New Note. The Mac is locked."])
 
-        model.receiveTop(MacMenuTop(version: 3, appPID: 42, app: "Notes", menus: top.menus, stale: true))
+        model.receiveTop(tree(3, stale: true, top.items))
         await model.choose(got[0])
         #expect(source.presses.count == 2)                               // refused here, not sent
-        #expect(refusals.last?.byMac == false && refusals.last?.note == "Notes isn’t responding.")
+        #expect(refusals.last == "Couldn’t choose New Note. Notes isn’t responding.")
     }
 }

@@ -3,36 +3,11 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): iOSClient/AudioOutput.swift.
 // Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
-// Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - A macOS implementation beside iOS's: no AVAudioSession; the output latency is the larger of the
-//   output node's presentationLatency and the player's outputPresentationLatency; the IO buffer is the
-//   HAL device's buffer frame size ÷ its rate; AVAudioEngineConfigurationChange and a default-output-
-//   device change rebuild the engine; and a `ProcessInfo` activity (`.latencyCritical`,
-//   `.userInitiatedAllowingIdleSystemSleep`) is held while the engine plays, so App Nap never stalls a
-//   Mac Viewer's sound when its window is occluded. A start the Mac refused is tried again (`OutputActivation`):
-//   after a wait that doubles from 1 s to 30 s, and at once when the default output device changes, a
-//   session starts or the person unmutes. Sill's block was cleared only by iOS's events, so on a Mac one
-//   refusal kept the sound off until a mute and unmute.
-// - Inputs are DarkoAudioWire's messages (stamps from `captureUS`, Host mach µs) and Glass Act's
-//   presented pictures (`picturePresented`), with the playout's `pictureLead` (default `.presented`).
-// - Picture in Picture as Sill's: `setPictureInPicture(active:paused:)` (two Bools for Sill's
-//   PictureInPicturePolicy.State) makes the sound heard while this Viewer's picture plays there
-//   (`PictureInPictureAudio.heard`); `holdSessionForPictureInPicture` and `preparePictureInPictureCategory`
-//   hold and prepare `SharedSession` as Sill's do, with os.Logger lines; `isHeard` reads the rule's answer.
-// - App Lock: `setAppLocked(true)` silences at once, with no fade (Lock Now in front, a lock or lease from
-//   Picture in Picture, the device's lock), a fade already under way included, until it opens.
-//   iOS keeps the app and scene foreground rules, `.playback` with `.mixWithOthers`, interruptions, route
-//   changes (headphones out mutes) and media-services resets.
-// - iOS 27 APIs where iOS 27 deprecates Sill's: interruptions from `didBecomeInactiveNotification` /
-//   `resumptionRecommendationNotification`, and the throwing `connectNode`, `playAudio` and
-//   `installAudioTap` (the Mac, deployment 14.4, keeps the older calls).
-// - Swift 6: the output is @unchecked Sendable with its state confined to `queue`; callbacks are
-//   main-actor; logging goes to os.Logger; DEBUG options are `DarkoSoundSink` / `DarkoSoundVolume`.
+// Modified by darko-display contributors. Modifications Copyright 2026 darko-display contributors, under
+// the same license.
 
 #if canImport(AVFAudio)
-public import Foundation
+import Foundation
 public import DarkoAudioWire
 import AVFAudio
 import DarkoAudioCodec
@@ -52,9 +27,9 @@ func playoutSay(_ line: String) { playoutLog.info("\(line, privacy: .public)") }
 
 /// The Viewer's monotonic clock in seconds: mach uptime, the clock of CACurrentMediaTime, of
 /// AVAudioTime's host time and of Glass Act's `MonotonicClock` (÷ 10⁶).
-public enum ViewerClock {
-    public static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
-    public static func seconds(fromUS us: UInt64) -> Double { Double(us) / 1_000_000 }
+enum ViewerClock {
+    static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+    static func seconds(fromUS us: UInt64) -> Double { Double(us) / 1_000_000 }
 }
 
 /// The Mac's sound on this Viewer: formats and packets in, through the playout model (`AudioPlayout`,
@@ -63,14 +38,14 @@ public enum ViewerClock {
 ///
 /// The engine runs while a format has come, sound is not muted, the app is heard (iOS: the app and its
 /// scene in the foreground, or its picture playing in Picture in Picture; macOS: always, a Viewer plays
-/// behind other windows as a video player does),
-/// and a packet came within 10 s. iOS: the audio session (`.playback`, mixing with other audio, so it
-/// never stops the person's music) is active only while an engine runs. macOS: a latency-critical
-/// activity is held while it runs, so App Nap never coalesces the queue's timers. It stops on mute, in
-/// the background (iOS), at the session's end after a fade, after 10 s without a packet, and the next
-/// packet starts it again. While the sound cannot be heard nothing is decoded, and each packet still
-/// counts for the floor and the cover. Interruptions, route changes (iOS), a media services reset (iOS),
-/// the engine's configuration change and the default output device changing (macOS) are handled here.
+/// behind other windows as a video player does), and a packet came within 10 s. iOS: the audio session
+/// (`.playback`, mixing with other audio, so it never stops the person's music) is active only while an
+/// engine runs. macOS: a latency-critical activity is held while it runs, so App Nap never coalesces the
+/// queue's timers. It stops on mute, in the background (iOS), at the session's end after a fade, after 10 s
+/// without a packet, and the next packet starts it again. While the sound cannot be heard nothing is
+/// decoded, and each packet still counts for the floor and the cover. Interruptions, route changes (iOS), a
+/// media services reset (iOS), the engine's configuration change and the default output device changing
+/// (macOS) are handled here.
 ///
 /// In the iOS simulator, and in a DEBUG build asked with the default `DarkoSoundSink manual`, the engine
 /// renders in manual (offline) mode instead: it never opens an output device, and a timer pulls what a
@@ -78,18 +53,14 @@ public enum ViewerClock {
 ///
 /// Threads: everything may be called from any thread; the work hops to `queue`.
 public final class AudioOutput: @unchecked Sendable {
-    public let queue = DispatchQueue(label: "darko.audio.playout", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "darko.audio.playout", qos: .userInteractive)
 
-    /// Headphones taken out (iOS: the route's old device unavailable): the output muted itself; the UI
-    /// says so and shows the mute. Main actor.
-    public var onRouteMuted: (@MainActor @Sendable () -> Void)? {
-        get { callbacks.withLock { $0 } }
-        set { callbacks.withLock { $0 = newValue } }
-    }
-    private let callbacks = OutputLocked<(@MainActor @Sendable () -> Void)?>(nil)
+    /// Headphones taken out (iOS: the route's old device unavailable): the output muted itself, and the
+    /// session's mute has to say so.
+    @MainActor public var onRouteMuted: (() -> Void)?
 
     // On `queue`.
-    private var model: AudioPlayout
+    private var model = AudioPlayout()
     private var decoder: AudioDecoder?
     /// The epoch playing: its format, and whether this Viewer plays its codec.
     private var playing: (epoch: UInt16, framesPerPacket: Int, playable: Bool)?
@@ -115,7 +86,7 @@ public final class AudioOutput: @unchecked Sendable {
     /// The session's connection is live (between `sessionStarted` and `sessionEnded`).
     private var sessionLive = false
     /// A start that failed (iOS: the session refused during a call; macOS: no device, a HAL error) or an
-    /// interruption: no start until it may work again (macOS: tried again after a wait).
+    /// interruption: no start until it may work again.
     private var activation = OutputActivation()
     /// For the tests (`@testable`): the sink instead of `SoundEngine.sinkFromDefaults`, and how many starts
     /// to refuse first, as a system would.
@@ -125,27 +96,18 @@ public final class AudioOutput: @unchecked Sendable {
     /// When this queue last finished starting or stopping an engine: a packet that came before then
     /// waited for the Viewer, not the link, and the floor and the cover take when it came (rule 6).
     private var engineBusyUntil = 0.0
-    private var deadlineTimer: (any DispatchSourceTimer)?
+    /// The tail's deadline (`armDeadline`): one timer, moved at each packet.
+    private let deadlineTimer: any DispatchSourceTimer
     private var secondTimer: (any DispatchSourceTimer)?
-    private var refresh: Double
-    private var streamFPS = 60.0
-    private var away = false
+    private var refresh = 1.0 / 60
     /// The route's name as last read, for a route change's line.
     private var routeSeen: String?
-    #if DEBUG
-    private var clicks = ClickFinder()
-    #endif
 
-    /// Whether a format came this session: until one does, a picture is not handed to `queue` at all, so a
-    /// session without sound costs no hop per frame. The stamps of the last `framesKeptBeforeFormat`
-    /// pictures are kept meanwhile and handed to the model before the first format, so the guard (rule 3)
-    /// holds from the sound's first packet.
-    private let formatSeen = OutputLocked((seen: false, frames: [(stamp: Double, arrival: Double)]()))
-    /// About half a second of frames at 60 fps.
-    public static let framesKeptBeforeFormat = 32
-
-    // The last closed second, for the stats and a HUD.
-    private let stats = OutputLocked((last: AudioPlayout.Second?.none, lateSinceTaken: 0, anyPlayed: false))
+    /// The pictures shown (Host stamp and when, in seconds) since the last packet: kept here, so a picture
+    /// costs `queue` no wake of its own, and handed to the model before it places the next packet.
+    private let pictures = OSAllocatedUnfairLock(initialState: [(stamp: Double, arrival: Double)]())
+    /// The most kept, about 4 s at 120 Hz: over the model's window (`AudioPlayout.pictureSeconds`).
+    private static let picturesKept = 512
 
     /// Idle: no packet for this long stops the engine.
     public static let idleAfter = 10.0
@@ -158,11 +120,11 @@ public final class AudioOutput: @unchecked Sendable {
     private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
     #endif
 
-    /// `refresh`: the panel's refresh period in seconds (1/60, 1/120). `pictureLead`: rule 3's lead,
-    /// `.presented` when pictures come from `picturePresented` (Glass Act's presented time).
-    public init(refresh: Double = 1.0 / 60, pictureLead: AudioPlayout.PictureLead = .presented) {
-        self.refresh = refresh
-        model = AudioPlayout(pictureLead: pictureLead)
+    public init() {
+        deadlineTimer = DispatchSource.makeTimerSource(queue: queue)
+        deadlineTimer.setEventHandler { [weak self] in self?.deadlinePassed() }
+        deadlineTimer.schedule(deadline: .distantFuture)
+        deadlineTimer.resume()
         let center = NotificationCenter.default
         #if os(iOS)
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
@@ -174,8 +136,8 @@ public final class AudioOutput: @unchecked Sendable {
         observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
             self?.queue.async { self?.activation.clear(); self?.updateSilence() }
         })
-        // iOS 27's interruption notifications: the session deactivated (by the system: a call, another
-        // app's sound), then the system's recommendation on resuming. The contexts are Sendable.
+        // The session deactivated (by the system: a call, another app's sound), then the system's
+        // recommendation on resuming.
         observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: nil) { [weak self] note in
             let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
             guard context?.source != .app else { return }   // the app's own deactivation (its own stop)
@@ -213,7 +175,7 @@ public final class AudioOutput: @unchecked Sendable {
     deinit {
         let center = NotificationCenter.default
         for o in observers { center.removeObserver(o) }
-        deadlineTimer?.cancel()
+        deadlineTimer.cancel()
         secondTimer?.cancel()
         #if os(macOS)
         if let listener = defaultDeviceListener {
@@ -227,7 +189,7 @@ public final class AudioOutput: @unchecked Sendable {
 
     /// A new session connection (a connect, a reconnect): nothing of the last one's sound is kept. Any thread.
     public func sessionStarted(away: Bool) {
-        formatSeen.withLock { $0 = (false, []) }
+        pictures.withLock { $0 = [] }
         queue.async { [self] in
             stopEngine(reason: nil, fade: true)
             _ = model.reset(.session)
@@ -240,18 +202,12 @@ public final class AudioOutput: @unchecked Sendable {
             activation.clear()
             updateSilence()
             #endif
-            self.away = away
             model.away(away)
-            stats.withLock { $0 = (nil, 0, false) }
-            #if DEBUG
-            clicks = ClickFinder()
-            #endif
         }
     }
 
     /// The session ended: the engine stops. Any thread.
     public func sessionEnded() {
-        formatSeen.withLock { $0 = (false, []) }
         queue.async { [self] in
             sessionLive = false
             stopEngine(reason: nil, fade: true)
@@ -262,7 +218,6 @@ public final class AudioOutput: @unchecked Sendable {
             lastPacketAt = nil
             secondTimer?.cancel()
             secondTimer = nil
-            stats.withLock { $0.last = nil; $0.lateSinceTaken = 0 }
         }
     }
 
@@ -315,15 +270,8 @@ public final class AudioOutput: @unchecked Sendable {
         }
     }
 
-    /// Whether the sound is heard now (the foreground rules, Picture in Picture and App Lock; mute aside).
-    /// Waits for `queue`: never call it from there.
-    public var isHeard: Bool { queue.sync { heard } }
-
     /// The session goes away from home or comes home (the cover's start and bounds). Any thread.
-    public func setAway(_ on: Bool) { queue.async { [self] in away = on; model.away(on) } }
-
-    /// The stream's frame rate, for the guard's one frame. Any thread.
-    public func setStreamFPS(_ fps: Int) { queue.async { [self] in if fps > 0 { streamFPS = Double(fps); readLatencies() } } }
+    public func setAway(_ on: Bool) { queue.async { [self] in model.away(on) } }
 
     /// The panel's refresh period in seconds (a Mac window moved to a 120 Hz display). Any thread.
     public func setRefresh(_ seconds: Double) {
@@ -333,69 +281,30 @@ public final class AudioOutput: @unchecked Sendable {
     /// The median round trip of the last second (rule 13's threshold). Any thread.
     public func rtt(median ms: Int?) { queue.async { [self] in model.rtt(median: ms.map { Double($0) / 1000 }) } }
 
-    /// A picture: its Host stamp and when it showed (or arrived, with `pictureLead == .arrival`), both in
-    /// seconds; until the session's first format only kept here. Any thread.
-    public func frame(stamp: Double, arrival: Double) {
-        let seen = formatSeen.withLock { state -> Bool in
-            if state.seen { return true }
-            if state.frames.count >= Self.framesKeptBeforeFormat { state.frames.removeFirst() }
-            state.frames.append((stamp, arrival))
-            return false
-        }
-        guard seen else { return }
-        queue.async { [self] in model.frame(stamp: stamp, arrival: arrival) }
-    }
-
     /// Glass Act's presented picture (ViewerController `onPicturePresented`, from `recordGlassToGlass`):
     /// the capture stamps the picture carried (Host mach µs) and when it was presented (Viewer mach µs).
     /// Glass Act reports one stamp per tile record the flip newly shows, so one picture is one frame of
-    /// the picture's window (`AudioPlayout.presentedFrame`), however many tiles it repainted.
+    /// the picture's window (`AudioPlayout.presentedFrame`), however many tiles it repainted. Any thread.
     public func picturePresented(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
         guard let picture = AudioPlayout.presentedFrame(captureTimestampsUS: captureTimestampsUS,
                                                         presentedUS: presentedUS) else { return }
-        frame(stamp: picture.stamp, arrival: picture.arrival)
+        pictures.withLock { kept in
+            if kept.count >= Self.picturesKept { kept.removeFirst(Self.picturesKept / 2) }
+            kept.append(picture)
+        }
     }
 
     /// One audio message of the darko stream and when it arrived (Viewer mach µs, stamped on the network
     /// queue; nil: now). Any thread.
     public func receive(_ message: AudioStreamMessage, arrivalUS: UInt64? = nil) {
-        switch message {
-        case .format(let f): format(f)
-        case .packets(let p): packets(p, arrivalUS: arrivalUS)
-        }
-    }
-
-    /// AUDIO_FORMAT: the session's first hands the pictures kept before it to the model first.
-    public func format(_ f: AudioFormatMessage) {
-        let before = formatSeen.withLock { state -> [(stamp: Double, arrival: Double)] in
-            defer { state = (true, []) }
-            return state.seen ? [] : state.frames
-        }
-        queue.async { [self] in
-            for frame in before { model.frame(stamp: frame.stamp, arrival: frame.arrival) }
-            receiveFormat(f)
-        }
-    }
-
-    /// AUDIO_PACKETS, and when it arrived (Viewer mach µs; nil: now).
-    public func packets(_ p: AudioPacketsMessage, arrivalUS: UInt64? = nil) {
         let came = arrivalUS.map(ViewerClock.seconds(fromUS:)) ?? ViewerClock.now()
-        queue.async { [self] in receivePackets(p, came: came) }
-    }
-
-    /// For the stats a Viewer reports once a second: the last closed second's median of how far the sound
-    /// trailed the picture (nil: none played in it) and the packets too late to play since the last call;
-    /// nil before anything played this session. Any thread.
-    public func takeSecond() -> (behindMs: Int?, late: Int)? {
-        stats.withLock { s in
-            guard s.anyPlayed else { return nil }
-            defer { s.lateSinceTaken = 0 }
-            return (s.last?.behindMs, s.lateSinceTaken)
+        queue.async { [self] in
+            switch message {
+            case .format(let f): receiveFormat(f)
+            case .packets(let p): receivePackets(p, came: came)
+            }
         }
     }
-
-    /// The last second's numbers, for a HUD. Any thread.
-    public var latestSecond: AudioPlayout.Second? { stats.withLock { $0.last } }
 
     // MARK: - For the tests (`@testable`; each waits for `queue`)
 
@@ -405,6 +314,8 @@ public final class AudioOutput: @unchecked Sendable {
         queue.sync { sinkForTesting = sink; refusalsForTesting = refuseStarts }
     }
 
+    /// The foreground rules, Picture in Picture and App Lock; mute aside.
+    var isHeard: Bool { queue.sync { heard } }
     var activationForTesting: OutputActivation { queue.sync { activation } }
     var engineRunsForTesting: Bool { queue.sync { engine?.running == true } }
 
@@ -423,8 +334,8 @@ public final class AudioOutput: @unchecked Sendable {
         decoder = playable ? try? AudioDecoder(framesPerPacket: frames, cookie: f.cookie) : nil
         playing = (f.epoch, frames, playable && decoder != nil)
         if playable, decoder != nil {
-            let what = f.label.isEmpty ? (f.source == .desktop ? "the whole Mac" : f.source == .test ? "a test tone" : "?") : f.label
-            playoutSay("audio: format \(f.codec) \(f.sampleRate) Hz \(f.channels) ch, \(frames) frames (priming \(f.primingFrames)), epoch \(f.epoch), \(what)")
+            playoutSay("audio: format \(f.codec) \(f.sampleRate) Hz \(f.channels) ch, \(frames) frames (priming \(f.primingFrames)), "
+                       + "epoch \(f.epoch), \(f.label.isEmpty ? "the whole Mac" : f.label)")
         } else {
             playoutSay("audio: cannot play \(f.codec) \(f.sampleRate) Hz \(f.channels) ch, \(frames) frames\(playable ? " (its cookie was refused)" : "")")
         }
@@ -435,7 +346,8 @@ public final class AudioOutput: @unchecked Sendable {
         let now = ViewerClock.now()
         lastPacketAt = now
         startSecondTimer()
-        // macOS: a refused start whose wait is over is tried again now.
+        drainPictures()
+        // A refused start whose wait is over is tried again now.
         if activation.retry(at: now) { updateSilence() }
         if !muted, heard, !activation.blocked, engine == nil { startEngine() }
         let stamp = ViewerClock.seconds(fromUS: p.captureUS)
@@ -453,7 +365,7 @@ public final class AudioOutput: @unchecked Sendable {
                         kept[id] = (Array(l.suffix(keep)), Array(r.suffix(keep)))
                     } else {
                         // Silence in its place; the decoder starts afresh at the next packet.
-                        model.decodeFailed()
+                        model.forgetDecoder()
                         kept[id] = ([Float](repeating: 0, count: keep), [Float](repeating: 0, count: keep))
                     }
                 }
@@ -482,9 +394,15 @@ public final class AudioOutput: @unchecked Sendable {
         if s.fadeIn { AudioPlayout.fade(&l, in: true); AudioPlayout.fade(&r, in: true) }
         if s.fadeOut { AudioPlayout.fade(&l, in: false); AudioPlayout.fade(&r, in: false) }
         engine.schedule(left: l, right: r, at: s.at)
-        #if DEBUG
-        clicks.scheduled(start: s.start, frames: l.count, stamp: s.stamp + Double(s.offset) / AudioPlayout.rate)
-        #endif
+    }
+
+    /// The pictures shown since the last call, to the model.
+    private func drainPictures() {
+        let shown = pictures.withLock { kept in
+            defer { kept = [] }
+            return kept
+        }
+        for picture in shown { model.frame(stamp: picture.stamp, arrival: picture.arrival) }
     }
 
     /// The player's timeline as the engine last rendered it.
@@ -496,24 +414,19 @@ public final class AudioOutput: @unchecked Sendable {
     // MARK: - The tail's deadline and the second
 
     private func armDeadline() {
-        deadlineTimer?.cancel()
-        deadlineTimer = nil
-        guard let d = model.deadline else { return }
-        let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + max(0, d - ViewerClock.now()), leeway: .nanoseconds(0))
-        t.setEventHandler { [weak self] in
-            guard let self else { return }
-            let now = ViewerClock.now()
-            self.feedReading(now)
-            // Its deadline as the fresh reading has it, and no later than now.
-            self.apply(self.model.tick(now: max(now, self.model.deadline ?? now)))
-            self.armDeadline()
-        }
-        t.resume()
-        deadlineTimer = t
+        deadlineTimer.schedule(deadline: model.deadline.map { .now() + max(0, $0 - ViewerClock.now()) } ?? .distantFuture,
+                               leeway: .nanoseconds(0))
     }
 
-    /// Once a second while sound comes: the model's second closed for the stats and the log, and the idle test.
+    private func deadlinePassed() {
+        let now = ViewerClock.now()
+        feedReading(now)
+        // Its deadline as the fresh reading has it, and no later than now.
+        apply(model.tick(now: max(now, model.deadline ?? now)))
+        armDeadline()
+    }
+
+    /// Once a second while sound comes: the model's second closed for the log, and the idle test.
     private func startSecondTimer() {
         guard secondTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -525,19 +438,17 @@ public final class AudioOutput: @unchecked Sendable {
 
     private func closeSecond() {
         let now = ViewerClock.now()
-        let s = model.takeSecond(now: now)
-        stats.withLock { st in
-            st.last = s
-            st.lateSinceTaken += s.late
-            if s.placed > 0 { st.anyPlayed = true }
-        }
+        drainPictures()
         #if DEBUG
+        let s = model.takeSecond(now: now)
         if engine != nil || s.placed > 0 || s.duplicates > 0 {
             let behind = s.behindMs.map { "\($0) ms behind the picture" } ?? "nothing played"
             playoutSay("audio: \(behind); need \(Self.ms(s.need)) (jitter \(Self.ms(s.cover))); late \(s.late); error \(s.error.map { Self.signed($0) } ?? "–"); "
                        + "frames +\(s.framesAdded) -\(s.framesDropped); jumps \(s.jumps)" + (s.duplicates > 0 ? "; duplicates \(s.duplicates)" : "")
                        + (s.joins > 0 ? "; joins \(s.joins)" : ""))
         }
+        #else
+        _ = model.takeSecond(now: now)
         #endif
         if let last = lastPacketAt, now - last >= Self.idleAfter {
             if engine != nil { stopEngine(reason: "idle") }
@@ -565,30 +476,15 @@ public final class AudioOutput: @unchecked Sendable {
             apply(model.reset(.playback))   // a new timeline: what waited for the last one goes
             readLatencies()
             routeSeen = made.routeName
-            #if DEBUG
-            clicks = ClickFinder()
-            if made.manual {
-                made.onRendered = { [weak self, weak made] samples, from in
-                    guard let self, let made else { return }
-                    self.clicks.rendered(samples, from: from, engine: made, model: self.model)
-                }
-            }
-            #endif
             let now = ViewerClock.now()
             let lag = model.pictureLag(now: now)
             playoutSay("audio: engine on, \(made.routeName), output \(Self.ms(made.outputLatency)), IO \(Self.ms(made.ioBuffer)), "
                        + "delay \(Self.ms(model.delay(now: now, lag: lag))) (need \(Self.ms(model.need(now: now))): jitter \(Self.ms(model.cover(now: now))), "
-                       + "picture \(lag.map { Self.ms($0) } ?? "none") + 1 frame \(Self.ms(1 / streamFPS)))")
+                       + "picture \(lag.map { Self.ms($0) } ?? "none") + 1 frame \(Self.ms(AudioPlayout.streamFrame)))")
         case .failure(let reason):
-            #if os(macOS)
-            activation.refused(at: ViewerClock.now(), retries: true)
-            let again = activation.retryAt.map { "; tried again in \(Self.ms($0 - ViewerClock.now()))" } ?? ""
-            #else
-            activation.refused(at: ViewerClock.now(), retries: false)
-            let again = ""
-            #endif
+            playoutSay("audio: no sound: \(reason); tried again in \(Self.ms(activation.wait))")
+            activation.refused(at: ViewerClock.now())
             updateSilence()
-            playoutSay("audio: no sound: \(reason)\(again)")
         }
         engineBusyUntil = ViewerClock.now()
     }
@@ -598,9 +494,8 @@ public final class AudioOutput: @unchecked Sendable {
     /// silence (the mixer ramps a volume change over 25 ms, so it waits 50 ms). Without `fade` it stops at
     /// once, and so do the engines of fades still under way.
     private func stopEngine(reason: String?, fade: Bool = false) {
-        deadlineTimer?.cancel()
-        deadlineTimer = nil
         apply(model.reset(.playback))
+        armDeadline()
         kept = [:]
         if !fade { stopFading() }
         guard let e = engine else { return }
@@ -631,7 +526,7 @@ public final class AudioOutput: @unchecked Sendable {
 
     private func readLatencies() {
         guard let e = engine else { return }
-        model.latency(output: e.outputLatency, io: e.ioBuffer, refresh: refresh, streamFPS: streamFPS)
+        model.latency(output: e.outputLatency, io: e.ioBuffer, refresh: refresh)
     }
 
     private func foregroundChanged() {
@@ -697,9 +592,7 @@ public final class AudioOutput: @unchecked Sendable {
             updateSilence()
             stopEngine(reason: nil, fade: true)
             playoutSay("audio: muted (headphones disconnected)")
-            if let callback = callbacks.withLock({ $0 }) {
-                Task { @MainActor in callback() }
-            }
+            Task { @MainActor [weak self] in self?.onRouteMuted?() }
             return
         }
         guard let e = engine, !e.manual else { return }
@@ -738,23 +631,11 @@ struct ObjectID: Equatable, Sendable {
     init(_ object: AnyObject?) { raw = object.map(ObjectIdentifier.init) }
 }
 
-/// A value behind an NSLock (this module's own; DarkoAudioHost has another).
-final class OutputLocked<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Value
-    init(_ value: Value) { self.value = value }
-    func withLock<R>(_ body: (inout Value) throws -> R) rethrows -> R {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body(&value)
-    }
-}
-
 // MARK: - The engine and its sink
 
 /// One AVAudioEngine with its player node: rendering to the device's output, or in manual rendering mode,
 /// which opens no output device (DEBUG, and every iOS simulator build). Its methods run on the output's
-/// queue; its completion handlers return buffers to the pool.
+/// queue.
 final class SoundEngine: @unchecked Sendable {
     enum Sink { case device, manual }
     enum Started { case success, failure(String) }
@@ -764,7 +645,6 @@ final class SoundEngine: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: AudioPlayout.rate, channels: 2)!
-    private let pool = BufferPool()
     private(set) var running = false
     #if os(iOS)
     /// This engine counts in `SharedSession` (it plays on the device, and has not stopped).
@@ -781,9 +661,6 @@ final class SoundEngine: @unchecked Sendable {
     private var rendered: AVAudioFramePosition = 0
     private var renderTimer: (any DispatchSourceTimer)?
     private var renderBuffer: AVAudioPCMBuffer?
-    /// The player's own output (the left channel) and the sample it starts at, from a tap: the click
-    /// finder's. On `queue`.
-    var onRendered: (([Float], AVAudioFramePosition) -> Void)?
     static let standInIO = 0.005
     static let standInOutput = 0.010
 
@@ -815,9 +692,6 @@ final class SoundEngine: @unchecked Sendable {
 
     func start() -> Started {
         engine.attach(player)
-        #if DEBUG
-        if let raw = UserDefaults.standard.string(forKey: "DarkoSoundVolume"), let v = Float(raw) { player.volume = v }
-        #endif
         if manual {
             do {
                 try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
@@ -825,9 +699,6 @@ final class SoundEngine: @unchecked Sendable {
                 return .failure("manual rendering: \(error.localizedDescription)")
             }
             do { try connectPlayer() } catch { return .failure("the player: \(error.localizedDescription)") }
-            #if DEBUG
-            installRenderTap()
-            #endif
             do { try engine.start() } catch { return .failure("the engine: \(error.localizedDescription)") }
             renderBuffer = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 4096)
             do {
@@ -901,29 +772,6 @@ final class SoundEngine: @unchecked Sendable {
         #endif
     }
 
-    #if DEBUG
-    /// DEBUG, manual rendering: what the player renders, to `onRendered` on `queue` (the click finder).
-    /// iOS 27 deprecates `installTap` for the throwing `installAudioTap` (read-only buffers).
-    private func installRenderTap() {
-        let queue = self.queue
-        let deliver: @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void = { [weak self] buffer, when in
-            guard let ch = buffer.floatChannelData, when.isSampleTimeValid else { return }
-            let samples = Array(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
-            let from = when.sampleTime
-            queue.async { self?.onRendered?(samples, from) }
-        }
-        #if os(iOS)
-        do {
-            try player.installAudioTap(onBus: 0, bufferSize: 1024, format: format) { deliver(AVAudioPCMBuffer(copying: $0), $1) }
-        } catch {
-            playoutSay("audio: no tap on the manual render (\(error.localizedDescription))")
-        }
-        #else
-        player.installTap(onBus: 0, bufferSize: 1024, format: format) { deliver($0, $1) }
-        #endif
-    }
-    #endif
-
     /// The player down, before a stop: the mixer ramps to it over 25 ms from its next render.
     func turnDown() { player.volume = 0 }
 
@@ -936,9 +784,6 @@ final class SoundEngine: @unchecked Sendable {
         renderTimer = nil
         guard running else { return }
         running = false
-        #if DEBUG
-        if manual { player.removeTap(onBus: 0) }
-        #endif
         player.stop()
         engine.stop()
         release()
@@ -1013,17 +858,14 @@ final class SoundEngine: @unchecked Sendable {
     }
 
     func schedule(left: [Float], right: [Float], at: Double?) {
-        guard running, let buffer = pool.take(format: format, frames: left.count) else { return }
-        let n = min(left.count, right.count, Int(buffer.frameCapacity))
-        if let ch = buffer.floatChannelData, n > 0 {
-            left.withUnsafeBufferPointer { ch[0].update(from: $0.baseAddress!, count: n) }
-            right.withUnsafeBufferPointer { ch[1].update(from: $0.baseAddress!, count: n) }
-        }
+        let n = min(left.count, right.count)
+        guard running, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)),
+              let channels = buffer.floatChannelData else { return }
         buffer.frameLength = AVAudioFrameCount(n)
+        channels[0].update(from: left, count: n)
+        channels[1].update(from: right, count: n)
         let when = at.map { AVAudioTime(sampleTime: AVAudioFramePosition($0.rounded()), atRate: AudioPlayout.rate) }
-        let pool = self.pool
-        let returned = PooledBuffer(buffer)
-        player.scheduleBuffer(buffer, at: when, options: []) { pool.give(returned.buffer) }
+        player.scheduleBuffer(buffer, at: when)
     }
 
     /// Manual rendering: what a real output would have pulled by now, the stand-in IO buffer ahead.
@@ -1036,15 +878,6 @@ final class SoundEngine: @unchecked Sendable {
             rendered += AVAudioFramePosition(n)
         }
     }
-
-    /// When an engine sample goes out (manual rendering).
-    func outTime(ofEngineSample e: AVAudioFramePosition) -> Double { t0 + Double(e) / AudioPlayout.rate }
-}
-
-/// A buffer handed to the player's completion handler (an AVFAudio queue), back to the pool.
-private final class PooledBuffer: @unchecked Sendable {
-    let buffer: AVAudioPCMBuffer
-    init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
 }
 
 #if os(iOS)
@@ -1171,100 +1004,4 @@ enum HALOutput {
 }
 #endif
 
-/// AVAudioPCMBuffers of the player's format, 32 to start and more when all are out. Returned by the
-/// player's completion handlers, on an AVFAudio queue.
-private final class BufferPool: @unchecked Sendable {
-    private let lock = NSLock()
-    private var free: [AVAudioPCMBuffer] = []
-    static let capacity: AVAudioFrameCount = 1024
-
-    init() {
-        let format = AVAudioFormat(standardFormatWithSampleRate: AudioPlayout.rate, channels: 2)!
-        free = (0..<32).compactMap { _ in AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.capacity) }
-    }
-
-    func take(format: AVAudioFormat, frames: Int) -> AVAudioPCMBuffer? {
-        lock.lock()
-        if let b = free.popLast(), b.frameCapacity >= AVAudioFrameCount(frames) { lock.unlock(); return b }
-        lock.unlock()
-        return AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(Self.capacity, AVAudioFrameCount(frames)))
-    }
-
-    func give(_ b: AVAudioPCMBuffer) {
-        lock.lock()
-        free.append(b)
-        lock.unlock()
-    }
-}
-
-#if DEBUG
-// MARK: - The test tone's clicks (DEBUG)
-
-/// Where each click of a synthetic Host's test tone (a 4 ms 2 kHz burst at each whole second of the
-/// stamps' clock, DarkoAudioHost's TestTone) was heard, from what the manual rendering produced: the
-/// log's "audio: click …" lines, the A/V check's measure.
-private struct ClickFinder {
-    private var parts: [(start: Double, frames: Int, stamp: Double)] = []
-    private var history: [Float] = []
-    private var historyStart: AVAudioFramePosition = 0
-    private var checked = Set<Int>()
-    private static let click: [Float] = {
-        let rate = AudioPlayout.rate, n = Int((0.004 * rate).rounded())
-        return (0..<n).map { i in
-            let x = Double(i)
-            return Float(pow(10, -6.0 / 20) * (0.5 - 0.5 * cos(2 * .pi * x / Double(n))) * sin(2 * .pi * 2000 * x / rate))
-        }
-    }()
-
-    mutating func scheduled(start: Double, frames: Int, stamp: Double) {
-        parts.append((start, frames, stamp))
-        if parts.count > 400 { parts.removeFirst(parts.count - 400) }
-    }
-
-    mutating func rendered(_ samples: [Float], from: AVAudioFramePosition, engine: SoundEngine, model: AudioPlayout?) {
-        if history.isEmpty { historyStart = from }
-        history += samples
-        let keep = Int(2 * AudioPlayout.rate)
-        if history.count > keep {
-            let drop = history.count - keep
-            history.removeFirst(drop)
-            historyStart += AVAudioFramePosition(drop)
-        }
-        let end = historyStart + AVAudioFramePosition(history.count)
-        let window = Int(0.020 * AudioPlayout.rate)
-        for p in parts {
-            // Each whole second of the stamps this part carries.
-            let first = Int(p.stamp.rounded(.up)), last = p.stamp + Double(p.frames) / AudioPlayout.rate
-            guard Double(first) < last, !checked.contains(first) else { continue }
-            let expected = p.start + (Double(first) - p.stamp) * AudioPlayout.rate
-            let lo = AVAudioFramePosition(expected) - AVAudioFramePosition(window)
-            let hi = AVAudioFramePosition(expected) + AVAudioFramePosition(window) + AVAudioFramePosition(Self.click.count)
-            guard lo >= historyStart, hi <= end else { continue }
-            checked.insert(first)
-            var best = -Double.infinity, at = 0
-            for lag in -window...window {
-                let base = Int(AVAudioFramePosition(expected) + AVAudioFramePosition(lag) - historyStart)
-                var acc = 0.0
-                for j in 0..<Self.click.count { acc += Double(Self.click[j]) * Double(history[base + j]) }
-                if acc > best { best = acc; at = lag }
-            }
-            let energy = Self.click.reduce(0.0) { $0 + Double($1) * Double($1) }
-            guard best > 0.3 * energy else {
-                playoutSay("audio: click :\(String(format: "%02d", first % 60)) not found near its place (volume 0?)")
-                continue
-            }
-            let heardSample = AVAudioFramePosition(expected) + AVAudioFramePosition(at)
-            let ear = engine.outTime(ofEngineSample: heardSample) + SoundEngine.standInOutput
-            var due = ""
-            if let m = model, let floor = m.floor {
-                let now = ViewerClock.now()
-                let d = Double(first) + floor + m.delay(now: now, lag: m.pictureLag(now: now))
-                due = ", \(AudioOutput.signed(ear - d)) from due now"
-            }
-            playoutSay("audio: click :\(String(format: "%02d", first % 60)) heard \(AudioOutput.signed(Double(at) / AudioPlayout.rate)) from where it was placed\(due)")
-        }
-        if checked.count > 200 { checked = Set(checked.sorted().suffix(100)) }
-    }
-}
-#endif
 #endif

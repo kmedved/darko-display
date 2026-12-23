@@ -2,18 +2,11 @@
 //
 // Derived from Sill (https://github.com/Saffsanity/sill @16a7d44): Sources/StreamProtocol/Audio.swift
 // (`AudioFormat`). Copyright 2026 Noah Saffer. Licensed under the Apache License, Version 2.0 (see
-// LICENSE and NOTICE). Modifications Copyright 2026 darko-display contributors, under the same license.
-//
-// Changes from Sill (Apache-2.0 §4(b)):
-// - Binary little-endian layout (blueprint §3) instead of JSON with optional fields; every field is
-//   required, and a reader ignores bytes after the label (fields a later Host appends).
-// - `codec` and `source` are bytes (`AudioCodecID`, `AudioSourceKind`) instead of strings; the app
-//   name is the `label` (≤ 64 UTF-8 bytes, cleaned with `AudioLabel`).
-// - Strict structural validation (INV-6 style): truncated fields, an overlong or oversized cookie
-//   length, a label over 64 bytes or not UTF-8, and a zero rate, channel count or packet size are
-//   malformed. Never traps.
+// LICENSE and NOTICE). Modified by darko-display contributors. Modifications Copyright 2026
+// darko-display contributors, under the same license.
 
 public import Foundation
+import DarkoCore
 
 /// Host → Viewer: how to decode the packets of one epoch (one encoder). Sent before the epoch's first
 /// packet, again for every new epoch (another source, a capture restarted, a new PCM format), and again
@@ -26,7 +19,7 @@ public import Foundation
 public struct AudioFormatMessage: Hashable, Sendable {
     /// The epoch of the packets this format belongs to (`AudioPacketsMessage.epoch`, wrapping).
     public var epoch: UInt16
-    /// `.aacELD` in M1. A Viewer that does not play it ignores the sound.
+    /// A Viewer that does not play it ignores the sound.
     public var codec: AudioCodecID
     /// 48000.
     public var sampleRate: UInt32
@@ -80,20 +73,11 @@ public struct AudioFormatMessage: Hashable, Sendable {
     /// The body (no type byte, no length). Throws for a message no reader would take.
     public func encodedBody() throws(AudioWireError) -> Data {
         try validate()
-        let label = Array(AudioLabel.clean(self.label).utf8)
-        var w = WireWriter(reserving: Self.fixedLength + 2 + cookie.count + 1 + label.count)
-        w.u16(epoch)
-        w.u8(codec.rawValue)
-        w.u32(sampleRate)
-        w.u8(channels)
-        w.u16(framesPerPacket)
-        w.u16(primingFrames)
-        w.u32(bitrate)
-        w.u8(source.rawValue)
+        var w = DarkoByteWriter()
+        w(epoch, codec.rawValue, sampleRate, channels, framesPerPacket, primingFrames, bitrate, source.rawValue)
         w.varint(UInt32(cookie.count))
-        w.append(cookie)
-        w.u8(UInt8(label.count))
-        w.append(label)
+        w.bytes(cookie)
+        w.string(AudioLabel.clean(label))
         return Data(w.bytes)
     }
 
@@ -109,27 +93,20 @@ public struct AudioFormatMessage: Hashable, Sendable {
     // MARK: Decoding
 
     /// The message, or nil for a malformed body. Never traps, whatever the input.
-    public static func parse(body: UnsafeRawBufferPointer) -> AudioFormatMessage? {
-        guard body.count <= Int(AudioStreamMessage.maxBodyLength) else { return nil }
-        var r = WireReader(body)
-        guard let epoch = r.u16(), let codec = r.u8(), let sampleRate = r.u32(), let channels = r.u8(),
-              let framesPerPacket = r.u16(), let primingFrames = r.u16(), let bitrate = r.u32(),
-              let source = r.u8() else { return nil }
-        guard sampleRate > 0, channels > 0, (1...maxFramesPerPacket).contains(framesPerPacket) else { return nil }
-        guard let cookieLength = r.varint(), cookieLength <= UInt32(maxCookieLength),
-              let cookie = r.bytes(Int(cookieLength)) else { return nil }
-        guard let labelLength = r.u8(), Int(labelLength) <= maxLabelLength,
-              let labelBytes = r.bytes(Int(labelLength)) else { return nil }
-        let label = String(decoding: labelBytes, as: UTF8.self)
-        guard Array(label.utf8) == labelBytes else { return nil }   // not UTF-8 (a replacement was made)
-        // Bytes after the label are a later Host's fields: ignored.
-        return AudioFormatMessage(epoch: epoch, codec: AudioCodecID(rawValue: codec), sampleRate: sampleRate, channels: channels,
-                                  framesPerPacket: framesPerPacket, primingFrames: primingFrames, bitrate: bitrate,
-                                  source: AudioSourceKind(rawValue: source), cookie: Data(cookie), label: label)
-    }
-
-    /// `parse(body:)` over `Data`.
     public static func parse(body: Data) -> AudioFormatMessage? {
-        body.withUnsafeBytes { parse(body: $0) }
+        guard body.count <= DarkoStream.maxBodyLength else { return nil }
+        var r = DarkoByteReader([UInt8](body)[...])
+        guard var message = try? AudioFormatMessage(epoch: r(), codec: AudioCodecID(rawValue: r()),
+                                                    sampleRate: r(in: 1 ... .max), channels: r(in: 1 ... .max),
+                                                    framesPerPacket: r(in: 1 ... maxFramesPerPacket),
+                                                    primingFrames: r(), bitrate: r(),
+                                                    source: AudioSourceKind(rawValue: r()), cookie: Data()),
+              let cookieLength = try? r.varint(), cookieLength <= maxCookieLength,
+              let cookie = try? r.take(Int(cookieLength)),
+              let label = try? r.string(maxBytes: maxLabelLength) else { return nil }
+        // Bytes after the label are a later Host's fields: ignored.
+        message.cookie = Data(cookie)
+        message.label = AudioLabel.clean(label)
+        return message
     }
 }

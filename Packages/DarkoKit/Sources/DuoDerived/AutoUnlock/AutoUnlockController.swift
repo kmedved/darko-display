@@ -1,50 +1,15 @@
 // Adapted from Duo Desktop app/DuoDesktop/SessionModel.swift (lines 131–300, "Unlock automatically") and
 // app/DuoDesktop/AutoUnlock.swift (`AutoUnlockSetting`) at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §2.2): a controller of its own, one per session, instead of part of Duo's
-// session model; driven by darko's `LOCK_STATE` / `UNLOCK_RESULT` (lock epochs and request ids, so a late answer to
-// an old request is ignored) and sending a fixed-size `DarkoUnlockRequest`, zeroed right after sending; one request
-// per lock epoch; held input released before sending; only a confirmed `wrongPassword` is a miss (a timeout is not);
-// the relayed-path and key-pin checks; timers on an injected scheduler. `AutoUnlockSetting` saves only with the app
-// lock on and after a fresh device-owner check, keyed by Host fingerprint, and App Lock off deletes every item.
+// darko-display changes: a controller of its own, one per session, instead of part of Duo's session model; driven by
+// darko's `LOCK_STATE` / `UNLOCK_RESULT` (lock epochs and request ids, so a late answer to an old request is ignored)
+// and sending a fixed-size `DarkoUnlockRequest`, zeroed right after sending; one request per lock epoch; held input
+// released before sending; only a confirmed `wrongPassword` is a miss (a timeout is not); the relayed-path and key-pin
+// checks; timers on an injected clock. `AutoUnlockSetting` saves only with the app lock on and after a fresh
+// device-owner check, keyed by Host fingerprint, and App Lock off deletes every item.
 import DarkoCore
 import Foundation
 import LocalAuthentication
 import Observation
-
-// MARK: - Timers
-
-/// A scheduled piece of work that can be called off.
-@MainActor
-public protocol AutoUnlockTimer: AnyObject {
-    func cancel()
-}
-
-/// Runs work later on the main actor: the real clock, or a manual one in tests.
-@MainActor
-public protocol AutoUnlockScheduling: AnyObject {
-    func schedule(after seconds: TimeInterval, _ action: @escaping @MainActor () -> Void) -> any AutoUnlockTimer
-}
-
-/// The real clock: a main-actor task that sleeps.
-@MainActor
-public final class MainActorScheduler: AutoUnlockScheduling {
-    public init() {}
-
-    public func schedule(after seconds: TimeInterval, _ action: @escaping @MainActor () -> Void)
-        -> any AutoUnlockTimer {
-        TaskTimer(Task { @MainActor in
-            try? await Task.sleep(for: .seconds(seconds))
-            guard !Task.isCancelled else { return }
-            action()
-        })
-    }
-
-    private final class TaskTimer: AutoUnlockTimer {
-        let task: Task<Void, Never>
-        init(_ task: Task<Void, Never>) { self.task = task }
-        func cancel() { task.cancel() }
-    }
-}
 
 // MARK: - Controller
 
@@ -83,29 +48,40 @@ public final class AutoUnlockController {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let context: () -> LAContext?
     @ObservationIgnored private let appLockOn: () -> Bool
-    @ObservationIgnored private let scheduler: any AutoUnlockScheduling
+    @ObservationIgnored private let schedule: Schedule
 
     @ObservationIgnored private var triedEpoch: UInt16?
     @ObservationIgnored private var nextRequestID: UInt16 = 1
     @ObservationIgnored private var pending: (requestID: UInt16, epoch: UInt16)?
     /// Sent, and the Host has not said `typed` yet.
     @ObservationIgnored private var awaitingTyped = false
-    @ObservationIgnored private var outcomeTimer: (any AutoUnlockTimer)?
-    @ObservationIgnored private var hostAnswerTimer: (any AutoUnlockTimer)?
+    @ObservationIgnored private var cancelOutcomeTimer: Cancel?
+    @ObservationIgnored private var cancelHostAnswerTimer: Cancel?
     /// The reason last said for this lock (each is said once).
     @ObservationIgnored private var saidNotSent: AutoUnlockRules.NotSent?
+
+    public typealias Cancel = @MainActor () -> Void
+    /// Runs work after some seconds on the main actor, unless called off: the real clock, or one a test moves by hand.
+    public typealias Schedule = @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> Cancel
 
     /// - context: the app lock's evaluated context while it is passed (`AppLock.autoUnlockContext as? LAContext`).
     /// - appLockOn: whether the app lock is on (`AppLock.required`).
     public init(fingerprint: String, vault: any MacPasswordKeeping, defaults: UserDefaults = .standard,
                 context: @escaping () -> LAContext?, appLockOn: @escaping () -> Bool,
-                scheduler: (any AutoUnlockScheduling)? = nil) {
+                schedule: Schedule? = nil) {
         self.fingerprint = HostFingerprint.canonical(fingerprint)
         self.vault = vault
         self.defaults = defaults
         self.context = context
         self.appLockOn = appLockOn
-        self.scheduler = scheduler ?? MainActorScheduler()
+        self.schedule = schedule ?? { seconds, action in
+            let task = Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                action()
+            }
+            return { task.cancel() }
+        }
     }
 
     // MARK: State
@@ -138,8 +114,8 @@ public final class AutoUnlockController {
 
     /// The Host's `LOCK_STATE`.
     public func lockStateArrived(_ state: DarkoLockState) {
-        hostAnswerTimer?.cancel()
-        hostAnswerTimer = nil
+        cancelHostAnswerTimer?()
+        cancelHostAnswerTimer = nil
         let previous = lock
         lock = state
         if state.state == .unlocked {
@@ -160,12 +136,12 @@ public final class AutoUnlockController {
     /// it with `LOCK_STATE`; if none comes in `hostAnswerWait`, the notice says this Host can't unlock.
     public func screenLockNoticeArrived(locked: Bool) {
         guard locked else {
-            hostAnswerTimer?.cancel()
-            hostAnswerTimer = nil
+            cancelHostAnswerTimer?()
+            cancelHostAnswerTimer = nil
             return
         }
-        guard lock == nil, hostAnswerTimer == nil, settingOn else { return }
-        hostAnswerTimer = scheduler.schedule(after: AutoUnlockRules.hostAnswerWait) { [weak self] in
+        guard lock == nil, cancelHostAnswerTimer == nil, settingOn else { return }
+        cancelHostAnswerTimer = schedule(AutoUnlockRules.hostAnswerWait) { [weak self] in
             self?.hostAnswerWaitEnded()
         }
     }
@@ -209,8 +185,8 @@ public final class AutoUnlockController {
     /// The session ended: nothing waits for this Host any more.
     public func sessionEnded() {
         finish()
-        hostAnswerTimer?.cancel()
-        hostAnswerTimer = nil
+        cancelHostAnswerTimer?()
+        cancelHostAnswerTimer = nil
         lock = nil
         triedEpoch = nil
         saidNotSent = nil
@@ -267,12 +243,12 @@ public final class AutoUnlockController {
     // MARK: Timers
 
     private func startOutcomeTimer(after seconds: TimeInterval) {
-        outcomeTimer?.cancel()
-        outcomeTimer = scheduler.schedule(after: seconds) { [weak self] in self?.outcomeWaitEnded() }
+        cancelOutcomeTimer?()
+        cancelOutcomeTimer = schedule(seconds) { [weak self] in self?.outcomeWaitEnded() }
     }
 
     private func outcomeWaitEnded() {
-        outcomeTimer = nil
+        cancelOutcomeTimer = nil
         guard inFlight else { return }
         if awaitingTyped {
             // An older Host, or a slow lock screen: wait for the outcome anyway.
@@ -289,7 +265,7 @@ public final class AutoUnlockController {
     }
 
     private func hostAnswerWaitEnded() {
-        hostAnswerTimer = nil
+        cancelHostAnswerTimer = nil
         guard lock == nil, settingOn else { return }
         explainNotSent(.hostCannotUnlock)
     }
@@ -305,8 +281,8 @@ public final class AutoUnlockController {
         inFlight = false
         awaitingTyped = false
         pending = nil
-        outcomeTimer?.cancel()
-        outcomeTimer = nil
+        cancelOutcomeTimer?()
+        cancelOutcomeTimer = nil
     }
 }
 

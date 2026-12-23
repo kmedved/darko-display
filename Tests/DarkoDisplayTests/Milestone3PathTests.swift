@@ -1,20 +1,5 @@
-// darko-display (MIT). Milestone 3 in the iOS app: the nearby links' path rules (USB/AWDL blueprint §4) — a USB
-// session's path goes only with its cable, a cable coming or going leaves any other path alone, a link dial's warm
-// relay is discarded once it is ready (or cancelled) and taken over when the link fails first, and the route reads
-// "Direct · USB" / "Direct · P2P Wi-Fi"; Picture in Picture under App Lock (M3 blueprint §2.3) — off by default, never
-// with a relock of Immediately, stopped and erased the moment App Lock locks, stopped at the lease's deadline, and the
-// return button locking first when a relock is due (AVKit answered only once the renderer has taken the picture
-// away, a gated flush standing in for it); the background with Picture in Picture up never tears the session
-// down, and held keys and buttons are let go before that early return; the Privacy Curtain's per-Mac default and the
-// DEBUG launch fakes behind the UI tests. Carbon Tiers 1–3: the session covering the picture (the Mac's screen locked)
-// stops Picture in Picture and erases it; a session on its cable never moves up to it again; a link that answered while
-// the Mac's user decides is never refused; a Direct Wireless pairing is a link-only dial (no Recent); Tailscale's IPv6
-// addresses are Tailscale's and bracketed before a port; the software keyboard's typing takes the band's latches; the
-// acknowledgements read in paragraphs. Fable review: another Mac's key on a nearby link refuses the link and goes on
-// (never "Key changed"; the direct paths keep it); a failed link with a warm relay tries the remaining LAN and
-// Tailscale addresses first; the nearby links hear the session drop; the Source label under Strict Lossless; a saved
-// Mac's record is rewritten only when something changed; the app's folders and its 10 newest logs; the capsule's
-// auto-hide.
+// darko-display (MIT). The session's paths and nearby links, Picture in Picture under the app lock and over a covered
+// picture, the Privacy Curtain, and the app's folders, logs and floating controls.
 import DarkoCore
 @testable import DarkoDisplay
 import DarkoDirect
@@ -22,7 +7,10 @@ import DarkoRelay
 import DarkoSync
 import DuoDerived
 import Foundation
+import GlassActCore
 import GlassActTransport
+import GlassActWire
+import Network
 import Testing
 
 @MainActor
@@ -30,72 +18,42 @@ import Testing
 struct Milestone3PathTests {
     // MARK: The path after a network change
 
-    @Test("A USB session's path goes only with its cable; a cable alone never moves another path")
-    func networkChangeAndTheCable() {
-        let wifi = NetworkSnapshot(status: .satisfied, interfaces: [.wifi])
-        let wifiWired = NetworkSnapshot(status: .satisfied, interfaces: [.wifi, .wiredEthernet])
-        let cellularWired = NetworkSnapshot(status: .satisfied, interfaces: [.cellular, .wiredEthernet])
-        let cellular = NetworkSnapshot(status: .satisfied, interfaces: [.cellular])
-
-        // USB: the wired interface went, so did the path.
-        #expect(SessionModel.networkChangeNeedsNewPath(route: .link(.usb), dialing: false, from: wifiWired, to: wifi))
-        // USB: Wi-Fi to cellular with the cable still in: the cable's path stands.
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: .link(.usb), dialing: false, from: wifiWired,
-                                                        to: cellularWired))
-        // Any other path: plugging or unplugging the cable alone changes nothing (DirectLinks moves up to it).
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: .direct(.lan), dialing: false, from: wifi, to: wifiWired))
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: .direct(.lan), dialing: false, from: wifiWired, to: wifi))
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: .relay, dialing: false, from: wifiWired, to: wifi))
-        // …but the other interfaces changing still does, cable or not.
-        #expect(SessionModel.networkChangeNeedsNewPath(route: .direct(.lan), dialing: false, from: wifiWired,
-                                                       to: cellularWired))
-        #expect(SessionModel.networkChangeNeedsNewPath(route: .link(.peerToPeer), dialing: false, from: wifi,
-                                                       to: cellular))
-        // No session and no selection: nothing to move.
-        #expect(!SessionModel.networkChangeNeedsNewPath(route: nil, dialing: false, from: wifiWired, to: wifi))
+    struct NetworkChange: Sendable {
+        var route: SessionModel.Route?
+        var dialing = false
+        var from: Set<NWInterface.InterfaceType>
+        /// Empty: offline.
+        var to: Set<NWInterface.InterfaceType>
+        var needsNewPath: Bool
     }
 
-    // MARK: The warm relay beside a link dial
-
-    @Test("Ready: the warm relay is discarded, nothing refused")
-    func standbyDiscardedWhenReady() {
-        var standby = LinkStandby<String, String>()
-        #expect(standby.adopt("usb|Studio|en2", standby: "relay-1") == nil)
-        #expect(standby.isPending)
-        #expect(standby.ready() == "relay-1")
-        #expect(!standby.isPending)
-        // Once ready, a later failure is an ordinary one: no candidate to refuse, no relay to take over.
-        #expect(standby.failed() == nil)
-    }
-
-    @Test("Failed before ready: the candidate to refuse, and the warm relay to fail over to")
-    func standbyTakesOverOnFailure() throws {
-        var standby = LinkStandby<String, String>()
-        standby.adopt("p2p|Studio|awdl0", standby: "relay-2")
-        let first = standby.failed()
-        let failed = try #require(first)
-        #expect(failed.candidate == "p2p|Studio|awdl0")
-        #expect(failed.standby == "relay-2")
-        #expect(!standby.isPending)
-
-        // No relay was connected beside it: refuse the link and redial in full.
-        standby.adopt("usb|Studio|en2", standby: nil)
-        let second = standby.failed()
-        let bare = try #require(second)
-        #expect(bare.candidate == "usb|Studio|en2")
-        #expect(bare.standby == nil)
-    }
-
-    @Test("Cancelled or superseded: the warm relay is discarded")
-    func standbyDiscardedWhenCancelled() {
-        var standby = LinkStandby<String, String>()
-        standby.adopt("usb|Studio|en2", standby: "relay-3")
-        #expect(standby.cancelled() == "relay-3")
-        #expect(standby.failed() == nil)
-        // A new link dial over an old one hands back the old relay, to discard.
-        standby.adopt("usb|Studio|en2", standby: "relay-4")
-        #expect(standby.adopt("p2p|Studio|awdl0", standby: "relay-5") == "relay-4")
-        #expect(standby.ready() == "relay-5")
+    @Test("A path is chosen again only when it may be gone: USB's with its cable, others with the other interfaces",
+          arguments: [
+              NetworkChange(route: .direct(.lan), from: [.wifi], to: [.cellular], needsNewPath: true),
+              NetworkChange(route: nil, dialing: true, from: [.wifi], to: [.cellular], needsNewPath: true),
+              NetworkChange(route: .link(.peerToPeer), from: [.wifi], to: [.cellular], needsNewPath: true),
+              NetworkChange(route: .relay, from: [.wifi], to: [.wifi], needsNewPath: false),
+              // Offline: nothing to dial until a network is back.
+              NetworkChange(route: .relay, from: [.wifi], to: [], needsNewPath: false),
+              // No session and no selection: nothing to move.
+              NetworkChange(route: nil, from: [.wifi], to: [.cellular], needsNewPath: false),
+              NetworkChange(route: nil, from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: false),
+              // USB: its path goes with the cable, whatever Wi-Fi does.
+              NetworkChange(route: .link(.usb), from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: true),
+              NetworkChange(route: .link(.usb), from: [.wifi, .wiredEthernet], to: [.cellular, .wiredEthernet],
+                            needsNewPath: false),
+              // Elsewhere the cable alone changes nothing (DirectLinks moves up to it); the other interfaces do.
+              NetworkChange(route: .direct(.lan), from: [.wifi], to: [.wifi, .wiredEthernet], needsNewPath: false),
+              NetworkChange(route: .direct(.lan), from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: false),
+              NetworkChange(route: .relay, from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: false),
+              NetworkChange(route: .direct(.lan), from: [.wifi, .wiredEthernet], to: [.cellular, .wiredEthernet],
+                            needsNewPath: true),
+          ])
+    func networkChangeNeedsNewPath(_ c: NetworkChange) {
+        let to = NetworkSnapshot(status: c.to.isEmpty ? .unsatisfied : .satisfied, interfaces: c.to)
+        #expect(SessionModel.networkChangeNeedsNewPath(route: c.route, dialing: c.dialing,
+                                                       from: NetworkSnapshot(status: .satisfied, interfaces: c.from),
+                                                       to: to) == c.needsNewPath)
     }
 
     // MARK: The route in words
@@ -317,7 +275,7 @@ struct Milestone3PathTests {
         let model = Fixtures.model()
         #expect(!model.curtainAvailable)
         #expect(!model.setCurtain(true))
-        #expect(!model.curtainWanted)
+        #expect(!model.curtainIsOn)
     }
 
     @Test("A saved Mac's curtain-on-connect is stored with its record, and off leaves the record without it")
@@ -340,77 +298,15 @@ struct Milestone3PathTests {
         let model = Fixtures.model()
         model.applyFake(curtain: DarkoCurtainState(active: false, status: .off, flags: [.locksOnLocalInput]))
         #expect(model.curtainAvailable)
-        #expect(CurtainControl.statusLine(model.curtainState, wanted: model.curtainWanted) == "Off")
+        #expect(CurtainControl.statusLine(model.curtainState, wanted: model.curtainIsOn) == "Off")
         #expect(model.setCurtain(true))
-        #expect(model.curtainWanted)
+        #expect(model.curtainIsOn)
         #expect(model.curtainState?.active == true)
         #expect(CurtainControl.statusLine(model.curtainState, wanted: true) == "Up")
         #expect(model.setCurtain(false))
         #expect(model.curtainState?.active == false)
     }
-
-    @Test("The M3 launch fakes put the session screen up")
-    func launchFakesShowTheSession() {
-        #expect(LaunchFakes.canvasOverride(for: [LaunchFakes.menusFlag]) != nil)
-        #expect(LaunchFakes.canvasOverride(for: [LaunchFakes.curtainFlag]) != nil)
-        #expect(LaunchFakes.canvasOverride(for: []) == nil)
-    }
-
-    @Test("The Recents fake keeps the connect screen up and lists its addresses, in order, unsaved")
-    func recentsFakeSeedsTheConnectScreen() {
-        #expect(LaunchFakes.canvasOverride(for: [LaunchFakes.recentsFlag, "192.0.2.77"]) == nil)
-        #expect(LaunchFakes.recents([LaunchFakes.recentsFlag, "192.0.2.77, studio.local:4500,"])
-                == ["192.0.2.77", "studio.local:4500"])
-        #expect(LaunchFakes.recents([LaunchFakes.recentsFlag, " , "]) == nil)
-        #expect(LaunchFakes.recents([]) == nil)
-        let model = Fixtures.model()
-        model.applyFake(recents: ["192.0.2.77"])
-        #expect(model.recents == ["192.0.2.77"])
-    }
     #endif
-
-    @Test("A manually raised curtain survives same-Mac redials (USB move-up / failover) and clears on disconnect, host change, or takenBack")
-    func curtainRedialMemoryBehavior() {
-        let macA = String(repeating: "a", count: 64)
-        let macB = String(repeating: "b", count: 64)
-        var mem = CurtainRedialMemory()
-
-        // First connect to Mac A with saved default off: stays off.
-        mem.dialWillStart(hostKey: macA)
-        let first = mem.shouldRaiseOnConnect(savedDefault: false)
-        #expect(!first)
-        // User manually raises the curtain.
-        mem.recordChoice(true, hostKey: macA)
-        // USB move-up / failover ends session keeping choice, then redials Mac A.
-        mem.sessionEnded(keepChoice: true)
-        mem.dialWillStart(hostKey: macA)
-        let afterMoveUp = mem.shouldRaiseOnConnect(savedDefault: false)
-        let repeatSameDial = mem.shouldRaiseOnConnect(savedDefault: false)
-        #expect(afterMoveUp)
-        #expect(!repeatSameDial, "only once per dial")
-
-        // Someone at the Mac unlocks locally (`takenBack`): next redial must NOT raise even if savedDefault is true.
-        let taken = DarkoCurtainState(seq: 0, active: false, status: .takenBack)
-        let synced = mem.curtainStateArrived(taken)
-        #expect(synced == false)
-        mem.sessionEnded(keepChoice: true)
-        mem.dialWillStart(hostKey: macA)
-        let afterTakenBack = mem.shouldRaiseOnConnect(savedDefault: true)
-        #expect(!afterTakenBack)
-
-        // Explicit Disconnect clears the run choice so next Connect honors savedDefault again.
-        mem.sessionEnded(keepChoice: false)
-        mem.dialWillStart(hostKey: macA)
-        let afterDisconnect = mem.shouldRaiseOnConnect(savedDefault: true)
-        #expect(afterDisconnect)
-
-        // Manual raise on Mac A does NOT leak when dialing Mac B.
-        mem.recordChoice(true, hostKey: macA)
-        mem.sessionEnded(keepChoice: true)
-        mem.dialWillStart(hostKey: macB)
-        let onOtherMac = mem.shouldRaiseOnConnect(savedDefault: false)
-        #expect(!onOtherMac)
-    }
 
     @Test("Recents preserve and parse IPv6 literals, bracketed IPv6:port, legacy pre-upgrade IPv6:port, IPv4:port, and hostnames")
     func recentsHandleIPv6AndPorts() {
@@ -452,7 +348,7 @@ struct Milestone3PathTests {
         #expect(parsedHost.host == "mac-studio.taild8f5ba.ts.net" && parsedHost.port == "4433")
     }
 
-    // MARK: Carbon Tiers 1–3
+    // MARK: A covered picture
 
     @Test("Covered by the session (the Mac's screen locked): Picture in Picture is erased, stopped and fed nothing")
     func coveredStopsAndErases() {
@@ -525,18 +421,6 @@ struct Milestone3PathTests {
                                                sceneActive: true, pipActive: false))
     }
 
-    @Test("A link that reached the Mac while its user decides is never refused; one that never answered is")
-    func linkAwaitingApprovalIsNotRefused() {
-        #expect(SessionModel.linkAnsweredAwaitingApproval(wasInSession: false, awaitingApproval: true,
-                                                          presentedKey: nil))
-        #expect(SessionModel.linkAnsweredAwaitingApproval(wasInSession: false, awaitingApproval: false,
-                                                          presentedKey: "ab"))
-        #expect(!SessionModel.linkAnsweredAwaitingApproval(wasInSession: false, awaitingApproval: false,
-                                                           presentedKey: nil))
-        #expect(!SessionModel.linkAnsweredAwaitingApproval(wasInSession: true, awaitingApproval: false,
-                                                           presentedKey: "ab"))
-    }
-
     @Test("A Direct Wireless pairing is a link-only dial: its Bonjour name goes into no Recent")
     func pairingIsLinkOnly() {
         let model = Fixtures.model()
@@ -607,51 +491,29 @@ struct Milestone3PathTests {
         #expect(sink.events.suffix(2).allSatisfy { UInt32(truncatingIfNeeded: $0.a) == shift })
     }
 
-    // MARK: Fable review: the paths after a link fails
+    // MARK: The paths after a link fails
 
-    @Test("Another Mac's key on a nearby link is “not that Mac” for a pinned dial; elsewhere it is Key changed")
-    func wrongKeyOnALink() {
-        #expect(SessionModel.wrongKeyMeansAnotherMac(route: .link(.usb), pinned: true, linkOnly: false))
-        #expect(SessionModel.wrongKeyMeansAnotherMac(route: .link(.peerToPeer), pinned: true, linkOnly: false))
-        // A Direct Wireless row dialed on its own: its pin is that row's own, and it has no other path.
-        #expect(!SessionModel.wrongKeyMeansAnotherMac(route: .link(.peerToPeer), pinned: true, linkOnly: true))
-        // Trust on first use has no key to compare.
-        #expect(!SessionModel.wrongKeyMeansAnotherMac(route: .link(.usb), pinned: false, linkOnly: false))
-        // Direct, Tailscale and relay dials reach the Mac's own address or room: the real alert.
-        #expect(!SessionModel.wrongKeyMeansAnotherMac(route: .direct(.lan), pinned: true, linkOnly: false))
-        #expect(!SessionModel.wrongKeyMeansAnotherMac(route: .direct(.tailscale), pinned: true, linkOnly: false))
-        #expect(!SessionModel.wrongKeyMeansAnotherMac(route: .relay, pinned: true, linkOnly: false))
-        #expect(!SessionModel.wrongKeyMeansAnotherMac(route: nil, pinned: true, linkOnly: false))
-    }
-
-    @Test("A failed link with a warm relay tries the remaining LAN and Tailscale addresses before the relay")
-    func remainingDirectBeforeTheStandby() {
-        #expect(SessionModel.linkFailover(remainingDirect: 2, warmStandby: true) == .directFirst)
-        #expect(SessionModel.linkFailover(remainingDirect: 0, warmStandby: true) == .standby)
-        #expect(SessionModel.linkFailover(remainingDirect: 2, warmStandby: false) == .redial)
-        #expect(SessionModel.linkFailover(remainingDirect: 0, warmStandby: false) == .redial)
-
-        let lan = HostAddress(kind: .lan, host: "192.168.1.20")
-        let tailscale = HostAddress(kind: .tailscale, host: "100.101.1.2")
-        let magic = HostAddress(kind: .magicDNS, host: "studio.tail1234.ts.net")
-        let wifi = NetworkSnapshot(status: .satisfied, interfaces: [.wifi])
-        let cellular = NetworkSnapshot(status: .satisfied, interfaces: [.cellular])
-        // USB comes first in the plan: every address is still to try, LAN first, then Tailscale and MagicDNS.
-        #expect(SessionModel.directAddresses(after: .usb, addresses: [tailscale, lan, magic], network: wifi)
-            == [lan, tailscale, magic])
-        // Direct Wireless comes after the LAN addresses: Tailscale and MagicDNS are left.
-        #expect(SessionModel.directAddresses(after: .peerToPeer, addresses: [tailscale, lan, magic], network: wifi)
-            == [tailscale, magic])
-        // On cellular there is no LAN to try.
-        #expect(SessionModel.directAddresses(after: .usb, addresses: [lan, tailscale], network: cellular)
-            == [tailscale])
-        #expect(SessionModel.directAddresses(after: .usb, addresses: [], network: wifi).isEmpty)
+    @Test("Another Mac's key on a nearby link is “not that Mac” for a pinned dial; elsewhere it is Key changed",
+          arguments: [
+              (.link(.usb), true, false, true),
+              (.link(.peerToPeer), true, false, true),
+              // A Direct Wireless row dialed on its own: its pin is that row's own, and it has no other path.
+              (.link(.peerToPeer), true, true, false),
+              // Trust on first use has no key to compare.
+              (.link(.usb), false, false, false),
+              // Direct, Tailscale and relay dials reach the Mac's own address or room: the real alert.
+              (.direct(.lan), true, false, false),
+              (.direct(.tailscale), true, false, false),
+              (.relay, true, false, false),
+              (nil, true, false, false),
+          ] as [(SessionModel.Route?, Bool, Bool, Bool)])
+    func wrongKeyOnALink(route: SessionModel.Route?, pinned: Bool, linkOnly: Bool, anotherMac: Bool) {
+        #expect(SessionModel.wrongKeyMeansAnotherMac(route: route, pinned: pinned, linkOnly: linkOnly) == anotherMac)
     }
 
     @Test("A pinned dial meeting another Mac's key on a link moves on without “Key changed”; a direct path keeps it")
     func wrongKeyOnALinkMovesOn() {
-        let model = SessionModel.testing(name: "wrongKeyOnALinkMovesOn", idleDirectLinks: true,
-                                         startsControllers: false)
+        let model = Fixtures.model(idleDirectLinks: true)
         model.setLocked(false)
         let pinned = String(repeating: "ab", count: 32), other = String(repeating: "cd", count: 32)
         model.host = "192.0.2.41"
@@ -684,8 +546,7 @@ struct Milestone3PathTests {
 
     @Test("A session that fails or drops tells the nearby links it is no longer connected")
     func dropResetsTheLinksConnected() {
-        let model = SessionModel.testing(name: "dropResetsTheLinksConnected", idleDirectLinks: true,
-                                         startsControllers: false)
+        let model = Fixtures.model(idleDirectLinks: true)
         model.setLocked(false)
         model.host = "192.0.2.42"
         model.hostKey = String(repeating: "ef", count: 32)
@@ -699,7 +560,47 @@ struct Milestone3PathTests {
         #expect(model.directLinks?.isConnected == false)
     }
 
-    // MARK: Fable review: the Source label, the directory, the app's folders, the capsule
+    @Test("A drop forgets what the lost connection's Mac said about its screen: the redial's Mac says it anew",
+          arguments: [HostNotice.screenLocked, HostNotice.sessionOffScreen])
+    func dropForgetsTheHostNotice(_ notice: UInt8) {
+        let model = Fixtures.model("dropForgetsTheHostNotice\(notice)")
+        model.setLocked(false)
+        model.host = "192.0.2.43"
+        model.hostKey = String(repeating: "ef", count: 32)
+        model.connect()
+        model.controller?.onHostNotice?(notice)
+        #expect(model.macScreenLocked == (notice == HostNotice.screenLocked))
+        #expect((model.hostNotice != nil) == (notice == HostNotice.sessionOffScreen))
+        #expect(model.pipConditions.covered)
+
+        model.controller?.onConnectionFailed?()
+        #expect(!model.macScreenLocked)
+        #expect(model.hostNotice == nil)
+        #expect(!model.pipConditions.covered)
+        model.cancel()
+    }
+
+    @Test("The session shows at the first picture after the handshake, and not at one before it")
+    func showsAtTheFirstPicture() {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        model.host = "192.0.2.44"
+        model.hostKey = String(repeating: "ef", count: 32)
+        model.connect()
+        let grid = TileGrid(width: 640, height: 480)
+        model.controller?.onPictureReady?(grid)
+        #expect(model.phase == .connecting)
+        model.controller?.onConfigured?(grid)
+        #expect(model.phase == .loadingPicture && model.grid == nil)
+        model.controller?.onPictureReady?(grid)
+        #expect(model.phase == .inSession)
+        #expect(model.grid == grid)
+        #expect(model.inputGate.isOpen)
+        model.cancel()
+        #expect(model.phase == .idle && model.grid == nil)
+    }
+
+    // MARK: The Source label, the directory, the app's folders, the capsule
 
     @Test("Under Strict Lossless a Scale Source is shown (and named) as Native; every other Source as itself")
     func effectiveSourceUnderStrict() {
@@ -784,7 +685,7 @@ struct Milestone3PathTests {
     @Test("The floating capsule hides after its idle time in a session, never with something over it, and comes back")
     func controlsAutoHide() async {
         let hide = ControlsAutoHide(enabled: true)
-        hide.delay = .milliseconds(40)
+        hide.delay = 0.04
         hide.assistiveTechnologyRunning = { false }
         var may = true
         hide.mayHide = { may }
@@ -870,7 +771,6 @@ final class FakePiPController: PiPControlling {
     var canStartPictureInPictureAutomaticallyFromInline = false
     private(set) var starts = 0
     private(set) var stops = 0
-    private(set) var invalidations = 0
     var onStop: (() -> Void)?
 
     func startPictureInPicture() { starts += 1 }
@@ -880,7 +780,7 @@ final class FakePiPController: PiPControlling {
         stops += 1
     }
 
-    func invalidatePlaybackState() { invalidations += 1 }
+    func invalidatePlaybackState() {}
 }
 
 /// One window's Picture in Picture with a fake controller, a recorded feeder, App Lock as the test sets it and a

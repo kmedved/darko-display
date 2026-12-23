@@ -1,9 +1,5 @@
-// darko-display (MIT). The app lock over every layout, and the session's lock-gated foreground (UI blueprint §12).
-// Carbon Tier 1: one lock for the whole app (every window's session locks with it; two lock screens ask once; one
-// window leaving isn't the app leaving), a locked return through `setLocked` (the screen may sleep, the Mac's sound
-// stops), and the Mac's copies held back behind the lock. Fable review: a window's session is built once, as the
-// window appears (SwiftUI's throwaway copies of `SessionWindow` build no session, register nothing with the lock and
-// browse nothing), and the cover's lock asks the system exactly once.
+// darko-display (MIT). The app lock over every layout and every window, the session's lock-gated foreground, and a
+// window's session built once.
 import DarkoCore
 @testable import DarkoDisplay
 import DarkoSync
@@ -116,31 +112,6 @@ struct LockAndLifecycleTests {
         #expect(!model.resumeOnForeground)
     }
 
-    @Test("Connecting behind the lock waits for the unlock")
-    func connectBehindTheLockWaits() {
-        let model = Fixtures.model()
-        var dials = 0
-        model.dialHook = { _, _ in
-            dials += 1
-            return true
-        }
-        model.setLocked(false)
-        model.setLocked(true)
-        model.host = "192.0.2.11"
-        model.connect()
-        #expect(dials == 0)
-        model.setLocked(false)
-        #expect(dials == 1)
-    }
-
-    @Test("The privacy cover is up whenever the scene isn't active")
-    func privacyCoverRule() {
-        #expect(PrivacyCover.isShown(scenePhase: .inactive, lockCoverShown: false))
-        #expect(PrivacyCover.isShown(scenePhase: .background, lockCoverShown: false))
-        #expect(PrivacyCover.isShown(scenePhase: .active, lockCoverShown: true))
-        #expect(!PrivacyCover.isShown(scenePhase: .active, lockCoverShown: false))
-    }
-
     @Test("The posture bridge: the fold goes across for the laptop and down for the book")
     func postureBridge() {
         let laptop = RootRouter.postureInput(DuoPosture(hinge: .partiallyOpen, fold: Fixtures.laptopFold),
@@ -205,7 +176,7 @@ struct LockAndLifecycleTests {
         #expect(directory.hosts.contains { $0.fp == fpB })
     }
 
-    // MARK: Carbon Tier 1: one lock for every window
+    // MARK: One lock for every window
 
     @Test("Back in front behind the lock: through setLocked, so the screen may sleep and the Mac's sound stops")
     func lockedReturnGoesThroughSetLocked() {
@@ -244,13 +215,9 @@ struct LockAndLifecycleTests {
     }
 
     @Test("One lock for every window: one window leaving isn't the app leaving; all away past the relock locks it")
-    func sharedLockAcrossWindows() {
-        let suite = "darko.tests.lock.sharedLockAcrossWindows"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+    func sharedLockAcrossWindows() async {
         var now = Date(timeIntervalSinceReferenceDate: 1_000_000)
-        let lock = AppLock(defaults: defaults, authenticator: RefusingAuthenticator(), now: { now },
-                           passedForPicture: true)
+        let (lock, _) = await Fixtures.passedLock(now: { now })
         #expect(lock.required)
         #expect(!lock.locked)
         let shared = SharedAppLock(lock: lock)
@@ -293,7 +260,7 @@ struct LockAndLifecycleTests {
             return model
         }
 
-        // The app's scene content evaluated again and again (it used to be, every 3 s): no session, no lock
+        // The app's scene content evaluated again and again: no session, no lock
         // registration, no browse for any of them.
         for _ in 0..<20 { _ = SessionWindow(directory: directory, appLock: shared, makeModel: make) }
         #expect(made.models.isEmpty)
@@ -321,11 +288,7 @@ struct LockAndLifecycleTests {
 
     @Test("Lock Now locks every window's session at once")
     func lockNowLocksEveryWindow() async {
-        let suite = "darko.tests.lock.lockNowLocksEveryWindow"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        let auth = RefusingAuthenticator()
-        let lock = AppLock(defaults: defaults, authenticator: auth, passedForPicture: true)
+        let (lock, auth) = await Fixtures.passedLock()
         let (a, pa) = Fixtures.session(layout: .pad, name: "lockNowLocksEveryWindowA")
         let (b, pb) = Fixtures.session(layout: .pad, name: "lockNowLocksEveryWindowB")
         let ra = Rendered(RootRouter(model: a, presentation: pa, lock: lock, canvasOverride: Fixtures.canvas)

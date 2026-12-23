@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/HostShutdown.swift at 16a7d44 (and VirtualStage.swift's EmergencySnapshot and emergencyRestore). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(macOS); a main-actor class instead of a package enum, holding the restore closure (WindowAaResizer.restoreAll) where Sill held its StreamCoordinator, with the watchdog's length, the exit and the watchdog's hard exit injectable (tests); the watchdog ends the process with _exit (hardExit), not exit, so no atexit handler (the emergency restore writing into the same wedged app, stdio's locks) can run on its thread and hang it; the quit path's watchdog is cancelled once the restore returns, and its work item is made off the main actor; installKeyRelease and the key-release path are dropped; print is replaced by an injected log; EmergencySnapshot is the public WindowAaEmergency with arm/disarm/restore, its atexit handler installed once (it runs at an orderly exit, never from the watchdog).
+// Derived from Sill (github.com/Saffsanity/sill) Sources/SillHost/HostShutdown.swift and Sources/SillHost/VirtualStage.swift (EmergencySnapshot, emergencyRestore) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(macOS)
@@ -13,7 +13,7 @@ import Foundation
 /// device's size.
 ///
 /// The app's Quit (NSApp.terminate: the menu, logout, "Quit & Reopen"; `willTerminateNotification`)
-/// comes through `releaseForQuit` instead, and AppKit does the exit. A crash, SIGKILL or power loss
+/// comes through `releaseForQuit` instead, and AppKit does the exit. A crash or SIGKILL
 /// cannot be caught: `WindowLedgerStore.recoverAtLaunch` undoes those at the next launch.
 ///
 /// Threading: the signal sources fire on the main queue, i.e. on the main thread at a point where no
@@ -88,7 +88,7 @@ public final class WindowAaShutdown {
     /// leaves at once; the watchdog leaves if the restore hangs.
     public func handleSignal(_ sig: Int32) {
         let code = Self.exitCode(for: sig)
-        if began { exit(code); return }   // a second Ctrl-C leaves at once
+        if began { exit(code); return }
         began = true
         log("Shutting down on signal \(sig): putting every window per-window Aa moved back.")
         // Off the main queue, so a stuck AX call cannot hold the exit hostage. It `_exit`s: no atexit

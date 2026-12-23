@@ -1,5 +1,5 @@
-// darko-display (MIT). One Pion ICE agent (Go/DarkoICE, `darko_ice.h`) as Glass Act's packet path (DESIGN §6.10,
-// transport blueprint §3.4): QUIC runs over the agent's selected pair unchanged.
+// darko-display (MIT). One Pion ICE agent (Go/DarkoICE, `darko_ice.h`) as Glass Act's packet path: QUIC runs over the
+// agent's selected pair unchanged.
 //
 // Threading: DarkoICE calls back on Go-owned threads. Every callback here only hops (a dispatch `async`, or
 // `add(data:)` on a user-data source) and returns, so `darko_ice_close`, which waits for callbacks in flight,
@@ -39,24 +39,14 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
         public var isConnected: Bool { self == .connected || self == .completed }
     }
 
-    /// What one agent gathers and how it checks.
+    /// What one agent gathers.
     public struct Options: Sendable {
-        public var role: Role
-        /// The Worker's STUN/TURN servers; empty: host candidates only.
-        public var iceServers: [ICEServer]
-        /// The largest datagram (`darko_ice_config_t.max_packet`, ≥ 1200). QUIC is told the same.
-        public var maxPacket: Int
         /// Relay candidates only (forced TURN).
         public var relayOnly: Bool
         /// Also gather on loopback (tests).
         public var includeLoopback: Bool
         /// No IPv6 candidates, no TURN over IPv6.
         public var ipv4Only: Bool
-        /// 0 = DarkoICE's defaults: 200 ms, 5 s, 15 s and 2 s.
-        public var checkIntervalMS: UInt32 = 0
-        public var disconnectedTimeoutMS: UInt32 = 0
-        public var failedTimeoutMS: UInt32 = 0
-        public var keepaliveMS: UInt32 = 0
         #if DEBUG
         /// TESTS ONLY (`DARKO_ICE_FLAG_INSECURE_TURN_TLS`): skip certificate checks for `turns:` / DTLS TURN, for
         /// Go/DarkoICE/cmd/turnd's self-signed certificate. Doesn't exist in Release builds, so shipping code can't
@@ -64,11 +54,7 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
         public var insecureTurnTLS = false
         #endif
 
-        public init(role: Role, iceServers: [ICEServer] = [], maxPacket: Int = ICEPacketTransport.defaultMaxPacket,
-                    relayOnly: Bool = false, includeLoopback: Bool = false, ipv4Only: Bool = false) {
-            self.role = role
-            self.iceServers = iceServers
-            self.maxPacket = maxPacket
+        public init(relayOnly: Bool = false, includeLoopback: Bool = false, ipv4Only: Bool = false) {
             self.relayOnly = relayOnly
             self.includeLoopback = includeLoopback
             self.ipv4Only = ipv4Only
@@ -86,25 +72,32 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
         }
     }
 
-    /// The selected candidate pair (`darko_ice_path_t`).
-    public struct SelectedPair: Equatable, Sendable {
-        public var route: PacketPathInfo.Route
-        public var relayProtocol: PacketPathInfo.RelayProtocol
-        /// `DARKO_ICE_ROUTE_*` as DarkoICE reported it (host, srflx, prflx, relay).
-        public var rawRoute: UInt32
-        public var localIsIPv6: Bool
-        /// Latest STUN round trip on the pair; 0 until measured.
-        public var rttUS: UInt64
-        public var localAddress: String
-        public var remoteAddress: String
+    /// The selected candidate pair, as QUIC sees it.
+    fileprivate struct SelectedPath: Equatable, Sendable {
+        var info: PacketPathInfo
+        /// "ip:port", or "ice" with no pair yet.
+        var peer: String
 
-        public var pathInfo: PacketPathInfo {
-            PacketPathInfo(kind: .ice, route: route, relayProtocol: relayProtocol, isRemotePath: true)
+        /// Copies `path`, which is valid only during the callback that hands it over.
+        init(_ path: darko_ice_path_t) {
+            let relay: PacketPathInfo.RelayProtocol = switch Int(path.relay_protocol) {
+            case Int(DARKO_ICE_RELAY_UDP): .udp
+            case Int(DARKO_ICE_RELAY_TCP): .tcp
+            case Int(DARKO_ICE_RELAY_TLS): .tls
+            case Int(DARKO_ICE_RELAY_DTLS): .dtls
+            default: .none
+            }
+            info = PacketPathInfo(kind: .ice, route: path.relayed != 0 ? .relayed : .direct, relayProtocol: relay,
+                                  isRemotePath: true)
+            peer = withUnsafeBytes(of: path.remote_addr) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+
+        init() {
+            info = PacketPathInfo(kind: .ice, route: .direct, relayProtocol: .none, isRemotePath: true)
+            peer = "ice"
         }
     }
 
-    /// 1200: QUIC's minimum, so a TURN ChannelData frame (+4) over IPv6 (+48) still fits a 1280-byte MTU.
-    public static let defaultMaxPacket = 1200
     static let batchSlots = 64
     static let slotBytes = 1500
     /// How long a cancelled agent lingers before closing, so QUIC's last packets (CONNECTION_CLOSE) leave the
@@ -113,9 +106,10 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
 
     // MARK: PacketTransport
 
-    public let maxPacket: Int
-    public var pathInfo: PacketPathInfo { lock.withLock { pathInfoValue } }
-    public var peerDescription: String { lock.withLock { peerDescriptionValue } }
+    /// QUIC's minimum, so a TURN ChannelData frame (+4) over IPv6 (+48) still fits a 1280-byte MTU.
+    public let maxPacket = 1200
+    public var pathInfo: PacketPathInfo { lock.withLock { selected.info } }
+    public var peerDescription: String { lock.withLock { selected.peer } }
     public var onPacket: ((_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int, _ nowUS: UInt64) -> Void)? {
         get { lock.withLock { packetCallbacks.packet } }
         set { replacePacketCallbacks { $0.packet = newValue } }
@@ -138,11 +132,9 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     /// A local candidate to trickle (`nil`: gathering is done — send end-of-candidates).
     public var onLocalCandidate: ((String?) -> Void)?
     public var onStateChange: ((State) -> Void)?
-    public let role: Role
     /// Where `onLocalCandidate` and `onStateChange` fire.
-    public let eventQueue: DispatchQueue
+    private let eventQueue: DispatchQueue
 
-    public var state: State { lock.withLock { stateValue } }
     public var isCancelled: Bool { lock.withLock { cancelled } }
 
     /// Fires once, on `eventQueue`, when `cancel()` runs (whoever calls it): `ICESession` ends its relay session
@@ -157,7 +149,6 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     private let bridge: Bridge
     private let rxBuffer: UnsafeMutablePointer<UInt8>
     private let rxLengths: UnsafeMutablePointer<UInt16>
-    private let closed = DispatchGroup()
 
     /// The `PacketTransport` callbacks (under `lock`).
     private struct PacketCallbacks {
@@ -172,54 +163,43 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     /// `cancelled`, readable per packet for the cost of an unfair lock: a cancel from inside `onPacket` stops the
     /// rest of that batch.
     private let cancelFlag = OSAllocatedUnfairLock(initialState: false)
-    private var pathInfoValue = PacketPathInfo(kind: .ice, route: .direct, relayProtocol: .none, isRemotePath: true)
-    private var peerDescriptionValue = "ice"
-    private var selected: SelectedPair?
-    private var stateValue = State.new
+    private var selected = SelectedPath()
     private var packetQueue: DispatchQueue?
     private var cancelled = false
     private var failureBeforeStart: String?
-    /// `packetQueue` only: datagrams `darko_ice_send` refused (over `maxPacket`, or closed).
-    private(set) var refusedSends = 0
 
-    public init(options: Options, eventQueue: DispatchQueue = DispatchQueue(label: "darko.ice.events")) throws {
+    /// `iceServers`: the Worker's STUN/TURN servers; empty: host candidates only.
+    public init(role: Role, iceServers: [ICEServer] = [], options: Options = Options(),
+                eventQueue: DispatchQueue = DispatchQueue(label: "darko.ice.events")) throws {
         let bridge = Bridge(eventQueue: eventQueue)
         let context = Unmanaged.passRetained(bridge) // released only after darko_ice_close returns
         var config = darko_ice_config_t()
-        config.role = UInt32(options.role == .controlling ? DARKO_ICE_CONTROLLING : DARKO_ICE_CONTROLLED)
-        config.max_packet = UInt32(clamping: options.maxPacket)
+        config.role = UInt32(role == .controlling ? DARKO_ICE_CONTROLLING : DARKO_ICE_CONTROLLED)
+        config.max_packet = UInt32(maxPacket)
         config.flags = options.flags
-        config.check_interval_ms = options.checkIntervalMS
-        config.disconnected_timeout_ms = options.disconnectedTimeoutMS
-        config.failed_timeout_ms = options.failedTimeoutMS
-        config.keepalive_ms = options.keepaliveMS
         let callbacks = Bridge.callbacks(context: context.toOpaque())
         var error = [CChar](repeating: 0, count: 256)
-        let json = ICEServer.json(options.iceServers)
+        let json = ICEServer.json(iceServers)
         let h = json.withCString { servers -> darko_ice_t in
             config.ice_servers_json = servers
             return darko_ice_new(&config, callbacks, &error, error.count)
         }
         guard h != 0 else {
             context.release()
-            let reason = error.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-            throw ICETransportError.createFailed(reason)
+            throw ICETransportError.createFailed(Self.string(error))
         }
         handle = h
         self.bridge = bridge
-        self.role = options.role
         self.eventQueue = eventQueue
-        maxPacket = options.maxPacket
         rxBuffer = .allocate(capacity: Self.batchSlots * Self.slotBytes)
         rxLengths = .allocate(capacity: Self.batchSlots)
-        closed.enter()
         bridge.owner = self // before any call that can start callbacks
     }
 
     deinit {
         if !cancelled {
             bridge.uninstall()
-            Self.close(handle: handle, bridge: bridge, group: closed, linger: 0)
+            Self.close(handle: handle, bridge: bridge, linger: 0)
         }
         rxBuffer.deallocate()
         rxLengths.deallocate()
@@ -259,21 +239,6 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
         guard result == 0 else { throw ICETransportError.callFailed("connect") }
     }
 
-    /// ICE restart in place (new credentials, candidates dropped; the datagram path survives): then read
-    /// `localCredentials()`, `gather()`, and `connect` with the peer's new credentials. Empty `iceServers` keeps them.
-    public func restart(iceServers: [ICEServer] = []) throws {
-        let json = ICEServer.json(iceServers)
-        let result = json.withCString { darko_ice_restart(handle, json.isEmpty ? nil : $0) }
-        guard result == 0 else { throw ICETransportError.callFailed("restart") }
-    }
-
-    /// The selected pair now, if any (queried from DarkoICE).
-    public var selectedPair: SelectedPair? {
-        var path = darko_ice_path_t()
-        guard darko_ice_selected_path(handle, &path) == 0 else { return lock.withLock { selected } }
-        return Self.pair(from: path)
-    }
-
     // MARK: - PacketTransport
 
     public func start(on queue: DispatchQueue) {
@@ -297,7 +262,7 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
     }
 
     public func send(_ bytes: UnsafePointer<UInt8>, count: Int) {
-        if darko_ice_send(handle, bytes, count) != 0 { refusedSends &+= 1 }
+        _ = darko_ice_send(handle, bytes, count)
     }
 
     /// Stops the path: nothing fires after it (packet callbacks are released on the packet queue). The agent closes
@@ -322,12 +287,7 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
             onStateChange = nil
             hook?()
         }
-        Self.close(handle: handle, bridge: bridge, group: closed, linger: Self.closeLingerS)
-    }
-
-    /// Tests: blocks until `darko_ice_close` has returned (after `cancel()`).
-    func waitUntilClosed(timeout: Double) -> Bool {
-        closed.wait(timeout: .now() + timeout) == .success
+        Self.close(handle: handle, bridge: bridge, linger: Self.closeLingerS)
     }
 
     private func releasePacketCallbacks() {
@@ -343,11 +303,10 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
         }
     }
 
-    private static func close(handle: darko_ice_t, bridge: Bridge, group: DispatchGroup, linger: Double) {
+    private static func close(handle: darko_ice_t, bridge: Bridge, linger: Double) {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + linger) {
             darko_ice_close(handle) // no callback runs after this returns
             Unmanaged.passUnretained(bridge).release()
-            group.leave()
         }
     }
 
@@ -378,25 +337,21 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
 
     fileprivate func handleState(_ raw: UInt32) {
         guard let state = State(rawValue: raw) else { return }
-        lock.withLock { stateValue = state }
-        if state.isConnected, let pair = selectedPair { handleSelectedPair(pair) }
+        var path = darko_ice_path_t()
+        if state.isConnected, darko_ice_selected_path(handle, &path) == 0 { handleSelectedPath(SelectedPath(path)) }
         onStateChange?(state)
         if state == .failed || state == .closed { deliverFailure("ICE \(state)") }
     }
 
-    fileprivate func handleSelectedPair(_ pair: SelectedPair) {
-        let (queue, changed): (DispatchQueue?, Bool) = lock.withLock {
-            let changed = selected != pair
-            selected = pair
-            pathInfoValue = pair.pathInfo
-            peerDescriptionValue = pair.remoteAddress.isEmpty ? "ice" : pair.remoteAddress
-            return (cancelled ? nil : packetQueue, changed)
+    fileprivate func handleSelectedPath(_ path: SelectedPath) {
+        let queue: DispatchQueue? = lock.withLock {
+            guard path != selected else { return nil }
+            selected = path
+            return cancelled ? nil : packetQueue
         }
-        guard changed, let queue else { return }
-        let info = pair.pathInfo
-        queue.async { [weak self] in
+        queue?.async { [weak self] in
             guard let self, !self.isCancelled else { return }
-            self.onPathChange?(info)
+            self.onPathChange?(path.info)
         }
     }
 
@@ -416,32 +371,12 @@ public final class ICEPacketTransport: PacketTransport, @unchecked Sendable {
         }
     }
 
-    // MARK: - C helpers
-
-    fileprivate static func pair(from path: darko_ice_path_t) -> SelectedPair {
-        let route: PacketPathInfo.Route = path.route == UInt32(DARKO_ICE_ROUTE_RELAY) ? .relayed : .direct
-        let relay: PacketPathInfo.RelayProtocol
-        switch Int(path.relay_protocol) {
-        case Int(DARKO_ICE_RELAY_UDP): relay = .udp
-        case Int(DARKO_ICE_RELAY_TCP): relay = .tcp
-        case Int(DARKO_ICE_RELAY_TLS): relay = .tls
-        case Int(DARKO_ICE_RELAY_DTLS): relay = .dtls
-        default: relay = .none
-        }
-        return SelectedPair(route: route, relayProtocol: relay, rawRoute: path.route, localIsIPv6: path.local_is_ipv6 != 0,
-                            rttUS: path.rtt_us, localAddress: tupleString(path.local_addr),
-                            remoteAddress: tupleString(path.remote_addr))
-    }
-
     private static func string(_ buffer: [CChar]) -> String {
         buffer.withUnsafeBufferPointer { raw in
             String(decoding: raw.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }
     }
 
-    private static func tupleString<T>(_ tuple: T) -> String {
-        withUnsafeBytes(of: tuple) { raw in String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self) }
-    }
 }
 
 /// The C callbacks' context: retained for the agent's whole life (until `darko_ice_close` returns), so a callback
@@ -486,8 +421,8 @@ private final class Bridge: @unchecked Sendable {
         eventQueue.async { [weak owner] in owner?.handleLocalCandidate(candidate) }
     }
 
-    func selectedPath(_ pair: ICEPacketTransport.SelectedPair) {
-        eventQueue.async { [weak owner] in owner?.handleSelectedPair(pair) }
+    func selectedPath(_ path: ICEPacketTransport.SelectedPath) {
+        eventQueue.async { [weak owner] in owner?.handleSelectedPath(path) }
     }
 
     static func callbacks(context: UnsafeMutableRawPointer) -> darko_ice_callbacks_t {
@@ -504,8 +439,7 @@ private final class Bridge: @unchecked Sendable {
         }
         cb.on_selected_path = { ctx, path in
             guard let ctx, let path else { return }
-            let pair = ICEPacketTransport.pair(from: path.pointee) // copied: `path` is valid only during the call
-            Unmanaged<Bridge>.fromOpaque(ctx).takeUnretainedValue().selectedPath(pair)
+            Unmanaged<Bridge>.fromOpaque(ctx).takeUnretainedValue().selectedPath(.init(path.pointee))
         }
         cb.on_readable = { ctx in
             guard let ctx else { return }

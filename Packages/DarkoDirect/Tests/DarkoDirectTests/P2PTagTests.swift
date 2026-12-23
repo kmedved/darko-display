@@ -1,9 +1,16 @@
-// darko-display (MIT). The Direct Wireless privacy tag (M3 blueprint §3.3). The golden vectors come from Python's
+// darko-display (MIT). The Direct Wireless privacy tag. The golden vectors come from Python's
 // `hmac` / `hashlib` / `base64.urlsafe_b64encode`:
 //   key = sha256(b"darko-display.p2p.v1|" + fp).digest()
 //   tag = urlsafe_b64encode(nonce + hmac.new(key, nonce, sha256).digest()[:8]).rstrip("=")
 @testable import DarkoDirect
 import Testing
+
+extension P2PTag {
+    /// The tag for `fingerprint` with a fresh random nonce.
+    static func make(fingerprint: String) -> String {
+        make(fingerprint: fingerprint, nonce: (0..<nonceBytes).map { _ in UInt8.random(in: 0...255) })
+    }
+}
 
 struct P2PTagTests {
     static let fpA = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -29,12 +36,6 @@ struct P2PTagTests {
         }
     }
 
-    @Test func tagRotatesWithItsNonce() {
-        let tags = Set((0..<100).map { _ in P2PTag.make(fingerprint: Self.fpA) })
-        #expect(tags.count == 100, "a fresh nonce every registration")
-        #expect(tags.allSatisfy { P2PTag.verify($0, fingerprint: Self.fpA) })
-    }
-
     @Test func wrongFingerprintNeverMatches() {
         let tag = P2PTag.make(fingerprint: Self.fpA)
         #expect(!P2PTag.verify(tag, fingerprint: Self.fpB))
@@ -54,14 +55,5 @@ struct P2PTagTests {
                     "AAECAwQFBgdXoowoY1oV+A", "!!ECAwQFBgdXoowoY1oV8A"] {
             #expect(!P2PTag.verify(bad, fingerprint: Self.fpA), "\(bad)")
         }
-    }
-
-    @Test func constantTimeCompare() {
-        let a: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
-        #expect(P2PTag.constantTimeEqual(a, a))
-        #expect(!P2PTag.constantTimeEqual(a, [0, 2, 3, 4, 5, 6, 7, 8]), "differs first")
-        #expect(!P2PTag.constantTimeEqual(a, [1, 2, 3, 4, 5, 6, 7, 9]), "differs last")
-        #expect(!P2PTag.constantTimeEqual(a, Array(a.prefix(7))), "lengths differ")
-        #expect(P2PTag.constantTimeEqual([], []))
     }
 }

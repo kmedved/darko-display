@@ -1,8 +1,8 @@
-// 3-Mode Fidelity (engine blueprint §4, UI blueprint §11). The modes, the Compressed parameters, what the Host
+// 3-Mode Fidelity. The modes, the Compressed parameters, what the Host
 // reports back, and what a Viewer does instead when the Host is a stock Glass Act Host (no `DarkoWire.capsBit`).
 
 /// The user's picture-fidelity choice. Raw values are the `FIDELITY_SET.mode` / `FIDELITY_STATE.mode` bytes.
-public enum FidelityMode: UInt8, Codable, Sendable, CaseIterable {
+public enum FidelityMode: UInt8, Codable, Sendable, CaseIterable, DarkoWireField {
     /// Glass Act's own behaviour: lossless tiles, HEVC/AV1 overlay for motion, a q90 first paint.
     case hybridAuto = 0
     /// Every presented pixel is exact (relative to the 8-bit sRGB capture): no video, no lossy first paint, no
@@ -27,7 +27,7 @@ public enum FidelityMode: UInt8, Codable, Sendable, CaseIterable {
 /// The Compressed mode's knobs (`FIDELITY_SET` fields). Zeros mean automatic (no cap of ours) and a capture scale
 /// of 0 or 100 means native: both stay valid, in `init` and on the wire. Compressed starts from `default`, the
 /// weak-link ceilings, not from `automatic`, which caps nothing. Preset numbers must come from `glassact-bench`
-/// measurements before they ship (engine blueprint §4e).
+/// measurements before they ship.
 public struct CompressedParams: Equatable, Sendable, Codable {
     /// Video bitrate ceiling, kbit/s; 0 = the Host's own controller decides.
     public var maxVideoKbps: UInt32
@@ -49,8 +49,7 @@ public struct CompressedParams: Equatable, Sendable, Codable {
     /// Every knob automatic (all zeros): what the other modes send. For Compressed it caps nothing at all.
     public static let automatic = CompressedParams()
 
-    /// Compressed's weak-link ceilings: 3.5 Mbit/s of video, 1.5 Mbit/s of tiles, a 75 % capture (the caps the
-    /// engines fill in for a zero: `DarkoViewerSession` / `DarkoHostSession.compressedDefaults`), and the lossless
+    /// Compressed's weak-link ceilings: 3.5 Mbit/s of video, 1.5 Mbit/s of tiles, a 75 % capture, and the lossless
     /// settle held while video is live.
     public static let `default` = CompressedParams(maxVideoKbps: 3500, maxTileKbps: 1500, captureScalePct: 75,
                                                    holdVideo: true)
@@ -69,19 +68,20 @@ public struct CompressedParams: Equatable, Sendable, Codable {
         return pct == 100 ? nil : Int(pct)
     }
 
-    /// The tile budget to apply: the stricter of the Host's own setting and this cap (nil: no limit at all).
-    public func tileBudgetKbps(hostSettingKbps: UInt32?) -> UInt32? {
-        switch (hostSettingKbps, maxTileKbps) {
-        case (nil, 0): nil
-        case let (host?, 0): host
-        case let (nil, cap): cap
-        case let (host?, cap): min(host, cap)
-        }
+    /// These with `default`'s caps in place of the automatic (0) ones, which would cap nothing; all automatic, `default`
+    /// whole. What the Host applies in Compressed. A capture scale of 100 stays native.
+    public var filled: CompressedParams {
+        let d = Self.default
+        guard self != .automatic else { return d }
+        return CompressedParams(maxVideoKbps: maxVideoKbps > 0 ? maxVideoKbps : d.maxVideoKbps,
+                                maxTileKbps: maxTileKbps > 0 ? maxTileKbps : d.maxTileKbps,
+                                captureScalePct: captureScalePct > 0 ? captureScalePct : d.captureScalePct,
+                                holdVideo: holdVideo)
     }
 }
 
 /// `FIDELITY_STATE.status`.
-public enum FidelityStatus: UInt8, Sendable, Codable, CaseIterable {
+public enum FidelityStatus: UInt8, Sendable, CaseIterable, DarkoWireField {
     case applied = 0
     /// The Host can't apply it right now (for example mid-rebuild); it keeps trying.
     case notNow = 1
@@ -89,8 +89,11 @@ public enum FidelityStatus: UInt8, Sendable, Codable, CaseIterable {
     case partial = 2
 }
 
-/// `0x03 FIDELITY_STATE` (Host → Viewer), sent on change and on exact↔inexact transitions (debounced 250 ms).
-public struct FidelityState: Equatable, Sendable {
+/// `0x03 FIDELITY_STATE` (Host → Viewer): `mode u8, status u8, exact u8 (bool), captureWidth u16, captureHeight u16,
+/// flags u8 (bit0 rungHalved, bit1 videoActive)`. Sent on change and on exact↔inexact transitions (debounced 250 ms).
+public struct FidelityState: DarkoWirePayload, Equatable, Sendable {
+    public static let sub: UInt8 = 0x03
+
     public var mode: FidelityMode
     public var status: FidelityStatus
     /// No video region, no pending repaint, no open batch, no keyframe in flight; capture native and not halved.
@@ -112,38 +115,44 @@ public struct FidelityState: Equatable, Sendable {
         self.rungHalved = rungHalved
         self.videoActive = videoActive
     }
+
+    init(wire r: inout DarkoByteReader) throws {
+        try self.init(mode: r(), status: r(), exact: r(), captureWidth: r(), captureHeight: r())
+        let flags: UInt8 = try r()
+        rungHalved = flags & 1 != 0
+        videoActive = flags & 2 != 0
+    }
+
+    func put(into w: inout DarkoByteWriter) {
+        w(mode, status, exact, captureWidth, captureHeight, UInt8(rungHalved ? 1 : 0) | (videoActive ? 2 : 0))
+    }
 }
 
-/// The Host-side knob map for a mode (engine blueprint §4, "Mode to knob map"). Pure, so both the Host bridge and
-/// the tests read the same table.
+/// The Host-side knob map for a mode. The defaults are Hybrid's: Glass Act's own behaviour.
 public struct HostFidelityKnobs: Equatable, Sendable {
-    public var videoSuppressed: Bool
-    public var lossyFirstPaintEnabled: Bool
-    public var allowsAutoScale: Bool
+    public var videoSuppressed = false
+    public var lossyFirstPaintEnabled = true
+    public var allowsAutoScale = true
     /// Restore a halved or scaled capture to native when the mode is applied.
-    public var restoresNativeCapture: Bool
-    public var overlayHandoff: Bool
+    public var restoresNativeCapture = false
+    public var overlayHandoff = true
     /// Video encoder ceiling (kbit/s); nil = none.
     public var encoderCeilingKbps: UInt32?
     /// Tile cap (kbit/s) to combine with the Host setting; nil = the Host setting alone.
     public var tileCapKbps: UInt32?
     /// Capture scale percent to apply; nil = native.
     public var captureScalePct: Int?
-    public var holdVideo: Bool
+    public var holdVideo = false
 
     public static func knobs(for set: DarkoFidelitySet) -> HostFidelityKnobs {
         switch set.mode {
         case .hybridAuto:
-            HostFidelityKnobs(videoSuppressed: false, lossyFirstPaintEnabled: true, allowsAutoScale: true,
-                              restoresNativeCapture: false, overlayHandoff: true, encoderCeilingKbps: nil,
-                              tileCapKbps: nil, captureScalePct: nil, holdVideo: false)
+            HostFidelityKnobs()
         case .strictLossless:
             HostFidelityKnobs(videoSuppressed: true, lossyFirstPaintEnabled: false, allowsAutoScale: false,
-                              restoresNativeCapture: true, overlayHandoff: true, encoderCeilingKbps: nil,
-                              tileCapKbps: nil, captureScalePct: nil, holdVideo: false)
+                              restoresNativeCapture: true)
         case .compressed:
-            HostFidelityKnobs(videoSuppressed: false, lossyFirstPaintEnabled: true, allowsAutoScale: true,
-                              restoresNativeCapture: false, overlayHandoff: false,
+            HostFidelityKnobs(overlayHandoff: false,
                               encoderCeilingKbps: set.params.maxVideoKbps == 0 ? nil : set.params.maxVideoKbps,
                               tileCapKbps: set.params.maxTileKbps == 0 ? nil : set.params.maxTileKbps,
                               captureScalePct: set.params.captureScaleRequest, holdVideo: set.params.holdVideo)
@@ -151,7 +160,7 @@ public struct HostFidelityKnobs: Equatable, Sendable {
     }
 }
 
-/// What a Viewer does for a mode when the Host is a stock Glass Act Host (UI blueprint §11, engine blueprint §6).
+/// What a Viewer does for a mode when the Host is a stock Glass Act Host.
 /// Nothing here is enforced by the Host, so Strict is "best effort".
 public struct StockHostFallback: Equatable, Sendable {
     /// Glass Act `QualityFloor` values (kept here so DarkoCore needs no GlassActWire import).
@@ -169,63 +178,25 @@ public struct StockHostFallback: Equatable, Sendable {
 
     /// `ViewerController.setQualityPrefs(floor:motionPreference:)` arguments (sets the initial QUALITY policy, so
     /// call it before `start()`).
-    public var qualityFloor: UInt8
-    public var motionPreference: Int
+    public var qualityFloor = QualityFloor.automatic
+    public var motionPreference = MotionPreference.automatic
     /// false: dial with `ViewerVideoDecoders(caps: 0, decoder: { _ in nil })`, so the Host offers no video.
-    public var offersVideo: Bool
-    /// Opt in to AV1 decoding at dial time, if the device can.
-    public var prefersAV1: Bool
-    /// Keep the picture hidden until the first lossless keyframe has applied (`stats.keyframesApplied ≥ 1`), so the
-    /// stock Host's q90 first paint is never shown.
-    public var hidesPictureUntilFirstKeyframe: Bool
-    /// The mode's badge, when it isn't what the user asked for exactly.
-    public var badge: String?
-}
-
-/// How a Viewer applies a fidelity mode: through `FIDELITY_SET` on a darko Host, or with the stock fallback.
-public enum FidelityApplication: Equatable, Sendable {
-    case darko(DarkoFidelitySet)
-    case stock(StockHostFallback)
+    public var offersVideo = true
 }
 
 public enum StockHostFallbackPolicy {
     public static let bestEffortLosslessBadge = "Lossless (best effort, host doesn’t enforce)"
 
     /// The stock-host fallback for `mode`.
-    public static func fallback(for mode: FidelityMode, av1Available: Bool = false) -> StockHostFallback {
+    public static func fallback(for mode: FidelityMode) -> StockHostFallback {
         switch mode {
         case .hybridAuto:
-            StockHostFallback(qualityFloor: StockHostFallback.QualityFloor.automatic,
-                              motionPreference: StockHostFallback.MotionPreference.automatic, offersVideo: true,
-                              prefersAV1: false, hidesPictureUntilFirstKeyframe: false, badge: nil)
+            StockHostFallback()
         case .strictLossless:
             StockHostFallback(qualityFloor: StockHostFallback.QualityFloor.high,
-                              motionPreference: StockHostFallback.MotionPreference.preferSharpness,
-                              offersVideo: false, prefersAV1: false, hidesPictureUntilFirstKeyframe: true,
-                              badge: bestEffortLosslessBadge)
+                              motionPreference: StockHostFallback.MotionPreference.preferSharpness, offersVideo: false)
         case .compressed:
-            StockHostFallback(qualityFloor: StockHostFallback.QualityFloor.automatic,
-                              motionPreference: StockHostFallback.MotionPreference.preferSmoothMotion,
-                              offersVideo: true, prefersAV1: av1Available, hidesPictureUntilFirstKeyframe: false,
-                              badge: nil)
+            StockHostFallback(motionPreference: StockHostFallback.MotionPreference.preferSmoothMotion)
         }
-    }
-
-    /// The whole decision: `FIDELITY_SET` when the Host advertises `DarkoWire.capsBit`, otherwise the fallback.
-    /// Compressed with no parameters given caps at `CompressedParams.default`.
-    public static func application(for mode: FidelityMode, params: CompressedParams = .default, hostCaps: UInt32,
-                                   av1Available: Bool = false) -> FidelityApplication {
-        if DarkoWire.hostSupportsExtensions(caps: hostCaps) {
-            return .darko(DarkoFidelitySet(mode: mode, params: mode == .compressed ? params : .automatic))
-        }
-        return .stock(fallback(for: mode, av1Available: av1Available))
-    }
-
-    /// On a stock Host, the video decoders (and AV1 opt-in) are fixed when the Viewer dials, so a switch between
-    /// these modes only takes effect on reconnect. A darko Host switches live.
-    public static func stockSwitchNeedsReconnect(from old: FidelityMode, to new: FidelityMode,
-                                                 av1Available: Bool = false) -> Bool {
-        let a = fallback(for: old, av1Available: av1Available), b = fallback(for: new, av1Available: av1Available)
-        return a.offersVideo != b.offersVideo || a.prefersAV1 != b.prefersAV1
     }
 }

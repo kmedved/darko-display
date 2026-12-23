@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) iOSClient/StreamScreen.swift (TextScaleControl's ruler arithmetic, from line 2327) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: the ruler's width, its drag-to-detent snapping, its tick positions and its release rule taken out of the SwiftUI view into this pure, public, Sendable enum, so that it builds and is tested on macOS too.
+// Derived from Sill (github.com/Saffsanity/sill) iOSClient/StreamScreen.swift (TextScaleControl's ruler arithmetic) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 public import Foundation
@@ -10,8 +10,7 @@ public enum TextScaleRuler: Sendable {
     /// Padding either side of the visible ruler; two detents show each side of the thumb.
     public static let sliderInset: CGFloat = 30
     /// The ruler's frame shows two detents either side of the thumb, whatever the detents: Off's
-    /// sixth slides in as the finger nears it. So every bar's ruler keeps the width it had with five,
-    /// and a phone's row the room it was laid out for.
+    /// sixth slides in as the finger nears it.
     public static let detentsEachSide = 2
     /// How much of itself a dimmed Aa shows.
     public static let unavailableOpacity = 0.35

@@ -1,9 +1,5 @@
-// darko-display (MIT). One saved Mac's settings (extras blueprint §2.5; transport blueprint §3.5): Unlock
-// Automatically (`AutoUnlockSection`), and whether this Mac is reached through the Zero-VPN relay when no direct
-// address answers, optionally through its own signaling server (`HostRecordV1.relay`, synced with the record). Opened
-// from My Hosts' context menu ("Settings…") and from the session's Connection info.
-// M3: "Curtain this Mac's screen while I'm connected" (`HostRecordV1.curtainOnConnect`, synced with the record): the
-// Privacy Curtain goes up as this device connects, when the Host offers it.
+// darko-display (MIT). One saved Mac's settings: Unlock Automatically (this device's), the Privacy Curtain while
+// connected and the Zero-VPN relay (synced with its record).
 import DarkoRelay
 import DarkoSync
 import DuoDerived

@@ -1,5 +1,5 @@
-// DarkoAudio tests — AUDIO_FORMAT (0x01) and AUDIO_PACKETS (0x02): exact bytes, round trips, bounds, the
-// TLV framing and deframer, the sink, and a deterministic fuzz.
+// DarkoAudio tests — AUDIO_FORMAT (0x01) and AUDIO_PACKETS (0x02): exact bytes, round trips, bounds, the sink, and a
+// deterministic fuzz. The TLV framing's own tests are DarkoCore's (`DarkoStreamTests`).
 // Copyright 2026 darko-display contributors. Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 import DarkoAudioWire
@@ -8,23 +8,6 @@ import Testing
 
 private func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined(separator: " ") }
 private func bytes(_ s: String) -> Data { Data(s.split(separator: " ").map { UInt8($0, radix: 16)! }) }
-
-/// Every event a deframer gives for `data` fed in `chunks`-sized pieces (whole when nil), and whether it
-/// ended malformed.
-private func deframe(_ data: Data, chunks: [Int]? = nil) -> (events: [AudioStreamDeframer.Event], malformed: Bool) {
-    var d = AudioStreamDeframer()
-    var events: [AudioStreamDeframer.Event] = []
-    var at = 0
-    var k = 0
-    while at < data.count {
-        let n = chunks.map { max(1, $0[k % $0.count]) } ?? data.count
-        k += 1
-        d.append(data[(data.startIndex + at)..<(data.startIndex + min(data.count, at + n))])
-        at += n
-        while let e = d.next() { events.append(e) }
-    }
-    return (events, d.isMalformed)
-}
 
 private let cookie = Data([0xF8, 0xE8, 0x50, 0x00])
 private let format = AudioFormatMessage(epoch: 0x0102, framesPerPacket: 480, primingFrames: 240, source: .app,
@@ -84,33 +67,14 @@ struct AudioWireBytesTests {
         #expect(notStartBody[6] == 0, "flags 0 when not a segment start")
     }
 
-    @Test("varints: canonical LEB128 of at most 4 bytes")
-    func varints() {
-        let cases: [(UInt32, [UInt8])] = [(0, [0]), (1, [1]), (127, [0x7F]), (128, [0x80, 0x01]), (300, [0xAC, 0x02]),
-                                          (16_383, [0xFF, 0x7F]), (16_384, [0x80, 0x80, 0x01]), (65_536, [0x80, 0x80, 0x04]),
-                                          (AudioStreamFraming.maxVarint, [0xFF, 0xFF, 0xFF, 0x7F])]
-        for (v, want) in cases {
-            #expect(AudioStreamFraming.varint(v) == want, "varint(\(v))")
-        }
-        #expect(AudioStreamFraming.maxVarint == (1 << 28) - 1 && AudioStreamFraming.maxVarintBytes == 4)
-    }
-
     @Test("the types and their words")
     func types() {
         #expect(AudioStreamMessage.typeFormat == 0x01 && AudioStreamMessage.typePackets == 0x02)
-        #expect(AudioStreamMessage.maxBodyLength == 65_536)
         #expect(AudioStreamMessage.isKnownType(1) && AudioStreamMessage.isKnownType(2))
         #expect(!AudioStreamMessage.isKnownType(0) && !AudioStreamMessage.isKnownType(3) && !AudioStreamMessage.isKnownType(0xFF))
         #expect(AudioStreamMessage.format(format).type == 1 && AudioStreamMessage.packets(packets).type == 2)
         #expect(AudioSourceKind.desktop.rawValue == 0 && AudioSourceKind.app.rawValue == 1 && AudioSourceKind.test.rawValue == 2)
-        #expect(AudioSourceKind.test.isKnown && !AudioSourceKind(rawValue: 3).isKnown && AudioSourceKind(rawValue: 9).description == "source(9)")
-        #expect([AudioStreamStatus.off, .starting, .capturing, .failed, .locked].map(\.rawValue) == [0, 1, 2, 3, 4])
-        #expect([AudioStreamStatus.off, .starting, .capturing, .failed, .locked].map(\.description) == ["off", "starting", "capturing", "failed", "locked"])
-        #expect(AudioStreamStatus.locked.isKnown && !AudioStreamStatus(rawValue: 5).isKnown)
-        #expect(AudioCodecID.choose(offered: [AudioCodecID(rawValue: 9), .aacELD]) == .aacELD, "the first offered that the Host makes")
-        #expect(AudioCodecID.choose(offered: [AudioCodecID(rawValue: 9)]) == nil && AudioCodecID.choose(offered: nil) == nil
-                && AudioCodecID.choose(offered: []) == nil, "nothing in common, or no list: no audio")
-        #expect(AudioCodecID(rawValue: 9).description == "codec(9)")
+        #expect(AudioCodecID.aacELD.description == "aac-eld" && AudioCodecID(rawValue: 9).description == "codec(9)")
     }
 }
 
@@ -277,15 +241,6 @@ struct AudioPacketsBoundsTests {
         #expect(AudioPacketsMessage.parse(body: packetsBody(flags: 0x00, count: 1, packets: [[1]]))?.segmentStart == false)
     }
 
-    @Test("captureUS: Host µs of the first packet; later packets follow by frames")
-    func captureTimes() {
-        let m = AudioPacketsMessage(epoch: 0, seq: 0, segmentStart: false, captureUS: 5_000_250_000, packets: [Data([1]), Data([2]), Data([3])])
-        #expect(m.captureSeconds(ofPacket: 0, framesPerPacket: 480) == 5_000.25)
-        #expect(near(m.captureSeconds(ofPacket: 2, framesPerPacket: 480), 5_000.27, 1e-9))
-        #expect(near(m.captureSeconds(ofPacket: 1, framesPerPacket: 512, sampleRate: 48_000), 5_000.25 + 512.0 / 48_000, 1e-9))
-        #expect(AudioPacketsMessage.parse(body: packetsBody(count: 1, packets: [[1]]))?.captureUS == 0x0011_2233_4455_6677)
-    }
-
     @Test("every truncation is refused")
     func truncations() throws {
         let body = try packets.encodedBody()
@@ -295,78 +250,21 @@ struct AudioPacketsBoundsTests {
     }
 }
 
-@Suite("Wire: framing, deframer, sink")
-struct AudioFramingTests {
-    @Test("frames round-trip through the deframer, whole or a byte at a time")
-    func roundTrip() throws {
-        let messages: [AudioStreamMessage] = [.format(format), .packets(packets), .packets(packets), .format(format)]
-        var stream = Data()
-        for m in messages { stream += try m.framed() }
-        for chunks in [nil, [1], [2, 3, 5], [7], [64, 1]] as [[Int]?] {
-            let (events, malformed) = deframe(stream, chunks: chunks)
-            #expect(!malformed && events == messages.map { .message($0) }, "chunks \(chunks ?? [])")
-        }
-    }
-
-    @Test("an unknown type is skipped, and the stream goes on")
-    func unknown() throws {
-        var stream = try AudioStreamFraming.frame(type: 0x7F, body: Data([1, 2, 3]))
-        stream += try AudioStreamMessage.packets(packets).framed()
-        stream += try AudioStreamFraming.frame(type: 0x00, body: Data())
-        stream += try AudioStreamFraming.frame(type: 0x10, body: Data(repeating: 0xEE, count: 65_536))
-        stream += try AudioStreamMessage.format(format).framed()
-        let (events, malformed) = deframe(stream, chunks: [1000])
-        #expect(!malformed)
-        #expect(events == [.skippedUnknown(type: 0x7F), .message(.packets(packets)), .skippedUnknown(type: 0x00),
-                           .skippedUnknown(type: 0x10), .message(.format(format))])
-    }
-
-    @Test("a known type with a bad body latches the stream as malformed")
-    func malformedBody() throws {
-        var d = AudioStreamDeframer()
-        d.append(try AudioStreamMessage.packets(packets).framed())
-        d.append(try AudioStreamFraming.frame(type: AudioStreamMessage.typePackets, body: Data([1, 2, 3])))
-        d.append(try AudioStreamMessage.format(format).framed())
-        #expect(d.next() == .message(.packets(packets)), "what came before is delivered")
-        #expect(d.next() == nil && d.isMalformed && d.pendingByteCount == 0, "then malformed, the buffer dropped")
-        d.append(try AudioStreamMessage.format(format).framed())
-        #expect(d.next() == nil && d.pendingByteCount == 0, "nothing after it is read")
-        #expect(deframe(try AudioStreamFraming.frame(type: AudioStreamMessage.typeFormat, body: Data())).malformed, "an empty AUDIO_FORMAT")
-    }
-
-    @Test("lengths: at most 65536, at most 4 varint bytes")
-    func lengths() throws {
-        var over = Data([0x7F])
-        over += AudioStreamFraming.varint(65_537)
-        #expect(deframe(over).malformed, "a declared length over 65536 is malformed before its body comes")
-        #expect(deframe(Data([0x7F, 0x80, 0x80, 0x80, 0x80, 0x01])).malformed, "a fifth varint byte is malformed")
-        let four = deframe(Data([0x7F, 0xFF, 0xFF, 0xFF]))
-        #expect(!four.malformed && four.events.isEmpty, "three continued bytes wait for the fourth")
-        #expect(deframe(Data([0x7F, 0xFF, 0xFF, 0xFF, 0x7F])).malformed, "a 4-byte length over 65536 is malformed")
-        #expect(throws: AudioWireError.bodyTooLong(65_537)) { try AudioStreamFraming.frame(type: 1, body: Data(count: 65_537)) }
-        var d = AudioStreamDeframer()
-        let framed = try AudioStreamMessage.format(format).framed()
-        d.append(framed.prefix(10))
-        #expect(d.next() == nil && !d.isMalformed && d.pendingByteCount == 10, "half a frame waits")
-        d.append(framed.dropFirst(10))
-        #expect(d.next() == .message(.format(format)) && d.pendingByteCount == 0)
-    }
-
+@Suite("Wire: sink")
+struct AudioSinkTests {
     @Test("the sink gets one whole TLV per message")
     func sink() throws {
         let sink = CollectingSink()
         try sink.send(.format(format))
         try sink.send(.packets(packets))
-        try sink.sendAudioFrame(type: 0x33, body: Data([9]))
         #expect(throws: AudioWireError.packetCount(0)) {
             try sink.send(.packets(AudioPacketsMessage(epoch: 0, seq: 0, segmentStart: false, captureUS: 0, packets: [])))
         }
         let sent = sink.frames
-        #expect(sent.count == 3, "nothing sent for a message that does not encode")
+        #expect(sent.count == 2, "nothing sent for a message that does not encode")
         let framedFormat = try AudioStreamMessage.format(format).framed()
-        #expect(sent[0] == framedFormat && sent[2] == Data([0x33, 0x01, 0x09]))
-        let (events, malformed) = deframe(sent.reduce(into: Data()) { $0 += $1 })
-        #expect(!malformed && events == [.message(.format(format)), .message(.packets(packets)), .skippedUnknown(type: 0x33)])
+        #expect(sent[0] == framedFormat)
+        #expect(sent.map { message(in: $0) } == [.format(format), .packets(packets)])
     }
 }
 
@@ -441,26 +339,6 @@ struct AudioWireFuzzTests {
             }
         }
         #expect(parsed > 100, "the mutations leave some bodies valid, so the re-encode is exercised (\(parsed))")
-    }
-
-    @Test("random streams never trap, and chunking never changes what a deframer reads")
-    func streams() throws {
-        var r = LCG(seed: 0xDA_0003)
-        for _ in 0..<1_000 {
-            var stream = Data()
-            for _ in 0..<(1 + r.next() % 6) {
-                switch r.next() % 4 {
-                case 0: stream += try AudioStreamMessage.format(randomFormat(&r)).framed()
-                case 1: stream += try AudioStreamMessage.packets(randomPackets(&r)).framed()
-                case 2: stream += try AudioStreamFraming.frame(type: UInt8(3 + r.next() % 250), body: randomData(&r, count: Int(r.next() % 300)))
-                default: stream += randomData(&r, count: Int(r.next() % 40))
-                }
-            }
-            if r.next() % 2 == 0 { stream = mutate(stream, &r) }
-            let whole = deframe(stream)
-            let chunked = deframe(stream, chunks: [Int(1 + r.next() % 17), Int(1 + r.next() % 300), 1])
-            #expect(whole.events == chunked.events && whole.malformed == chunked.malformed)
-        }
     }
 }
 

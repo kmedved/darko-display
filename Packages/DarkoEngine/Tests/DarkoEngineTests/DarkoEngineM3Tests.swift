@@ -1,20 +1,18 @@
 import Foundation
 import Testing
 import os
-import CoreGraphics
 import GlassActWire
 import GlassActCore
 import GlassActTransport
 import DarkoCore
-import DarkoAudioHost
-import DarkoHostEngine
-import DarkoViewerEngine
+@testable import DarkoHostEngine
+@testable import DarkoViewerEngine
 
-// M3 in the engine: the menu bar and the Privacy Curtain negotiated (0xFF, and an M2 peer's 0x3F), the menu bar's
-// refusals, its inline and bulk trees, late answers dropped, the curtain's gate, echo and pushes, USB and AWDL paths
-// for the sound's away, and Picture in Picture's sound. In the same serialized suite as M1 and M2.
+// The menu bar and the Privacy Curtain negotiated (0xFF, and an M2 peer's 0x3F), the menu bar's refusals, its inline
+// and bulk trees, late answers dropped, the bulk pacer, View Only peers, the curtain's gate, echo and pushes, away
+// paths, Picture in Picture's sound, and Strict Lossless on a stock Host. In the same serialized suite as the others.
 extension DarkoEngineTests {
-    // MARK: M3.1 Negotiation
+    // MARK: Negotiation
 
     /// Both bits in `.all` (0x1FF): with every bit on both sides the menu bar and the curtain are in force and the
     /// Host's `CURTAIN_STATE` follows its `EXT_HELLO`; with either bit missing on either side, or an M2 peer (0x3F) on
@@ -25,7 +23,7 @@ extension DarkoEngineTests {
         let m2 = DarkoFeatures(rawValue: 0x3F)
         let m3: DarkoFeatures = [.menuBar, .privacyCurtain]
         // (Host offers, Viewer offers)
-        var cases: [(host: DarkoFeatures, viewer: DarkoFeatures, label: String)] = [
+        var cases: [(host: DarkoFeatures, viewer: DarkoFeatures, label: Comment)] = [
             (.all, .all, "0xFF both"),
             (.all, m2, "M2 Viewer"),
             (m2, .all, "M2 Host"),
@@ -35,76 +33,58 @@ extension DarkoEngineTests {
             cases.append((.all, DarkoFeatures.all.subtracting(bit), "bit \(bit.rawValue) missing on the Viewer"))
         }
         for c in cases {
-            var options = M3Rig.options
+            var options = Rig.options
             options.features = c.host
             let want = c.host.intersection(c.viewer)
-            let rig = M3Rig("hello", options: options, viewerFeatures: c.viewer)
-            let calls = M3Calls()
+            let rig = Rig("hello", options: options, viewerFeatures: c.viewer)
+            var requests = 0
+            var negotiated: [DarkoFeatures] = []
             rig.host.onMenuBarRequest = { request in
-                calls.requests.append(request)
+                requests += 1
                 return DarkoMenuBarTree.answer(to: request, status: .noMenus)
             }
-            rig.host.onFeaturesNegotiated = { features, _ in calls.negotiated.append(features) }
+            rig.host.onFeaturesNegotiated = { features, _ in negotiated.append(features) }
             rig.start()
-            let agreed = await waitUntil(rig.pair) {
-                rig.viewer.activeFeatures == want && rig.host.activeFeatures == want && !calls.negotiated.isEmpty
-            }
-            #expect(agreed, "\(c.label)")
-            #expect(calls.negotiated == [want], "\(c.label): onFeaturesNegotiated once, with the features in force")
+            #expect(await rig.until {
+                rig.viewer.activeFeatures == want && rig.host.activeFeatures == want && !negotiated.isEmpty
+            }, c.label)
+            #expect(negotiated == [want], "onFeaturesNegotiated once, with the features in force")
             if c.host == m2 || c.viewer == m2 {
-                #expect(want == m2 && want.isDisjoint(with: m3), "\(c.label): an M2 peer keeps both off")
+                #expect(want == m2 && want.isDisjoint(with: m3), "an M2 peer keeps both off")
             }
             try await rig.openLease() // a press goes only through an open lease gate
             await rig.idle(0.1)
             let curtain = want.contains(.privacyCurtain)
-            #expect(rig.subsToViewer.contains(DarkoWire.Sub.curtainState) == curtain, "\(c.label)")
-            #expect((rig.viewer.curtainState != nil) == curtain, "\(c.label)")
-            if curtain {
-                #expect(rig.viewer.curtainState == DarkoCurtainState(seq: 0, active: false, status: .disabledOnHost),
-                        "\(c.label): no curtain handler on this Host")
-            }
-            let request = DarkoMenuBarRequest.topLevel(token: 1)
-            #expect(rig.viewer.sendMenuBarRequest(request) == want.contains(.menuBar), "\(c.label)")
-            let invoke = try #require(DarkoMenuBarInvoke(token: 2, version: 1, appPID: 1, path: [1, 1], title: "A"))
-            #expect(rig.viewer.sendMenuBarInvoke(invoke) == want.contains(.menuBar), "\(c.label)")
-            #expect(rig.viewer.sendCurtainSet(DarkoCurtainSet(seq: 1, enabled: true)) == curtain, "\(c.label)")
-            if want.contains(.menuBar) {
-                let asked = await waitUntil(rig.pair) { calls.requests.count == 1 }
-                #expect(asked, "\(c.label)")
+            #expect((rig.toViewer(DarkoCurtainState.sub) > 0) == curtain, c.label)
+            #expect(rig.viewer.curtainState
+                    == (curtain ? DarkoCurtainState(seq: 0, active: false, status: .disabledOnHost) : nil),
+                    "no curtain handler on this Host")
+            let menuBar = want.contains(.menuBar)
+            #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)) == menuBar, c.label)
+            #expect(rig.viewer.sendMenuBarInvoke(try M3Menus.invoke(2, version: 1, appPID: 1)) == menuBar, c.label)
+            #expect(rig.viewer.sendCurtainSet(DarkoCurtainSet(seq: 1, enabled: true)) == curtain, c.label)
+            if menuBar {
+                #expect(await rig.until { requests == 1 }, c.label)
             } else {
                 await rig.idle(0.1)
-                #expect(calls.requests.isEmpty && rig.host.counters.menuBarRequestsReceived == 0, "\(c.label)")
+                #expect(requests == 0 && rig.toHost(DarkoMenuBarRequest.sub) == 0, c.label)
             }
             rig.end()
         }
     }
 
-    // MARK: M3.2 Menu bar: not offered
+    // MARK: Menu bar: not offered
 
     /// A Host without the menu bar in force, or without a handler, answers `notOffered` itself: a request gets an
     /// empty tree echoing its token, version and path; a press, a result echoing its token and version.
     @Test func m3_menuBar_notOfferedWithoutFeatureOrHandler() async throws {
         for withFeature in [false, true] {
-            var options = M3Rig.options
+            var options = Rig.options
             if !withFeature { options.features.remove(.menuBar) }
-            let rig = M3Rig("notOffered", options: options)
+            let rig = Rig("notOffered", options: options)
             let calls = M3Calls()
-            if !withFeature {
-                // A handler, but the feature is off: never asked.
-                rig.host.onMenuBarRequest = { request in
-                    calls.requests.append(request)
-                    return DarkoMenuBarTree.answer(to: request, status: .ok)
-                }
-                rig.host.onMenuBarInvoke = { invoke in
-                    calls.invokes.append(invoke)
-                    return DarkoMenuBarResult(answering: invoke, outcome: .pressed)
-                }
-            }
-            var trees: [DarkoMenuBarTree] = []
-            var results: [DarkoMenuBarResult] = []
-            rig.viewer.onMenuBarTree = { trees.append($0) }
-            rig.viewer.onMenuBarResult = { results.append($0) }
-            try await rig.startAndAgree()
+            if !withFeature { calls.answer(rig) }   // a handler, but the feature is off: never asked
+            try await rig.startAndOpen()
             #expect(rig.viewer.activeFeatures.contains(.menuBar) == withFeature)
 
             let request = try #require(DarkoMenuBarRequest(token: 41, version: 3, path: [2], title: "Edit"))
@@ -119,125 +99,99 @@ extension DarkoEngineTests {
                 rig.sendRaw(.menuBarRequest(request))
                 rig.sendRaw(.menuBarInvoke(invoke))
             }
-            let answered = await waitUntil(rig.pair) { trees.count == 1 && results.count == 1 }
-            #expect(answered, "withFeature \(withFeature)")
-            #expect(trees.first == DarkoMenuBarTree.answer(to: request, status: .notOffered))
-            #expect(trees.first?.kind == .menu && trees.first?.items.isEmpty == true)
-            #expect(results.first == DarkoMenuBarResult(token: 42, version: 3, outcome: .notOffered))
+            #expect(await rig.until { rig.trees.count == 1 && rig.results.count == 1 }, "withFeature \(withFeature)")
+            #expect(rig.trees.first == DarkoMenuBarTree.answer(to: request, status: .notOffered))
+            #expect(rig.trees.first?.kind == .menu && rig.trees.first?.items.isEmpty == true)
+            #expect(rig.results.first == DarkoMenuBarResult(token: 42, version: 3, outcome: .notOffered))
             #expect(calls.requests.isEmpty && calls.invokes.isEmpty, "never asked")
-            #expect(rig.host.counters.menuBarRefusals == 2)
-            #expect(rig.host.counters.menuBarRequestsReceived == 1 && rig.host.counters.menuBarInvokesReceived == 1)
-            #expect(rig.host.counters.menuBarTreesInline == 1 && rig.host.counters.menuBarResultsSent == 1)
             rig.end()
         }
     }
 
-    // MARK: M3.3 Menu bar: inline and bulk
+    // MARK: Menu bar: inline and bulk
 
     /// A small tree rides `DARKO_EXT 0x61`; one over 8 KiB rides the bulk stream whole as TLV `0x20`
     /// (`sendNow`), past the All Screens chunks queued ahead of it, and reaches `onMenuBarTree` while they still go;
     /// the thumbnails still arrive whole after it, and never show the windows the curtain asked to leave out.
     @Test func m3_menuBar_inlineAndBulkPastQueuedThumbnails() async throws {
         let capturer = FakeCapturer(displays: [1, 2], imageBytes: 500_000)
-        let rig = M3Rig("routing", capturer: capturer)
+        let rig = Rig("routing", capturer: capturer)
         rig.host.thumbnailer.excludedWindowIDs = { [501, 502] }
         let big = M3Menus.bigMenu(token: 0, version: 9, appPID: 4242)
         let small = M3Menus.top(token: 0, version: 9, appPID: 4242)
-        #expect(small.encodePayload().count + 1 <= DarkoMenuWire.inlineLimit)
-        #expect(big.encodePayload().count + 1 > DarkoMenuWire.inlineLimit)
+        #expect(small.encodedLength + 1 <= DarkoMenuWire.inlineLimit)
+        #expect(big.encodedLength + 1 > DarkoMenuWire.inlineLimit)
         #expect(big.items.count == DarkoMenuWire.maxMenuItems && big.more == 100)
         rig.host.onMenuBarRequest = { request in request.isTopLevel ? small : big }
-        var trees: [(tree: DarkoMenuBarTree, thumbnailsQueued: Int)] = []
-        var thumbs: [OverviewThumbAssembler.Thumbnail] = []
-        rig.viewer.onMenuBarTree = { [weak host = rig.host] tree in
-            trees.append((tree, host?.bulkPacer?.queuedThumbnails ?? -1))
-        }
-        rig.viewer.onOverviewThumb = { thumbs.append($0) }
-        try await rig.startAndAgree()
+        try await rig.startAndOpen()
 
         // Small: inline.
         #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
-        let top = await waitUntil(rig.pair) { trees.count == 1 }
-        #expect(top)
+        #expect(await rig.until { rig.trees.count == 1 })
         var expectedTop = small
         expectedTop.token = 1
-        #expect(trees.first?.tree == expectedTop, "the request's token on the Host's tree")
-        #expect(rig.subsToViewer.filter { $0 == DarkoWire.Sub.menuBarTree }.count == 1)
-        #expect(rig.host.counters.menuBarTreesInline == 1 && rig.host.counters.menuBarTreesBulk == 0)
-        #expect(rig.viewer.bulkCounters.menuTrees == 0)
+        #expect(rig.trees.first == expectedTop, "the request's token on the Host's tree")
+        #expect(rig.toViewer(DarkoMenuBarTree.sub) == 1 && rig.stream.bulkSent.isEmpty)
 
         // Thumbnails queued (two of 62 chunks each, 20 ms apart: about 2.5 s), then a big menu.
         #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 1)))
-        let flowing = await waitUntil(rig.pair) { (rig.host.bulkPacer?.counters.chunksSent ?? 0) >= 3 }
-        #expect(flowing)
-        let request = try #require(DarkoMenuBarRequest(token: 2, version: 9, path: [3], title: "Format"))
-        #expect(rig.viewer.sendMenuBarRequest(request))
-        let arrived = await waitUntil(rig.pair) { trees.count == 2 }
-        #expect(arrived)
+        #expect(await rig.until { rig.stream.thumbChunks.count >= 3 })
+        #expect(rig.viewer.sendMenuBarRequest(try #require(DarkoMenuBarRequest(token: 2, version: 9, path: [3],
+                                                                               title: "Format"))))
+        #expect(await rig.until { rig.trees.count == 2 })
         var expectedBig = big
         expectedBig.token = 2
-        #expect(trees.last?.tree == expectedBig, "the same tree, whole, from the bulk stream")
-        #expect((trees.last?.thumbnailsQueued ?? 0) >= 1, "ahead of the thumbnails still queued")
-        #expect(thumbs.isEmpty, "before either thumbnail finished")
-        #expect(rig.subsToViewer.filter { $0 == DarkoWire.Sub.menuBarTree }.count == 1, "not inline")
-        #expect(rig.host.counters.menuBarTreesBulk == 1)
-        #expect(rig.host.bulkPacer?.counters.immediateSent == 1)
-        #expect(rig.viewer.bulkCounters.menuTrees == 1 && rig.viewer.bulkCounters.badMenuTrees == 0)
+        #expect(rig.trees.last == expectedBig, "the same tree, whole, from the bulk stream")
+        #expect(rig.thumbs.isEmpty && rig.stream.thumbChunks.count < 62, "ahead of the thumbnails still queued")
+        #expect(rig.toViewer(DarkoMenuBarTree.sub) == 1, "not inline")
+        #expect(rig.stream.bulkTrees == [expectedBig])
         #expect(rig.stream.sent.allSatisfy { !rig.stream.bulkSent.contains($0) }, "never on the darko stream")
 
         // The thumbnails go on, whole, around it.
-        let both = await waitUntil(rig.pair, timeout: 20) { thumbs.count == 2 }
-        #expect(both)
-        #expect(thumbs.map(\.image) == [FakeCapturer.image(displayID: 1, bytes: 500_000),
-                                        FakeCapturer.image(displayID: 2, bytes: 500_000)])
-        #expect(rig.viewer.bulkCounters.malformed == 0 && rig.viewer.bulkCounters.partialsDropped == 0)
+        #expect(await rig.until(timeout: 20) { rig.thumbs.count == 2 })
+        #expect(rig.thumbs.map(\.image) == [FakeCapturer.image(displayID: 1, bytes: 500_000),
+                                            FakeCapturer.image(displayID: 2, bytes: 500_000)])
         #expect(!capturer.excludedWindowSets.isEmpty && capturer.excludedWindowSets.allSatisfy { $0 == [501, 502] })
         rig.end()
     }
 
-    // MARK: M3.4 Menu bar: late answers
+    // MARK: Menu bar: late answers
 
     /// A handler's answer that comes after its connection ended (a reconnect while the menu was read or the item
     /// pressed) is dropped, never sent to the next connection.
     @Test func m3_menuBar_lateAnswerForOldConnectionDropped() async throws {
-        let rig = M3Rig("late")
-        let gate = M3Gate()
+        let rig = Rig("late")
+        let gate = Gate()
+        var answered = 0
         rig.host.onMenuBarRequest = { request in
             await gate.wait()
+            answered += 1
             return DarkoMenuBarTree.answer(to: request, status: .ok)
         }
         rig.host.onMenuBarInvoke = { invoke in
             await gate.wait()
+            answered += 1
             return DarkoMenuBarResult(answering: invoke, outcome: .pressed)
         }
-        var trees: [DarkoMenuBarTree] = []
-        var results: [DarkoMenuBarResult] = []
-        rig.viewer.onMenuBarTree = { trees.append($0) }
-        rig.viewer.onMenuBarResult = { results.append($0) }
-        try await rig.startAndAgree()
+        try await rig.startAndOpen()
         #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 5)))
-        #expect(rig.viewer.sendMenuBarInvoke(try #require(DarkoMenuBarInvoke(token: 6, version: 1, appPID: 9,
-                                                                             path: [1, 2], title: "New"))))
-        let waiting = await waitUntil(rig.pair) { gate.waiters == 2 }
-        #expect(waiting, "both handlers asked")
+        #expect(rig.viewer.sendMenuBarInvoke(try M3Menus.invoke(6, version: 1, appPID: 9)))
+        #expect(await rig.until { gate.waiters == 2 }, "both handlers asked")
 
         // The connection ends and a new one begins while they wait.
         rig.host.sessionEnded()
         let next = TestDarkoStream()
         rig.host.sessionBegan(darkoStream: next, peer: DarkoPeer())
         gate.open()
-        let dropped = await waitUntil(rig.pair) { rig.host.counters.menuBarLateAnswersDropped == 2 }
-        #expect(dropped)
+        #expect(await rig.until { answered == 2 })
         await rig.idle(0.1)
-        #expect(trees.isEmpty && results.isEmpty)
-        #expect(rig.host.counters.menuBarTreesInline == 0 && rig.host.counters.menuBarTreesBulk == 0)
-        #expect(rig.host.counters.menuBarResultsSent == 0)
+        #expect(rig.trees.isEmpty && rig.results.isEmpty)
+        #expect(rig.toViewer(DarkoMenuBarTree.sub) == 0 && rig.toViewer(DarkoMenuBarResult.sub) == 0)
         #expect(next.bulkSent.isEmpty)
-        rig.host.sessionEnded()
-        rig.viewer.detach()
+        rig.end()
     }
 
-    // MARK: M3.5 Menu bar: the session's own refusals
+    // MARK: Menu bar: the session's own refusals
 
     /// Before any handler (so before any accessibility call): a view-only key or an agent gets `notAllowed`, a
     /// locked Mac `locked`, and a press naming a version or app other than the last tree shown `changed`. A press
@@ -245,128 +199,85 @@ extension DarkoEngineTests {
     /// 0 and moves the version a press must name.
     @Test func m3_menuBar_viewOnlyLockedAndStaleRefusals() async throws {
         for peer in [DarkoPeer(isViewOnly: true), DarkoPeer(isAgent: true)] {
-            let rig = M3Rig("notAllowed", peer: peer)
+            let rig = Rig("notAllowed", peer: peer)
             let calls = M3Calls()
-            rig.host.onMenuBarRequest = { request in
-                calls.requests.append(request)
-                return DarkoMenuBarTree.answer(to: request, status: .ok)
-            }
-            rig.host.onMenuBarInvoke = { invoke in
-                calls.invokes.append(invoke)
-                return DarkoMenuBarResult(answering: invoke, outcome: .pressed)
-            }
-            var trees: [DarkoMenuBarTree] = []
-            var results: [DarkoMenuBarResult] = []
-            rig.viewer.onMenuBarTree = { trees.append($0) }
-            rig.viewer.onMenuBarResult = { results.append($0) }
-            try await rig.startAndAgree()
+            calls.answer(rig)
+            try await rig.startAndOpen()
             #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
-            #expect(rig.viewer.sendMenuBarInvoke(try #require(DarkoMenuBarInvoke(token: 2, version: 1, appPID: 9,
-                                                                                 path: [1, 2], title: "New"))))
-            let refused = await waitUntil(rig.pair) { trees.count == 1 && results.count == 1 }
-            #expect(refused)
-            #expect(trees.first?.status == .notAllowed && trees.first?.token == 1)
-            #expect(results.first == DarkoMenuBarResult(token: 2, version: 1, outcome: .notAllowed))
+            #expect(rig.viewer.sendMenuBarInvoke(try M3Menus.invoke(2, version: 1, appPID: 9)))
+            #expect(await rig.until { rig.trees.count == 1 && rig.results.count == 1 })
+            #expect(rig.trees.first?.status == .notAllowed && rig.trees.first?.token == 1)
+            #expect(rig.results.first == DarkoMenuBarResult(token: 2, version: 1, outcome: .notAllowed))
             #expect(!rig.host.pushMenuBarTop(M3Menus.top(token: 0, version: 1, appPID: 9)), "no pushes either")
             #expect(calls.requests.isEmpty && calls.invokes.isEmpty)
             rig.end()
         }
 
-        // Real Host path: `DarkoPeer(transport:)` does not carry Glass Act's per-key View Only approval, which lives
-        // in `AgentAccess` and can change mid-session (`isPeerViewOnly` hook).
+        // A peer's certificate doesn't carry Glass Act's per-key View Only approval, which lives in `AgentAccess` and
+        // can change mid-session (`isPeerViewOnly`).
         do {
-            @MainActor final class Flag { var value = true }
-            let rig = M3Rig("dynamicViewOnly") // default peer: isViewOnly == false, isAgent == false
-            let viewOnly = Flag()
+            let rig = Rig("dynamicViewOnly")
+            let viewOnly = Flag(true)
             rig.host.isPeerViewOnly = { _ in viewOnly.value }
-            let calls = M3Calls()
-            let gate = M3Gate()
-            var preCommitOutcome: DarkoMenuOutcome?
-            rig.host.onMenuBarRequest = { request in
-                calls.requests.append(request)
-                return M3Menus.top(token: request.token, version: 3, appPID: 77)
-            }
-            rig.host.onMenuBarInvoke = { invoke in
-                calls.invokes.append(invoke)
-                await gate.wait()
-                preCommitOutcome = rig.host.canCommitMenuInvoke(invoke)
-                return DarkoMenuBarResult(answering: invoke, outcome: preCommitOutcome ?? .pressed)
-            }
-            var trees: [DarkoMenuBarTree] = []
-            var results: [DarkoMenuBarResult] = []
-            rig.viewer.onMenuBarTree = { trees.append($0) }
-            rig.viewer.onMenuBarResult = { results.append($0) }
-            try await rig.startAndAgree()
+            let press = M3Press(rig, version: 3, appPID: 77)
+            let hold = Gate()
+            press.hold = hold
+            try await rig.startAndOpen()
 
             // Blocked while View Only is on: 0 handler calls, no pushes.
             #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
-            #expect(rig.viewer.sendMenuBarInvoke(try #require(DarkoMenuBarInvoke(token: 2, version: 3, appPID: 77,
-                                                                                 path: [1, 2], title: "New"))))
-            #expect(await waitUntil(rig.pair) { trees.count == 1 && results.count == 1 })
-            #expect(trees.first?.status == .notAllowed)
-            #expect(results.first?.outcome == .notAllowed)
+            #expect(rig.viewer.sendMenuBarInvoke(try press.choose(2)))
+            #expect(await rig.until { rig.trees.count == 1 && rig.results.count == 1 })
+            #expect(rig.trees.first?.status == .notAllowed)
+            #expect(rig.results.first?.outcome == .notAllowed)
             #expect(!rig.host.pushMenuBarTop(M3Menus.top(token: 0, version: 3, appPID: 77)))
-            #expect(calls.requests.isEmpty && calls.invokes.isEmpty)
+            #expect(press.requests.isEmpty && press.invokes.isEmpty)
 
             // Granted mid-session: top level works, invoke enters handler, then revoked before AXPress -> `notAllowed`.
             viewOnly.value = false
+            press.hold = nil
             #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 3)))
-            #expect(await waitUntil(rig.pair) { trees.count == 2 })
-            #expect(trees.last?.status == .ok)
-            #expect(rig.viewer.sendMenuBarInvoke(try #require(DarkoMenuBarInvoke(token: 4, version: 3, appPID: 77,
-                                                                                 path: [1, 2], title: "New"))))
-            #expect(await waitUntil(rig.pair) { gate.waiters == 1 })
+            #expect(await rig.until { rig.trees.count == 2 })
+            #expect(rig.trees.last?.status == .ok)
+            press.hold = hold
+            #expect(rig.viewer.sendMenuBarInvoke(try press.choose(4)))
+            #expect(await rig.until { hold.waiters == 1 })
             viewOnly.value = true
-            gate.open()
-            #expect(await waitUntil(rig.pair) { results.count == 2 })
-            #expect(preCommitOutcome == .notAllowed)
-            #expect(results.last?.outcome == .notAllowed)
+            hold.open()
+            #expect(await rig.until { rig.results.count == 2 })
+            #expect(press.verdicts == [.notAllowed])
+            #expect(rig.results.last?.outcome == .notAllowed)
             rig.end()
         }
 
-        let rig = M3Rig("refusals")
+        let rig = Rig("refusals")
         let calls = M3Calls()
-        rig.host.onMenuBarRequest = { request in
-            calls.requests.append(request)
-            return M3Menus.top(token: 999, version: 7, appPID: 4242)
-        }
-        rig.host.onMenuBarInvoke = { invoke in
-            calls.invokes.append(invoke)
-            return DarkoMenuBarResult(token: 999, version: 12_345, outcome: .pressed, note: "ok")
-        }
-        var trees: [DarkoMenuBarTree] = []
-        var results: [DarkoMenuBarResult] = []
-        rig.viewer.onMenuBarTree = { trees.append($0) }
-        rig.viewer.onMenuBarResult = { results.append($0) }
-        try await rig.startAndAgree()
+        calls.tree = M3Menus.top(token: 999, version: 7, appPID: 4242)
+        calls.result = DarkoMenuBarResult(token: 999, version: 12_345, outcome: .pressed, note: "ok")
+        calls.answer(rig)
+        try await rig.startAndOpen()
 
         // Locked: refused without asking.
         rig.host.screenLockChanged(true)
         #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
-        #expect(rig.viewer.sendMenuBarInvoke(try #require(DarkoMenuBarInvoke(token: 2, version: 7, appPID: 4242,
-                                                                             path: [1, 2], title: "New"))))
-        let locked = await waitUntil(rig.pair) { trees.count == 1 && results.count == 1 }
-        #expect(locked)
-        #expect(trees.last?.status == .locked && trees.last?.token == 1)
-        #expect(results.last == DarkoMenuBarResult(token: 2, version: 7, outcome: .locked))
+        #expect(rig.viewer.sendMenuBarInvoke(try M3Menus.invoke(2, version: 7, appPID: 4242)))
+        #expect(await rig.until { rig.trees.count == 1 && rig.results.count == 1 })
+        #expect(rig.trees.last?.status == .locked && rig.trees.last?.token == 1)
+        #expect(rig.results.last == DarkoMenuBarResult(token: 2, version: 7, outcome: .locked))
         #expect(calls.requests.isEmpty && calls.invokes.isEmpty)
         rig.host.screenLockChanged(false)
 
         // The top level shown: version 7 of app 4242, with the request's token whatever the handler said.
         #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 3)))
-        let shown = await waitUntil(rig.pair) { trees.count == 2 }
-        #expect(shown)
-        #expect(trees.last?.token == 3 && trees.last?.version == 7 && trees.last?.appPID == 4242)
+        #expect(await rig.until { rig.trees.count == 2 })
+        #expect(rig.trees.last?.token == 3 && rig.trees.last?.version == 7 && rig.trees.last?.appPID == 4242)
 
         // Stale version, then another app: changed, without asking.
         func press(_ token: UInt16, version: UInt32, appPID: Int32) async throws -> DarkoMenuBarResult? {
-            let before = results.count
-            let invoke = try #require(DarkoMenuBarInvoke(token: token, version: version, appPID: appPID,
-                                                         path: [1, 2], title: "New"))
-            #expect(rig.viewer.sendMenuBarInvoke(invoke))
-            let answered = await waitUntil(rig.pair) { results.count == before + 1 }
-            #expect(answered)
-            return results.last
+            let before = rig.results.count
+            #expect(rig.viewer.sendMenuBarInvoke(try M3Menus.invoke(token, version: version, appPID: appPID)))
+            #expect(await rig.until { rig.results.count == before + 1 })
+            return rig.results.last
         }
         #expect(try await press(4, version: 6, appPID: 4242) == DarkoMenuBarResult(token: 4, version: 6,
                                                                                    outcome: .changed))
@@ -381,18 +292,16 @@ extension DarkoEngineTests {
 
         // A pushed top level (token 0) moves the version: the old one is changed now.
         #expect(rig.host.pushMenuBarTop(M3Menus.top(token: 77, version: 8, appPID: 4242)))
-        let pushed = await waitUntil(rig.pair) { trees.count == 3 }
-        #expect(pushed)
-        #expect(trees.last?.token == 0 && trees.last?.version == 8)
+        #expect(await rig.until { rig.trees.count == 3 })
+        #expect(rig.trees.last?.token == 0 && rig.trees.last?.version == 8)
         #expect(!rig.host.pushMenuBarTop(M3Menus.bigMenu(token: 0, version: 8, appPID: 4242)), "only a top level")
         #expect(try await press(7, version: 7, appPID: 4242)?.outcome == .changed)
         #expect(try await press(8, version: 8, appPID: 4242)?.outcome == .pressed)
         #expect(calls.invokes.map(\.token) == [6, 8])
-        #expect(rig.host.counters.menuBarRefusals == 5)
         rig.end()
     }
 
-    // MARK: M3.5a Menu bar: the press's lease stamp
+    // MARK: Menu bar: the press's lease stamp
 
     /// With the input lease in force a press is stamped where it is chosen, with the lease the Viewer holds then, and
     /// passes only through an open gate: closed (no lease yet, or "Connection paused"), `sendMenuBarInvoke` is false
@@ -400,199 +309,238 @@ extension DarkoEngineTests {
     /// (`canCommitMenuInvoke`): a press whose lease aged out on the Host's clock while the handler worked, or whose
     /// generation moved (a display switch), is `late` and never made; so is one arriving with a stale or missing stamp.
     @Test func m3_menuBar_invokeLeaseStampedAtSelectionAndRecheckedBeforePress() async throws {
-        let rig = M3Rig("invokeLease")
-        let calls = M3Calls()
-        let press = M3Press()
-        rig.host.onMenuBarRequest = { _ in M3Menus.top(token: 0, version: 7, appPID: 4242) }
-        rig.host.onMenuBarInvoke = { [weak host = rig.host] invoke in
-            calls.invokes.append(invoke)
-            if let hold = press.hold { await hold.wait() }
-            // Right before AXPress.
-            let verdict: DarkoMenuOutcome? = if let host { host.canCommitMenuInvoke(invoke) } else { .late }
-            press.verdicts.append(verdict)
-            if verdict == nil { press.pressed.append(invoke.token) }
-            return DarkoMenuBarResult(answering: invoke, outcome: verdict ?? .pressed)
-        }
-        var results: [DarkoMenuBarResult] = []
-        rig.viewer.onMenuBarResult = { results.append($0) }
-        func choose(_ token: UInt16, version: UInt32 = 7) throws -> DarkoMenuBarInvoke {
-            try #require(DarkoMenuBarInvoke(token: token, version: version, appPID: 4242, path: [1, 2], title: "New"))
-        }
+        let rig = Rig("invokeLease")
+        let press = M3Press(rig)
 
         // Agreed, but the gate isn't open yet (one lease, no checkpoint): the press is refused here, unsent.
         rig.start()
-        let agreed = await waitUntil(rig.pair) {
+        try #require(await rig.until {
             rig.viewer.activeFeatures.contains(.inputLease) && rig.viewer.activeFeatures.contains(.menuBar)
                 && rig.host.viewerHello != nil && rig.viewer.inputLeaseCounters.leasesReceived >= 1
-        }
-        try #require(agreed)
+        })
         #expect(!rig.viewer.inputLeaseOpen)
-        #expect(!rig.viewer.sendMenuBarInvoke(try choose(1)), "closed gate: refused at once")
+        #expect(!rig.viewer.sendMenuBarInvoke(try press.choose(1)), "closed gate: refused at once")
         #expect(rig.viewer.inputLeaseCounters.menuInvokesRefused == 1)
         try await rig.openLease()
         #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 2)))
-        let shown = await waitUntil(rig.pair) { rig.host.counters.menuBarTreesInline == 1 }
-        #expect(shown)
-        #expect(rig.host.counters.menuBarInvokesReceived == 0, "the refused press never reached the Host")
+        #expect(await rig.until { rig.trees.count == 1 })
+        #expect(rig.toHost(DarkoMenuBarInvoke.sub) == 0, "the refused press never reached the Host")
 
         // Open: stamped with the Viewer's lease now, and made.
         let status = try #require(rig.host.inputLeaseStatus)
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(3)))
-        let pressed = await waitUntil(rig.pair) { results.count == 1 }
-        #expect(pressed)
-        #expect(results.last == DarkoMenuBarResult(token: 3, version: 7, outcome: .pressed))
-        let first = try #require(calls.invokes.first)
-        #expect(first.isLeaseStamped && first.leaseGeneration == UInt32(status.generation) && first.leaseToken != 0)
-        #expect(rig.viewer.inputLeaseCounters.menuInvokesStamped == 1 && press.pressed == [3])
+        #expect(rig.viewer.sendMenuBarInvoke(try press.choose(3)))
+        #expect(await rig.until { rig.results.count == 1 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 3, version: 7, outcome: .pressed))
+        let first = try #require(press.invokes.first)
+        #expect(first.leaseGeneration == UInt32(status.generation) && first.leaseToken != 0)
+        #expect(press.pressed == [3])
         #expect(rig.host.canCommitMenuInvoke(first) == .late, "answered: no longer in flight")
 
         // The handler is slow and the lease ages out on the Host's clock meanwhile: late, never pressed.
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(4)))
-        let waiting = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(waiting)
-        let inFlight = try #require(calls.invokes.last)
+        let slow = try await press.hold(4)
+        let inFlight = try #require(press.invokes.last)
         #expect(rig.host.canCommitMenuInvoke(inFlight) == nil, "fresh while in flight")
         rig.clock.advance(ms: 1_000)
-        press.hold?.open()
-        let late = await waitUntil(rig.pair) { results.count == 2 }
-        #expect(late)
-        #expect(results.last == DarkoMenuBarResult(token: 4, version: 7, outcome: .late))
-        #expect(press.pressed == [3] && rig.host.counters.menuBarInvokesStale == 1)
+        slow.open()
+        #expect(await rig.until { rig.results.count == 2 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 4, version: 7, outcome: .late))
+        #expect(press.pressed == [3] && rig.host.inputDropFields() == "in_drop_menu_late=1")
 
         // The Viewer's own lease aged out too: "Connection paused", and a press is refused unsent.
-        #expect(!rig.viewer.sendMenuBarInvoke(try choose(5)))
+        #expect(!rig.viewer.sendMenuBarInvoke(try press.choose(5)))
         #expect(rig.viewer.inputLeasePaused && rig.viewer.inputLeaseCounters.menuInvokesRefused == 2)
 
         // A Viewer that sends anyway: a stale stamp, or none, is late at receipt, before the handler.
-        let invokesBefore = calls.invokes.count
-        var stale = try choose(6)
+        let invokesBefore = press.invokes.count
+        var stale = try press.choose(6)
         stale.leaseGeneration = first.leaseGeneration
         stale.leaseToken = first.leaseToken
         rig.sendRaw(.menuBarInvoke(stale))
-        rig.sendRaw(.menuBarInvoke(try choose(7)))
-        let refused = await waitUntil(rig.pair) { results.count == 4 }
-        #expect(refused)
-        #expect(results.suffix(2).map(\.outcome) == [.late, .late] && results.suffix(2).map(\.token) == [6, 7])
-        #expect(calls.invokes.count == invokesBefore, "never asked")
-        #expect(rig.host.counters.menuBarInvokesStale == 3)
+        rig.sendRaw(.menuBarInvoke(try press.choose(7)))
+        #expect(await rig.until { rig.results.count == 4 })
+        #expect(rig.results.suffix(2).map(\.outcome) == [.late, .late] && rig.results.suffix(2).map(\.token) == [6, 7])
+        #expect(press.invokes.count == invokesBefore, "never asked")
+        #expect(rig.host.inputDropFields() == "in_drop_menu_late=2")
 
         // The link is back: fresh leases and the checkpoint reopen the gate, and a press is made again.
-        for _ in 0 ..< 4 where !rig.viewer.inputLeaseOpen {
-            rig.heartbeat()
-            _ = await waitUntil(rig.pair, timeout: 0.3) { rig.viewer.inputLeaseOpen }
-        }
-        let reopened = await waitUntil(rig.pair) {
-            rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false
-        }
-        try #require(reopened)
+        try await press.reopenLease()
         press.hold = nil
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(8)))
-        let again = await waitUntil(rig.pair) { results.count == 5 }
-        #expect(again && results.last?.outcome == .pressed && press.pressed == [3, 8])
+        #expect(rig.viewer.sendMenuBarInvoke(try press.choose(8)))
+        #expect(await rig.until { rig.results.count == 5 })
+        #expect(rig.results.last?.outcome == .pressed && press.pressed == [3, 8])
 
         // A display switch while the handler works: the generation moves, the press is late.
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(9)))
-        let held = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(held)
+        let switching = try await press.hold(9)
         let generation = rig.host.inputLeaseStatus?.generation ?? 0
         rig.host.invalidateInputGeneration(reason: .displaySwitch)
-        let moved = await waitUntil(rig.pair) { (rig.host.inputLeaseStatus?.generation ?? 0) == generation &+ 1 }
-        #expect(moved)
-        press.hold?.open()
-        let switched = await waitUntil(rig.pair) { results.count == 6 }
-        #expect(switched && results.last == DarkoMenuBarResult(token: 9, version: 7, outcome: .late))
-        #expect(press.pressed == [3, 8] && rig.host.counters.menuBarInvokesStale == 4)
+        #expect(await rig.until { rig.host.inputLeaseStatus?.generation == generation &+ 1 })
+        switching.open()
+        #expect(await rig.until { rig.results.count == 6 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 9, version: 7, outcome: .late))
+        #expect(press.pressed == [3, 8] && rig.host.inputDropFields() == "in_drop_menu_late=1")
         rig.end()
     }
-
-    // MARK: M3.5c Menu bar: the Host's own walk
 
     /// The Host's own walk to the item ages nothing on a live link: a press the handler holds for 650 ms while the
     /// heartbeats and their echoes keep coming (its stamp now past the 600 ms admission limit) is still made. A
     /// blackout of the same length (no echoes) makes it `late`, and the Mac locking during the walk `locked`.
     @Test func m3_menuBar_slowWalkOnALiveLinkStillPresses() async throws {
-        let rig = M3Rig("slowWalk")
-        let press = M3Press()
-        rig.host.onMenuBarRequest = { _ in M3Menus.top(token: 0, version: 7, appPID: 4242) }
-        rig.host.onMenuBarInvoke = { [weak host = rig.host] invoke in
-            if let hold = press.hold { await hold.wait() }
-            // Right before AXPress.
-            let verdict: DarkoMenuOutcome? = if let host { host.canCommitMenuInvoke(invoke) } else { .late }
-            press.verdicts.append(verdict)
-            if verdict == nil { press.pressed.append(invoke.token) }
-            return DarkoMenuBarResult(answering: invoke, outcome: verdict ?? .pressed)
-        }
-        var results: [DarkoMenuBarResult] = []
-        rig.viewer.onMenuBarResult = { results.append($0) }
-        func choose(_ token: UInt16) throws -> DarkoMenuBarInvoke {
-            try #require(DarkoMenuBarInvoke(token: token, version: 7, appPID: 4242, path: [1, 2], title: "New"))
-        }
+        let rig = Rig("slowWalk")
+        let press = M3Press(rig)
         /// 650 ms of the handler's walk: with `live`, a heartbeat every 130 ms, each echoed back to the Host.
         func walk(live: Bool) async {
             for _ in 0 ..< 5 {
                 rig.clock.advance(ms: 130)
                 guard live else { continue }
-                let acks = rig.host.counters.inputLeaseAcksValid
                 rig.heartbeat()
-                let echoed = await waitUntil(rig.pair) { rig.host.counters.inputLeaseAcksValid > acks }
-                #expect(echoed)
+                #expect(await rig.until { rig.host.inputLeaseStatus?.lastViewerEchoUS == rig.clock.nowUS })
             }
         }
-        try await rig.startAndAgree()
+        try await rig.startAndOpen()
         #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
-        let shown = await waitUntil(rig.pair) { rig.host.counters.menuBarTreesInline == 1 }
-        #expect(shown)
+        #expect(await rig.until { rig.trees.count == 1 })
         #expect(rig.host.inputLeaseStatus?.admissionLimitMs == 600)
 
         // A live link: made.
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(2)))
-        let walking = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(walking)
+        let walking = try await press.hold(2)
         await walk(live: true)
-        press.hold?.open()
-        let made = await waitUntil(rig.pair) { results.count == 1 }
-        #expect(made && results.last == DarkoMenuBarResult(token: 2, version: 7, outcome: .pressed))
-        #expect(press.pressed == [2] && rig.host.counters.menuBarInvokesStale == 0)
+        walking.open()
+        #expect(await rig.until { rig.results.count == 1 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 2, version: 7, outcome: .pressed))
+        #expect(press.pressed == [2] && rig.host.inputDropFields() == "")
 
         // A blackout during the walk: late, never pressed.
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(3)))
-        let walkingDark = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(walkingDark)
+        let walkingDark = try await press.hold(3)
         await walk(live: false)
-        press.hold?.open()
-        let late = await waitUntil(rig.pair) { results.count == 2 }
-        #expect(late && results.last == DarkoMenuBarResult(token: 3, version: 7, outcome: .late))
-        #expect(press.pressed == [2] && rig.host.counters.menuBarInvokesStale == 1)
-        let paused = await waitUntil(rig.pair) { rig.viewer.inputLeasePaused }
-        #expect(paused, "the Viewer's own lease aged out too")
+        walkingDark.open()
+        #expect(await rig.until { rig.results.count == 2 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 3, version: 7, outcome: .late))
+        #expect(press.pressed == [2] && rig.host.inputDropFields() == "in_drop_menu_late=1")
+        #expect(await rig.until { rig.viewer.inputLeasePaused }, "the Viewer's own lease aged out too")
 
         // The link is back; the Mac locks during a live walk: locked, never pressed.
-        for _ in 0 ..< 4 where !rig.viewer.inputLeaseOpen {
-            rig.heartbeat()
-            _ = await waitUntil(rig.pair, timeout: 0.3) { rig.viewer.inputLeaseOpen }
-        }
-        let reopened = await waitUntil(rig.pair) {
-            rig.viewer.inputLeaseOpen && rig.host.inputLeaseStatus?.awaitingResync == false
-        }
-        try #require(reopened)
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(4)))
-        let walkingLocked = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(walkingLocked)
+        try await press.reopenLease()
+        let walkingLocked = try await press.hold(4)
         await walk(live: true)
         rig.host.screenLockChanged(true)
-        press.hold?.open()
-        let locked = await waitUntil(rig.pair) { results.count == 3 }
-        #expect(locked && results.last == DarkoMenuBarResult(token: 4, version: 7, outcome: .locked))
+        walkingLocked.open()
+        #expect(await rig.until { rig.results.count == 3 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 4, version: 7, outcome: .locked))
         #expect(press.verdicts.last == .locked && press.pressed == [2])
         rig.end()
     }
 
-    // MARK: M3.6 All Screens and a window's Aa: who may
+    /// The path's away (peer-to-peer Wi‑Fi, WAN, relayed) is the sound's only: it neither closes nor loosens the
+    /// lease gate, and a menu press is stamped the same way, refused the same way once the lease ages out.
+    @Test func m3_awayPath_neverTouchesTheInputLease() async throws {
+        let rig = Rig("awayLease")
+        rig.host.onMenuBarRequest = { request in DarkoMenuBarTree.answer(to: request, status: .noMenus) }
+        try await rig.startAndOpen()
+        let maxAge = try #require(rig.host.inputLeaseStatus?.maxAgeMs)
+        rig.viewer.setAway(true)
+        #expect(rig.viewer.isAway && rig.viewer.inputLeaseOpen)
+        #expect(rig.host.inputLeaseStatus?.maxAgeMs == maxAge, "the age limit is the Host's link estimate alone")
+        let invoke = try M3Menus.invoke(1, version: 1, appPID: 1)
+        #expect(rig.viewer.sendMenuBarInvoke(invoke))
+        rig.clock.advance(ms: UInt64(maxAge) + 1)
+        #expect(!rig.viewer.sendMenuBarInvoke(invoke), "away or not, an aged-out lease refuses")
+        #expect(rig.viewer.inputLeasePaused)
+        rig.viewer.setAway(false)
+        #expect(!rig.viewer.isAway && rig.viewer.inputLeasePaused, "home again doesn't reopen it either")
+        rig.end()
+    }
+
+    // MARK: Menu bar: lock and replacement
+
+    /// A lock while a handler works: its tree never goes (inline or bulk), only a status-only `locked` answer; the
+    /// press handler's pre-press check says `locked`, so nothing is pressed. After the unlock a press against a tree
+    /// shown before the lock is `changed` until a new tree is shown. A lock and unlock while a handler works still
+    /// keep its tree back (`changed`). A tree already on its way to the engine queue when the Mac locks is dropped
+    /// there, before its write. A replaced connection's handlers answer nothing, and their presses are `late`.
+    @Test func m3_menuBar_lockOrReplacementSuppressesPendingTreesAndPresses() async throws {
+        let rig = Rig("menuLock")
+        let press = M3Press(rig, note: "Undo Typing")
+        try await rig.startAndOpen()
+        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
+        #expect(await rig.until { rig.trees.count == 1 })
+        #expect(rig.trees.last?.status == .ok && rig.trees.last?.items.count == 3)
+
+        // Held: the top level (inline), a 23 KiB menu (bulk) and a press, then the Mac locks.
+        let locking = Gate()
+        press.hold = locking
+        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 10)))
+        #expect(rig.viewer.sendMenuBarRequest(try #require(DarkoMenuBarRequest(token: 11, version: 7, path: [3],
+                                                                               title: "Format"))))
+        #expect(rig.viewer.sendMenuBarInvoke(try press.choose(12)))
+        #expect(await rig.until { locking.waiters == 3 })
+        let inFlight = try #require(press.invokes.last)
+        #expect(rig.host.canCommitMenuInvoke(inFlight) == nil)
+        rig.host.screenLockChanged(true)
+        #expect(rig.host.canCommitMenuInvoke(inFlight) == .locked)
+        locking.open()
+        #expect(await rig.until { rig.trees.count == 3 && rig.results.count == 1 })
+        await rig.idle(0.2)
+        #expect(rig.trees.dropFirst().map(\.token).sorted() == [10, 11])
+        #expect(rig.trees.dropFirst().allSatisfy { $0.status == .locked && $0.items.isEmpty && $0.app.isEmpty })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 12, version: 7, outcome: .locked), "no note")
+        #expect(press.pressed.isEmpty && press.verdicts == [.locked])
+        #expect(rig.stream.bulkSent.isEmpty)
+
+        // Unlocked: the tree shown before the lock no longer counts.
+        rig.host.screenLockChanged(false)
+        press.hold = nil
+        #expect(rig.viewer.sendMenuBarInvoke(try press.choose(13)))
+        #expect(await rig.until { rig.results.count == 2 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 13, version: 7, outcome: .changed))
+        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 14)))
+        #expect(await rig.until { rig.trees.count == 4 })
+        #expect(rig.trees.last?.status == .ok && rig.trees.last?.token == 14)
+        #expect(rig.viewer.sendMenuBarInvoke(try press.choose(15)))
+        #expect(await rig.until { rig.results.count == 3 })
+        #expect(rig.results.last == DarkoMenuBarResult(token: 15, version: 7, outcome: .pressed, note: "Undo Typing"))
+        #expect(press.pressed == [15])
+
+        // Locked and unlocked again while a handler works: still never its tree.
+        let relocking = Gate()
+        press.hold = relocking
+        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 16)))
+        #expect(await rig.until { relocking.waiters == 1 })
+        rig.host.screenLockChanged(true)
+        rig.host.screenLockChanged(false)
+        relocking.open()
+        #expect(await rig.until { rig.trees.count == 5 })
+        #expect(rig.trees.last?.token == 16 && rig.trees.last?.status == .changed && rig.trees.last?.items.isEmpty == true)
+
+        // A tree on its way to the engine queue when the Mac locks: dropped before its write.
+        press.hold = nil
+        let inlineBefore = rig.toViewer(DarkoMenuBarTree.sub)
+        rig.queue.suspend()
+        #expect(rig.host.pushMenuBarTop(M3Menus.top(token: 0, version: 8, appPID: 4242)))
+        rig.host.screenLockChanged(true)
+        rig.queue.resume()
+        await rig.idle(0.2)
+        #expect(rig.toViewer(DarkoMenuBarTree.sub) == inlineBefore && rig.trees.count == 5, "never written")
+        rig.host.screenLockChanged(false)
+
+        // Replaced while a press is in flight: its pre-press check is late, and nothing answers on the new one.
+        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 17)))
+        #expect(await rig.until { rig.trees.count == 6 })
+        #expect(rig.trees.last?.status == .ok)
+        let replacing = try await press.hold(18)
+        let replaced = try #require(press.invokes.last)
+        rig.host.sessionEnded()
+        let next = TestDarkoStream()
+        rig.host.sessionBegan(darkoStream: next, peer: DarkoPeer())
+        #expect(rig.host.canCommitMenuInvoke(replaced) == .late)
+        replacing.open()
+        #expect(await rig.until { press.verdicts.count == 3 })
+        await rig.idle(0.1)
+        #expect(press.verdicts.last == .late && press.pressed == [15] && rig.results.count == 3)
+        #expect(next.bulkSent.isEmpty)
+        rig.end()
+    }
+
+    // MARK: All Screens and a window's Aa: who may
 
     /// All Screens and a window's Aa are for a Viewer that may see and change the Mac: a view-only key or an agent
     /// (by its certificate or the Host's own verdict, `isPeerViewOnly`) gets `failed` snapshots and a `refused` Aa,
@@ -606,7 +554,7 @@ extension DarkoEngineTests {
         ]
         for (label, peer, hostSaysViewOnly) in peers {
             let capturer = FakeCapturer(displays: [1, 2], imageBytes: 1_000)
-            let rig = M3Rig(label, peer: peer, capturer: capturer)
+            let rig = Rig(label, peer: peer, capturer: capturer)
             if hostSaysViewOnly { rig.host.isPeerViewOnly = { _ in true } }
             rig.host.captureTargetChanged(windowID: 42, sharedDisplayID: 1, virtualDisplayID: nil)
             var resizerAsked = 0
@@ -615,213 +563,113 @@ extension DarkoEngineTests {
                 return DarkoWindowAaState(seq: 0, windowID: set.windowID, status: .applied, appliedAaX100: 100,
                                           actualWidth: 1000, actualHeight: 700)
             }
-            var states: [DarkoOverviewState] = []
-            var aaStates: [DarkoWindowAaState] = []
-            rig.viewer.onOverviewState = { states.append($0) }
-            rig.viewer.onWindowAaState = { aaStates.append($0) }
-            try await rig.startAndAgree()
+            try await rig.startAndOpen()
             #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 1)))
             #expect(rig.viewer.setWindowAa(DarkoWindowAaSet(seq: 2, windowID: 42, enabled: true, aaX100: 150,
                                                             paneWidth: 1000, paneHeight: 700)))
-            let answered = await waitUntil(rig.pair) { !states.isEmpty && !aaStates.isEmpty }
-            #expect(answered, "\(label)")
-            #expect(states == [DarkoOverviewState(seq: 1, displayID: 0, status: .failed)], "\(label)")
-            #expect(aaStates.map(\.status) == [.refused] && aaStates.first?.seq == 2 && resizerAsked == 0, "\(label)")
-            #expect(capturer.captureCount == 0 && rig.host.counters.overviewRequestsRefused == 1, "\(label)")
+            #expect(await rig.until { !rig.overviewStates.isEmpty && rig.viewer.windowAaState != nil }, "\(label)")
+            #expect(rig.overviewStates == [DarkoOverviewState(seq: 1, displayID: 0, status: .failed)], "\(label)")
+            let aa = try #require(rig.viewer.windowAaState)
+            #expect(aa.status == .refused && aa.seq == 2 && resizerAsked == 0, "\(label)")
+            #expect(capturer.captureCount == 0, "\(label)")
             rig.end()
         }
 
         // A session sharing one window: no snapshots of every screen; sharing a display again, they go.
         let capturer = FakeCapturer(displays: [1, 2], imageBytes: 1_000)
-        let rig = M3Rig("singleWindow", capturer: capturer)
+        let rig = Rig("singleWindow", capturer: capturer)
         rig.host.captureTargetChanged(windowID: 42, sharedDisplayID: 1, virtualDisplayID: nil)
-        var states: [DarkoOverviewState] = []
-        var thumbs: [OverviewThumbAssembler.Thumbnail] = []
-        rig.viewer.onOverviewState = { states.append($0) }
-        rig.viewer.onOverviewThumb = { thumbs.append($0) }
-        try await rig.startAndAgree()
+        try await rig.startAndOpen()
         #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 3)))
-        let refused = await waitUntil(rig.pair) { !states.isEmpty }
-        #expect(refused && states == [DarkoOverviewState(seq: 3, displayID: 0, status: .failed)])
+        #expect(await rig.until { !rig.overviewStates.isEmpty })
+        #expect(rig.overviewStates == [DarkoOverviewState(seq: 3, displayID: 0, status: .failed)])
         #expect(capturer.captureCount == 0)
         rig.host.captureTargetChanged(windowID: 0, sharedDisplayID: 1, virtualDisplayID: nil)
         #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: 4)))
-        let sent = await waitUntil(rig.pair) { thumbs.count == 2 }
-        #expect(sent && thumbs.allSatisfy { $0.seq == 4 } && capturer.captureCount > 0)
+        #expect(await rig.until { rig.thumbs.count == 2 })
+        #expect(rig.thumbs.allSatisfy { $0.seq == 4 } && capturer.captureCount > 0)
         rig.end()
     }
 
-    // MARK: M3.5b Menu bar: lock and replacement
+    // MARK: The bulk pacer
 
-    /// A lock while a handler works: its tree never goes (inline or bulk), only a status-only `locked` answer; the
-    /// press handler's pre-press check says `locked`, so nothing is pressed. After the unlock a press against a tree
-    /// shown before the lock is `changed` until a new tree is shown. A lock and unlock while a handler works still
-    /// keep its tree back (`changed`). A tree already on its way to the engine queue when the Mac locks is dropped
-    /// there, before its write. A replaced connection's handlers answer nothing, and their presses are `late`.
-    @Test func m3_menuBar_lockOrReplacementSuppressesPendingTreesAndPresses() async throws {
-        let rig = M3Rig("menuLock")
-        let press = M3Press()
-        rig.host.onMenuBarRequest = { request in
-            if let hold = press.hold { await hold.wait() }
-            return request.isTopLevel ? M3Menus.top(token: 0, version: 7, appPID: 4242)
-                                      : M3Menus.bigMenu(token: 0, version: 7, appPID: 4242)
+    /// A newer snapshot of a screen replaces, in place, one that has not started; one being sent goes on; a cancelled
+    /// request's never go; and nothing after `close()`. However fast a peer asks, one being sent and one waiting per
+    /// screen is all that is held.
+    @Test func bulkPacer_aNewerSnapshotReplacesTheOneWaiting() async throws {
+        func chunks(_ seq: UInt16, display: UInt32, bytes: Int = 20_000) throws -> [OverviewThumbChunk] {
+            try #require(OverviewThumbChunk.chunks(of: FakeCapturer.image(displayID: display, bytes: bytes), seq: seq,
+                                                   displayID: display, width: 64, height: 64, format: .jpeg,
+                                                   capturedAtUS: 1))
         }
-        let calls = M3Calls()
-        rig.host.onMenuBarInvoke = { [weak host = rig.host] invoke in
-            calls.invokes.append(invoke)
-            if let hold = press.hold { await hold.wait() }
-            let verdict: DarkoMenuOutcome? = if let host { host.canCommitMenuInvoke(invoke) } else { .late }
-            press.verdicts.append(verdict)
-            if verdict == nil { press.pressed.append(invoke.token) }
-            return DarkoMenuBarResult(answering: invoke, outcome: verdict ?? .pressed, note: "Undo Typing")
+        let stream = TestDarkoStream()
+        let pacer = DarkoStreamBulkPacer(interval: 0.02, send: { stream.sendDarkoBulkStream($0) })
+        func sent() -> [UInt16] { stream.thumbChunks.map(\.seq) }
+        func waitForSent(_ count: Int) async {
+            for _ in 0 ..< 500 where sent().count < count { try? await Task.sleep(for: .milliseconds(5)) }
         }
-        var trees: [DarkoMenuBarTree] = []
-        var results: [DarkoMenuBarResult] = []
-        rig.viewer.onMenuBarTree = { trees.append($0) }
-        rig.viewer.onMenuBarResult = { results.append($0) }
-        func choose(_ token: UInt16) throws -> DarkoMenuBarInvoke {
-            try #require(DarkoMenuBarInvoke(token: token, version: 7, appPID: 4242, path: [1, 2], title: "New"))
-        }
-        try await rig.startAndAgree()
-        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 1)))
-        let shown = await waitUntil(rig.pair) { trees.count == 1 }
-        #expect(shown && trees.last?.status == .ok && trees.last?.items.count == 3)
+        pacer.enqueue(try chunks(1, display: 1))
+        await waitForSent(1)
+        // The first has started: a flood of newer ones of that screen leaves only the last waiting behind it.
+        for seq in UInt16(2) ... 30 { pacer.enqueue(try chunks(seq, display: 1)) }
+        pacer.enqueue(try chunks(40, display: 2))
+        pacer.enqueue(try chunks(41, display: 3))
+        pacer.enqueue(try chunks(42, display: 2))
+        pacer.cancel(seq: 41)
+        await waitForSent(9)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(sent() == [1, 1, 1, 30, 30, 30, 42, 42, 42])
 
-        // Held: the top level (inline), a 23 KiB menu (bulk) and a press, then the Mac locks.
-        press.hold = M3Gate()
-        let big = try #require(DarkoMenuBarRequest(token: 11, version: 7, path: [3], title: "Format"))
-        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 10)))
-        #expect(rig.viewer.sendMenuBarRequest(big))
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(12)))
-        let waiting = await waitUntil(rig.pair) { press.hold?.waiters == 3 }
-        #expect(waiting)
-        let inFlight = try #require(calls.invokes.last)
-        #expect(rig.host.canCommitMenuInvoke(inFlight) == nil)
-        rig.host.screenLockChanged(true)
-        #expect(rig.host.canCommitMenuInvoke(inFlight) == .locked)
-        press.hold?.open()
-        let answered = await waitUntil(rig.pair) { trees.count == 3 && results.count == 1 }
-        #expect(answered)
-        await rig.idle(0.2)
-        #expect(trees.dropFirst().map(\.token).sorted() == [10, 11])
-        #expect(trees.dropFirst().allSatisfy { $0.status == .locked && $0.items.isEmpty && $0.app.isEmpty })
-        #expect(results.last == DarkoMenuBarResult(token: 12, version: 7, outcome: .locked), "no note")
-        #expect(press.pressed.isEmpty && press.verdicts == [.locked])
-        #expect(rig.host.counters.menuBarAnswersSuperseded == 3)
-        #expect(rig.host.counters.menuBarTreesBulk == 0 && rig.stream.bulkSent.isEmpty)
-        #expect(rig.viewer.bulkCounters.menuTrees == 0)
-
-        // Unlocked: the tree shown before the lock no longer counts.
-        rig.host.screenLockChanged(false)
-        press.hold = nil
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(13)))
-        let stale = await waitUntil(rig.pair) { results.count == 2 }
-        #expect(stale && results.last == DarkoMenuBarResult(token: 13, version: 7, outcome: .changed))
-        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 14)))
-        let reshown = await waitUntil(rig.pair) { trees.count == 4 }
-        #expect(reshown && trees.last?.status == .ok && trees.last?.token == 14)
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(15)))
-        let made = await waitUntil(rig.pair) { results.count == 3 }
-        #expect(made && results.last == DarkoMenuBarResult(token: 15, version: 7, outcome: .pressed,
-                                                           note: "Undo Typing"))
-        #expect(press.pressed == [15])
-
-        // Locked and unlocked again while a handler works: still never its tree.
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 16)))
-        let held = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(held)
-        rig.host.screenLockChanged(true)
-        rig.host.screenLockChanged(false)
-        press.hold?.open()
-        let changed = await waitUntil(rig.pair) { trees.count == 5 }
-        #expect(changed && trees.last?.token == 16 && trees.last?.status == .changed && trees.last?.items.isEmpty == true)
-        #expect(rig.host.counters.menuBarAnswersSuperseded == 4)
-
-        // A tree on its way to the engine queue when the Mac locks: dropped before its write.
-        press.hold = nil
-        let inlineBefore = rig.host.counters.menuBarTreesInline
-        rig.queue.suspend()
-        #expect(rig.host.pushMenuBarTop(M3Menus.top(token: 0, version: 8, appPID: 4242)))
-        rig.host.screenLockChanged(true)
-        rig.queue.resume()
-        let suppressed = await waitUntil(rig.pair) { rig.host.counters.menuBarTreesSuppressed == 1 }
-        #expect(suppressed)
-        await rig.idle(0.1)
-        #expect(rig.host.counters.menuBarTreesInline == inlineBefore && trees.count == 5, "never written")
-        rig.host.screenLockChanged(false)
-
-        // Replaced while a press is in flight: its pre-press check is late, and nothing answers on the new one.
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarRequest(.topLevel(token: 17)))
-        let reshown2 = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(reshown2)
-        press.hold?.open()
-        let top = await waitUntil(rig.pair) { trees.count == 6 }
-        #expect(top && trees.last?.status == .ok)
-        press.hold = M3Gate()
-        #expect(rig.viewer.sendMenuBarInvoke(try choose(18)))
-        let pending = await waitUntil(rig.pair) { press.hold?.waiters == 1 }
-        #expect(pending)
-        let replaced = try #require(calls.invokes.last)
-        rig.host.sessionEnded()
-        let next = TestDarkoStream()
-        rig.host.sessionBegan(darkoStream: next, peer: DarkoPeer())
-        #expect(rig.host.canCommitMenuInvoke(replaced) == .late)
-        press.hold?.open()
-        let dropped = await waitUntil(rig.pair) { rig.host.counters.menuBarLateAnswersDropped == 1 }
-        #expect(dropped && press.verdicts.last == .late && press.pressed == [15])
-        #expect(next.bulkSent.isEmpty)
-        rig.host.sessionEnded()
-        rig.viewer.detach()
-    }
-
-    // MARK: M3.5c The bulk pacer's own queue
-
-    /// A menu tree on the bulk stream is written on the pacer's own serial queue, never the engine's (the input
-    /// queue), and `sendNow`'s `unless`, asked there right before the write, drops it unsent.
-    @Test func m3_bulkPacer_sendNowOnItsOwnQueueAndUnless() async throws {
-        let labels = OSAllocatedUnfairLock<[String]>(initialState: [])
-        let engineQueue = DispatchQueue(label: "test.engine.m3.inputQueue")
-        let pacer = DarkoStreamBulkPacer(send: { _ in
-            labels.withLock { $0.append(String(cString: __dispatch_queue_get_label(nil))) }
-        })
-        let tlv = try #require(M3Menus.bigMenu(token: 1, version: 1, appPID: 1).encodeTLV())
-        engineQueue.sync {
-            pacer.sendNow(tlv)
-            pacer.sendNow(tlv, unless: { true })
-            pacer.sendNow(tlv, unless: { false })
-        }
-        let counters = pacer.counters // after every block queued above
-        #expect(counters.immediateSent == 2 && counters.immediateDropped == 1)
-        #expect(counters.immediateBytesSent == 2 * tlv.count)
-        #expect(labels.withLock { $0 } == ["darko.host.bulk-pacer", "darko.host.bulk-pacer"])
+        pacer.enqueue(try chunks(50, display: 1, bytes: 400_000))
+        await waitForSent(10)
         pacer.close()
+        pacer.enqueue(try chunks(51, display: 2))
+        try? await Task.sleep(for: .milliseconds(40))
+        let atEnd = sent()
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(sent() == atEnd && !atEnd.contains(51), "nothing after close")
     }
 
-    // MARK: M3.5d The lease is not the sound's away
+    // MARK: View Only before the lease gate
 
-    /// The path's away (peer-to-peer Wi‑Fi, WAN, relayed) is the sound's only: it neither closes nor loosens the
-    /// lease gate, and a menu press is stamped the same way, refused the same way once the lease ages out.
-    @Test func m3_awayPath_neverTouchesTheInputLease() async throws {
-        let rig = M3Rig("awayLease")
-        rig.host.onMenuBarRequest = { request in DarkoMenuBarTree.answer(to: request, status: .noMenus) }
-        try await rig.startAndAgree()
-        let maxAge = try #require(rig.host.inputLeaseStatus?.maxAgeMs)
-        rig.viewer.setAway(true)
-        #expect(rig.viewer.isAway && rig.viewer.inputLeaseOpen)
-        #expect(rig.host.inputLeaseStatus?.maxAgeMs == maxAge, "the age limit is the Host's link estimate alone")
-        let invoke = try #require(DarkoMenuBarInvoke(token: 1, version: 1, appPID: 1, path: [1, 2], title: "A"))
-        #expect(rig.viewer.sendMenuBarInvoke(invoke))
-        rig.clock.advance(ms: UInt64(maxAge) + 1)
-        #expect(!rig.viewer.sendMenuBarInvoke(invoke), "away or not, an aged-out lease refuses")
-        #expect(rig.viewer.inputLeasePaused)
-        rig.viewer.setAway(false)
-        #expect(!rig.viewer.isAway && rig.viewer.inputLeasePaused, "home again doesn't reopen it either")
+    /// A View Only peer's INPUT is refused before the lease gate tracks it: however many distinct buttons it
+    /// presses, nothing is held.
+    @Test func fable_inputLease_viewOnlyPeerIsRefusedBeforeTracking() async throws {
+        let rig = Rig("held", peer: DarkoPeer(isViewOnly: true))
+        rig.host.isPeerViewOnly = { _ in true }
+        try await rig.startAndOpen()
+        let n = 2_000
+        for i in 0 ..< n {
+            if i % 2 == 0 {
+                rig.send(DarkoInputKind.buttonDown, x: 5, y: 5, a: 1, b: 1_000 + i)
+            } else {
+                rig.send(DarkoInputKind.keyDown, x: 100_000 + i)
+            }
+        }
+        #expect(await rig.until(timeout: 60) { rig.refused >= n })
+        #expect(rig.host.inputDropReasons == [.viewOnly: n] && rig.real.isEmpty)
+        #expect(rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
+        #expect(rig.host.inputLeaseStatus?.heldKeys.isEmpty == true)
         rig.end()
     }
 
-    // MARK: M3.6 Privacy Curtain
+    /// The Host app switches the key to View Only mid-press: the held button is let go of at once, and from then on
+    /// nothing is tracked.
+    @Test func fable_inputLease_switchToViewOnlyMidPressReleases() async throws {
+        let rig = Rig("midpress")
+        try await rig.startAndOpen()
+        #expect(rig.send(DarkoInputKind.buttonDown, x: 9, y: 9, a: 1))
+        try #require(await rig.until { rig.host.inputLeaseStatus?.heldButtons == [0] })
+        rig.host.isPeerViewOnly = { _ in true }   // (or asked again at the next INPUT)
+        #expect(await rig.until { rig.synthetic == [TestInput(kind: 3, x: 9, y: 9, a: 1, b: 0)] })
+        #expect(rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
+        rig.send(DarkoInputKind.buttonDown, x: 9, y: 9, a: 1, b: 1)
+        #expect(await rig.until { rig.host.inputDropReasons[.viewOnly] == 1 })
+        #expect(rig.host.inputLeaseStatus?.heldButtons.isEmpty == true && rig.synthetic.count == 1)
+        rig.end()
+    }
+
+    // MARK: Privacy Curtain
 
     /// `CURTAIN_SET` without the feature or a handler is `disabledOnHost` (the handler never asked); with both, the
     /// handler gets the set and the session's peer, its immediate answer goes with the set's `seq`, a nil answer waits
@@ -830,114 +678,150 @@ extension DarkoEngineTests {
     @Test func m3_curtain_gatingEchoAndPush() async throws {
         // No handler: disabledOnHost after EXT_HELLO, and as the answer.
         do {
-            let rig = M3Rig("curtainNoHandler")
-            var states: [DarkoCurtainState] = []
-            rig.viewer.onCurtainState = { states.append($0) }
-            try await rig.startAndAgree()
-            let first = await waitUntil(rig.pair) { states.count == 1 }
-            #expect(first)
-            #expect(states == [DarkoCurtainState(seq: 0, active: false, status: .disabledOnHost)])
+            let rig = Rig("curtainNoHandler")
+            try await rig.startAndOpen()
+            #expect(await rig.until { rig.curtainStates.count == 1 })
+            #expect(rig.curtainStates == [DarkoCurtainState(seq: 0, active: false, status: .disabledOnHost)])
             #expect(rig.viewer.sendCurtainSet(DarkoCurtainSet(seq: 5, enabled: true)))
-            let answered = await waitUntil(rig.pair) { states.count == 2 }
-            #expect(answered)
-            #expect(states.last == DarkoCurtainState(seq: 5, active: false, status: .disabledOnHost))
-            #expect(rig.viewer.curtainState == states.last)
+            #expect(await rig.until { rig.curtainStates.count == 2 })
+            #expect(rig.curtainStates.last == DarkoCurtainState(seq: 5, active: false, status: .disabledOnHost))
+            #expect(rig.viewer.curtainState == rig.curtainStates.last)
             rig.end()
         }
 
         // The feature off on the Host: a handler, never asked; the Viewer refuses to send; a raw one is refused.
         do {
-            var options = M3Rig.options
+            var options = Rig.options
             options.features.remove(.privacyCurtain)
-            let rig = M3Rig("curtainOff", options: options)
-            let calls = M3Calls()
-            rig.host.onCurtainSet = { set, peer in
-                calls.curtainSets.append((set, peer))
+            let rig = Rig("curtainOff", options: options)
+            var asked = 0
+            rig.host.onCurtainSet = { _, _ in
+                asked += 1
                 return DarkoCurtainState(active: true, status: .active)
             }
-            var states: [DarkoCurtainState] = []
-            rig.viewer.onCurtainState = { states.append($0) }
-            try await rig.startAndAgree()
+            try await rig.startAndOpen()
             #expect(!rig.viewer.sendCurtainSet(DarkoCurtainSet(seq: 1, enabled: true)))
             rig.sendRaw(.curtainSet(DarkoCurtainSet(seq: 2, enabled: true)))
-            let answered = await waitUntil(rig.pair) { states.count == 1 }
-            #expect(answered)
-            #expect(states == [DarkoCurtainState(seq: 2, active: false, status: .disabledOnHost)])
-            #expect(calls.curtainSets.isEmpty)
+            #expect(await rig.until { rig.curtainStates.count == 1 })
+            #expect(rig.curtainStates == [DarkoCurtainState(seq: 2, active: false, status: .disabledOnHost)])
+            #expect(asked == 0)
             rig.end()
         }
 
         // With a handler: the stored state after EXT_HELLO, the immediate echo, the later push.
-        let peer = DarkoPeer(address: "10.0.0.9", fingerprint: "ab:cd", isViewOnly: false)
-        let rig = M3Rig("curtain", peer: peer)
-        let calls = M3Calls()
+        let peer = DarkoPeer(fingerprint: "ab:cd")
+        let rig = Rig("curtain", peer: peer)
+        var sets: [(set: DarkoCurtainSet, peer: DarkoPeer)] = []
+        let answerLater = Flag(false)
         rig.host.onCurtainSet = { set, peer in
-            calls.curtainSets.append((set, peer))
-            guard !calls.answerLater else { return nil }
+            sets.append((set, peer))
             // The policy's report carries no seq; the session sets it.
-            return DarkoCurtainState(seq: 999, active: false, status: .off, flags: [.locksOnLift])
+            return answerLater.value ? nil : DarkoCurtainState(seq: 999, active: false, status: .off, flags: [.locksOnLift])
         }
         let lifted = DarkoCurtainState(seq: 3, active: false, status: .liftPending, flags: [.locksOnLift], epoch: 4,
                                        screens: 2)
         rig.host.sendCurtainState(lifted)   // before any session's EXT_HELLO: kept
         #expect(rig.host.curtainState == lifted)
-        var states: [DarkoCurtainState] = []
-        rig.viewer.onCurtainState = { states.append($0) }
-        try await rig.startAndAgree()
-        let first = await waitUntil(rig.pair) { states.count == 1 }
-        #expect(first)
+        try await rig.startAndOpen()
+        #expect(await rig.until { rig.curtainStates.count == 1 })
         var unasked = lifted
         unasked.seq = 0
-        #expect(states == [unasked], "the curtain's last state, unasked, after EXT_HELLO")
+        #expect(rig.curtainStates == [unasked], "the curtain's last state, unasked, after EXT_HELLO")
 
         #expect(rig.viewer.sendCurtainSet(DarkoCurtainSet(seq: 7, enabled: true, hideLocalCursor: false)))
-        let echoed = await waitUntil(rig.pair) { states.count == 2 }
-        #expect(echoed)
-        #expect(states.last == DarkoCurtainState(seq: 7, active: false, status: .off, flags: [.locksOnLift]))
-        #expect(calls.curtainSets.first?.set == DarkoCurtainSet(seq: 7, enabled: true, hideLocalCursor: false))
-        #expect(calls.curtainSets.first?.peer == peer, "the session's peer, for the policy's peerAllowed")
+        #expect(await rig.until { rig.curtainStates.count == 2 })
+        #expect(rig.curtainStates.last == DarkoCurtainState(seq: 7, active: false, status: .off, flags: [.locksOnLift]))
+        #expect(sets.first?.set == DarkoCurtainSet(seq: 7, enabled: true, hideLocalCursor: false))
+        #expect(sets.first?.peer == peer, "the session's peer, for the policy's peerAllowed")
 
         // Exclusion confirmed later: pushed.
         let up = DarkoCurtainState(seq: 7, active: true, status: .active, flags: [.cursorHidden], epoch: 5, screens: 2)
         rig.host.sendCurtainState(up)
-        let active = await waitUntil(rig.pair) { states.count == 3 }
-        #expect(active)
-        #expect(states.last == up && rig.viewer.curtainState == up)
+        #expect(await rig.until { rig.curtainStates.count == 3 })
+        #expect(rig.curtainStates.last == up && rig.viewer.curtainState == up)
 
         // A handler that answers later: nothing at once.
-        calls.answerLater = true
+        answerLater.value = true
         #expect(rig.viewer.sendCurtainSet(DarkoCurtainSet(seq: 8, enabled: false)))
-        let askedAgain = await waitUntil(rig.pair) { calls.curtainSets.count == 2 }
-        #expect(askedAgain)
+        #expect(await rig.until { sets.count == 2 })
         await rig.idle(0.1)
-        #expect(states.count == 3)
+        #expect(rig.curtainStates.count == 3)
         let down = DarkoCurtainState(seq: 8, active: false, status: .off, epoch: 5)
         rig.host.sendCurtainState(down)
-        let later = await waitUntil(rig.pair) { states.count == 4 }
-        #expect(later)
-        #expect(states.last == down)
-        #expect(rig.host.counters.curtainSetsReceived == 2 && rig.host.counters.curtainStatesSent == 4)
+        #expect(await rig.until { rig.curtainStates.count == 4 })
+        #expect(rig.curtainStates.last == down)
+        #expect(rig.toViewer(DarkoCurtainState.sub) == 4)
         rig.end()
 
         // `onFeaturesNegotiated` sends a fresh state: the session sends no other.
-        let fresh = M3Rig("curtainFresh")
+        let fresh = Rig("curtainFresh")
         fresh.host.onCurtainSet = { set, _ in DarkoCurtainState(seq: set.seq, active: false, status: .off) }
         fresh.host.onFeaturesNegotiated = { [weak host = fresh.host] features, _ in
             guard features.contains(.privacyCurtain) else { return }
             host?.sendCurtainState(DarkoCurtainState(active: false, status: .noPermission))
         }
-        var freshStates: [DarkoCurtainState] = []
-        fresh.viewer.onCurtainState = { freshStates.append($0) }
-        try await fresh.startAndAgree()
-        let one = await waitUntil(fresh.pair) { freshStates.count == 1 }
-        #expect(one)
+        try await fresh.startAndOpen()
+        #expect(await fresh.until { fresh.curtainStates.count == 1 })
         await fresh.idle(0.1)
-        #expect(freshStates == [DarkoCurtainState(active: false, status: .noPermission)])
-        #expect(fresh.subsToViewer.filter { $0 == DarkoWire.Sub.curtainState }.count == 1)
+        #expect(fresh.curtainStates == [DarkoCurtainState(active: false, status: .noPermission)])
+        #expect(fresh.toViewer(DarkoCurtainState.sub) == 1)
         fresh.end()
     }
 
-    // MARK: M3.7 Paths and Picture in Picture
+    /// The Viewers' switch: a choice made in a session survives redials of the same Mac and is gone after a disconnect,
+    /// on another Mac, or once someone at the Mac takes the curtain back; the saved setting raises it once a dial.
+    @Test func m3_curtainControl_choiceAcrossRedials() async throws {
+        let rig = Rig("curtainControl")
+        rig.host.onCurtainSet = { set, _ in
+            DarkoCurtainState(seq: set.seq, active: set.enabled, status: set.enabled ? .active : .off)
+        }
+        let control = PrivacyCurtainControl(session: rig.viewer)
+        rig.viewer.onCurtainState = { control.stateArrived($0) }
+        #expect(!control.isOffered && !control.set(true) && !control.isOn)
+        try await rig.startAndOpen()
+
+        let macA = String(repeating: "a", count: 64), macB = String(repeating: "b", count: 64)
+        /// Whether a dial of `mac` asks for the curtain at its `EXT_HELLO`.
+        func raises(on mac: String, savedDefault: Bool = false) -> Bool {
+            control.dialWillStart(fingerprint: mac)
+            control.extHelloArrived(fingerprint: mac, curtainOnConnect: savedDefault)
+            return control.asked == true
+        }
+
+        // Trust on first use, the saved default off: stays off until the person raises it.
+        control.dialWillStart(fingerprint: "")
+        control.extHelloArrived(fingerprint: macA, curtainOnConnect: false)
+        #expect(control.asked == nil && !control.isOn)
+        #expect(control.set(true) && control.isOn)
+        let up = await waitUntil(rig.pair) { control.asked == nil }
+        #expect(up && control.isOn)
+        // The Host lowers it by itself: off here too.
+        rig.host.sendCurtainState(DarkoCurtainState(active: false, status: .off))
+        let lowered = await waitUntil(rig.pair) { !control.isOn }
+        #expect(lowered)
+
+        control.dialEnded(redials: true)
+        #expect(raises(on: macA), "the redial, pinned by now, keeps the choice")
+        control.dialEnded(redials: true)
+        control.dialWillStart(fingerprint: macA)
+        control.extHelloArrived(fingerprint: macA, curtainOnConnect: false)
+        let answered = await waitUntil(rig.pair) { control.asked == nil }
+        #expect(answered)
+        control.extHelloArrived(fingerprint: macA, curtainOnConnect: true)
+        #expect(control.asked == nil, "once a dial")
+
+        control.stateArrived(DarkoCurtainState(active: false, status: .takenBack))
+        control.dialEnded(redials: true)
+        #expect(!raises(on: macA, savedDefault: true), "taken back at the Mac: a redial never raises it again")
+
+        control.dialEnded(redials: false)
+        #expect(raises(on: macA, savedDefault: true), "a new Connect follows the saved setting")
+        control.dialEnded(redials: true)
+        #expect(!raises(on: macB), "a choice for one Mac is not another's")
+        rig.end()
+    }
+
+    // MARK: Paths and Picture in Picture
 
     /// USB is home for the sound; peer-to-peer Wi‑Fi (AWDL) is away, as WAN, ICE and relayed paths are.
     @Test func m3_isAwayPath_usbHomeAndPeerToPeerAway() {
@@ -947,6 +831,8 @@ extension DarkoEngineTests {
         #expect(DarkoViewerSession.isAwayPath(PacketPathInfo(kind: .udp, isRemotePath: true)))
         #expect(DarkoViewerSession.isAwayPath(PacketPathInfo(kind: .ice, isRemotePath: false)))
         #expect(DarkoViewerSession.isAwayPath(PacketPathInfo(kind: .usb, route: .relayed, isRemotePath: false)))
+        #expect(DarkoViewerSession.isAwayPath(PacketPathInfo(kind: .udp, route: .relayed, relayProtocol: .udp,
+                                                             isRemotePath: false)))
     }
 
     /// `setPictureInPicture` reaches the output at once, and again at the next attach while it is active (a paused
@@ -960,356 +846,29 @@ extension DarkoEngineTests {
         #expect(playback.events == [.pictureInPicture(active: true, paused: false),
                                     .pictureInPicture(active: true, paused: true)])
 
-        let queue = DispatchQueue(label: "test.engine.m3.pip")
+        let queue = DispatchQueue(label: "test.engine.pip")
         let pair = queue.sync { DarkoPair(queue: queue, width: 64, height: 64, video: false) }
         viewer.attach(engine: pair.viewer, queue: queue)
-        #expect(Array(playback.events.suffix(3)) == [.started, .muted(false),
+        #expect(Array(playback.events.suffix(3)) == [.started(away: false), .muted(false),
                                                      .pictureInPicture(active: true, paused: true)])
         viewer.setPictureInPicture(active: false, paused: true)
         #expect(!viewer.pictureInPictureActive && !viewer.pictureInPicturePaused)
         #expect(playback.events.last == .pictureInPicture(active: false, paused: false))
         viewer.detach()
         viewer.attach(engine: pair.viewer, queue: queue)
-        #expect(!playback.events.suffix(2).contains { if case .pictureInPicture = $0 { true } else { false } },
+        #expect(Array(playback.events.suffix(2)) == [.started(away: false), .muted(false)],
                 "not active: nothing re-applied")
         #expect(!playback.events.contains { if case .foreground = $0 { true } else { false } })
         viewer.detach()
     }
-}
 
-// MARK: - Rig
+    // MARK: Strict Lossless on a stock Host without a lossless keyframe
 
-/// A Host session and a Viewer session on one in-memory pair, the darko and bulk streams forwarded to the Viewer, the
-/// input lease on a shared virtual clock (it never ages unless the test moves it).
-@MainActor
-private final class M3Rig {
-    static var options: DarkoHostSession.Options {
-        var o = DarkoHostSession.Options.forTests
-        o.inputLeaseAutoHeartbeat = false
-        o.overviewChunkIntervalSeconds = 0.02
-        return o
-    }
-
-    let queue: DispatchQueue
-    let pair: DarkoPair
-    let stream: TestDarkoStream
-    let host: DarkoHostSession
-    let viewer: DarkoViewerSession
-    let clock: LeaseClock
-
-    init(_ label: String, options: DarkoHostSession.Options = M3Rig.options, viewerFeatures: DarkoFeatures = .all,
-         peer: DarkoPeer = DarkoPeer(), capturer: (any OverviewCapturing)? = nil) {
-        let queue = DispatchQueue(label: "test.engine.m3.\(label)")
-        let clock = LeaseClock()
-        let viewer = DarkoViewerSession(fidelityMode: .hybridAuto, audioEnabled: false, features: viewerFeatures,
-                                        playback: RecordingPlayback())
-        viewer.leaseClock = { clock.nowUS }
-        let stream = TestDarkoStream(forward: { [weak viewer] data in
-            viewer?.receiveDarkoStream(data, arrivalUS: HostClock.nowUS)
-        }, bulkForward: { [weak viewer] data in
-            viewer?.receiveDarkoBulkStream(data)
-        })
-        let pair = queue.sync { DarkoPair(queue: queue, width: 256, height: 256, video: false) }
-        let host = DarkoHostSession(encodeQueue: queue, options: options, clock: { clock.nowUS },
-                                    overviewCapturer: capturer, screenRecordingAllowed: { true })
-        host.sessionBegan(darkoStream: stream, peer: peer)
-        queue.sync { host.configure(engine: pair.host, darkoStream: stream) { _ in } }
-        viewer.attach(engine: pair.viewer, queue: queue)
-        self.queue = queue
-        self.pair = pair
-        self.stream = stream
-        self.host = host
-        self.viewer = viewer
-        self.clock = clock
-    }
-
-    func start() {
-        let pair = pair
-        queue.sync { pair.start() }
-        // The headless Viewer's first picture of the grid (the static desktop the checkpoint then stands for).
-        viewer.pictureReady()
-    }
-
-    /// Starts, and waits for both sides to agree on the features (the Viewer's `EXT_HELLO` answered) and, with the
-    /// lease in force, for its gate to open.
-    func startAndAgree() async throws {
-        start()
-        let host = host, viewer = viewer
-        let agreed = await waitUntil(pair) {
-            host.viewerHello != nil && viewer.hostExtHello != nil && viewer.activeFeatures == host.activeFeatures
-        }
-        try #require(agreed, "EXT_HELLO both ways")
-        try await openLease()
-    }
-
-    /// With the lease in force: the first lease, then a second (the unchanged desktop's checkpoint), the resync and
-    /// its ack, so the Viewer's gate opens and the Host admits its stamps. Nothing without the lease.
-    func openLease() async throws {
-        let host = host, viewer = viewer
-        guard viewer.activeFeatures.contains(.inputLease) else { return }
-        let first = await waitUntil(pair) { viewer.inputLeaseCounters.leasesReceived >= 1 }
-        try #require(first, "INPUT_LEASE after EXT_HELLO")
-        heartbeat()
-        let open = await waitUntil(pair) { viewer.inputLeaseOpen && host.inputLeaseStatus?.awaitingResync == false }
-        try #require(open, "the lease gate open")
-    }
-
-    /// One lease heartbeat now, by hand.
-    func heartbeat() {
-        let host = host
-        queue.sync { host.heartbeatInputLease() }
-    }
-
-    func end() {
-        viewer.detach()
-        host.sessionEnded()
-    }
-
-    func idle(_ seconds: Double) async {
-        _ = await waitUntil(pair, timeout: seconds) { false }
-    }
-
-    /// One `DARKO_EXT` straight from the Viewer's engine, past the session's feature checks.
-    func sendRaw(_ message: DarkoExtMessage) {
-        let engine = pair.viewer
-        queue.sync { engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload()) }
-    }
-
-    /// The `DARKO_EXT` sub-ops the Viewer received, in order.
-    var subsToViewer: [UInt8] {
-        let pair = pair
-        return queue.sync {
-            pair.viewerReceived.compactMap { if case .darkoExtension(let sub, _) = $0 { sub } else { nil } }
-        }
-    }
-}
-
-/// What a test's handlers were asked (main).
-@MainActor
-private final class M3Calls {
-    var requests: [DarkoMenuBarRequest] = []
-    var invokes: [DarkoMenuBarInvoke] = []
-    var negotiated: [DarkoFeatures] = []
-    var curtainSets: [(set: DarkoCurtainSet, peer: DarkoPeer)] = []
-    /// The curtain handler answers later (nil now).
-    var answerLater = false
-}
-
-/// A press handler's state (main): an optional hold, its pre-press verdicts, and the presses it made.
-@MainActor
-private final class M3Press {
-    var hold: M3Gate?
-    var verdicts: [DarkoMenuOutcome?] = []
-    var pressed: [UInt16] = []
-}
-
-/// Holds handlers back until `open()` (main).
-@MainActor
-private final class M3Gate {
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-    private var isOpen = false
-    private(set) var waiters = 0
-
-    func wait() async {
-        guard !isOpen else { return }
-        waiters += 1
-        await withCheckedContinuation { continuations.append($0) }
-    }
-
-    func open() {
-        isOpen = true
-        let waiting = continuations
-        continuations = []
-        for c in waiting { c.resume() }
-    }
-}
-
-private enum M3Menus {
-    /// A top level of three menus (well under 8 KiB).
-    static func top(token: UInt16, version: UInt32, appPID: Int32) -> DarkoMenuBarTree {
-        DarkoMenuBarTree(token: token, version: version, appPID: appPID, app: "TextEdit",
-                         bundleID: "com.apple.TextEdit",
-                         items: [DarkoMenuBarItem(index: 1, flags: .submenu, title: "File"),
-                                 DarkoMenuBarItem(index: 2, flags: .submenu, title: "Edit"),
-                                 DarkoMenuBarItem(index: 3, flags: .submenu, title: "Format")])!
-    }
-
-    /// A 600-font menu: 500 items kept (the rest in `more`), about 23 KiB, so it rides the bulk stream.
-    static func bigMenu(token: UInt16, version: UInt32, appPID: Int32) -> DarkoMenuBarTree {
-        let items: [DarkoMenuBarItem] = (0..<600).map { (i: Int) -> DarkoMenuBarItem in
-            let flags: DarkoMenuItemFlags = i % 50 == 49 ? .disabled : []
-            let mark: String = i == 3 ? "✓" : ""
-            let key: String = i < 9 ? "⌥⌘" + String(i) : ""
-            return DarkoMenuBarItem(index: UInt16(i), flags: flags, mark: mark,
-                                    title: "Font family number " + String(i) + " — Regular", key: key)
-        }
-        return DarkoMenuBarTree.fitting(token: token, version: version, appPID: appPID, path: [3], app: "TextEdit",
-                                        bundleID: "com.apple.TextEdit", items: items)!
-    }
-}
-
-// MARK: - Fable review §1.6 and §2: the bulk pacer's bounds, View Only before the lease gate
-
-extension DarkoEngineTests {
-    /// A Viewer that asks again as soon as each round is answered, and never cancels: what the Host has queued for
-    /// the bulk stream stays bounded (ported from the review's `review_bulkPacer_queueIsBounded`). Every request is
-    /// answered, `sending` (a newer snapshot of a screen replacing one still waiting) or `busy` at the caps.
-    @Test func fable_bulkPacer_queueIsBounded() async throws {
-        let imageBytes = 500_000
-        let capturer = FakeCapturer(displays: [1, 2, 3], imageBytes: imageBytes)
-        let rig = M3Rig("fable-pacer", capturer: capturer)
-        var answered = 0, busy = 0
-        rig.viewer.onOverviewState = {
-            if $0.status == .sending || $0.status == .busy { answered += 1 }
-            if $0.status == .busy { busy += 1 }
-        }
-        try await rig.startAndAgree()
-        let rounds = 40
-        var mostQueued = 0, mostBytes = 0
-        for seq in 1...rounds {
-            #expect(rig.viewer.requestOverview(DarkoOverviewRequest(seq: UInt16(seq), maxSide: 960, quality: 100)))
-            let done = await waitUntil(rig.pair, timeout: 10) { answered >= seq * 3 }
-            #expect(done, "round \(seq)")
-            mostQueued = max(mostQueued, rig.host.bulkPacer?.queuedThumbnails ?? 0)
-            mostBytes = max(mostBytes, rig.host.bulkPacer?.queuedBytes ?? 0)
-        }
-        let counters = try #require(rig.host.bulkPacer?.counters)
-        // At most one being sent and one waiting per screen.
-        #expect(mostQueued <= 6, "the pacer held \(mostQueued) thumbnails")
-        #expect(mostBytes <= DarkoStreamBulkPacer.defaultMaxQueuedBytes, "the pacer held \(mostBytes) B")
-        #expect(counters.thumbnailsCoalesced > 0, "\(counters)")
-        #expect(counters.thumbnailsRefused == rig.host.counters.overviewRequestsBusy && busy == counters.thumbnailsRefused)
-        rig.end()
-    }
-
-    /// The pacer on its own: a newer thumbnail of a screen replaces, in place, one that has not started; the caps
-    /// refuse (`busy`) and nothing of a refused one is held; one entry always fits an empty queue; nothing after
-    /// `close()`.
-    @Test func fable_bulkPacer_capsAndCoalescing() throws {
-        func chunks(_ seq: UInt16, display: UInt32, bytes: Int) throws -> [OverviewThumbChunk] {
-            try #require(OverviewThumbChunk.chunks(of: FakeCapturer.image(displayID: display, bytes: bytes), seq: seq,
-                                                   displayID: display, width: 64, height: 64, format: .jpeg,
-                                                   capturedAtUS: 1))
-        }
-        let sent = OSAllocatedUnfairLock<Int>(initialState: 0)
-        // A long interval: the first chunk of the head goes at once, the rest wait.
-        let pacer = DarkoStreamBulkPacer(interval: 60, maxQueuedBytes: 100_000, maxQueuedEntries: 3,
-                                         send: { _ in sent.withLock { $0 += 1 } })
-        #expect(pacer.enqueue(try chunks(1, display: 1, bytes: 20_000), coalesceKey: "overview:1") == .queued)
-        let deadline = Date().addingTimeInterval(5)
-        while pacer.counters.chunksSent < 1, Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
-        #expect(pacer.counters.chunksSent == 1, "the head has started")
-        // The head has started, so a newer one of the same screen waits behind it…
-        #expect(pacer.enqueue(try chunks(2, display: 1, bytes: 20_000), coalesceKey: "overview:1") == .queued)
-        // …and the next replaces that one in place.
-        #expect(pacer.enqueue(try chunks(3, display: 1, bytes: 30_000), coalesceKey: "overview:1") == .coalesced)
-        #expect(pacer.queuedThumbnails == 2)
-        let bytesBefore = pacer.queuedBytes
-        #expect(bytesBefore > 30_000 && bytesBefore < 30_000 + 20_000 + 2_000)
-        // Entries cap: a third screen fits, a fourth doesn't.
-        #expect(pacer.enqueue(try chunks(4, display: 2, bytes: 10_000), coalesceKey: "overview:2") == .queued)
-        #expect(pacer.enqueue(try chunks(5, display: 3, bytes: 1_000), coalesceKey: "overview:3") == .busy)
-        // Bytes cap: a replacement that would pass it is refused, and the one it would have replaced stays.
-        #expect(pacer.enqueue(try chunks(6, display: 2, bytes: 90_000), coalesceKey: "overview:2") == .busy)
-        #expect(pacer.queuedThumbnails == 3)
-        var counters = pacer.counters
-        #expect(counters.thumbnailsQueued == 3 && counters.thumbnailsCoalesced == 1 && counters.thumbnailsRefused == 2)
-        // Cancelling makes room again.
-        pacer.cancel(seq: 4)
-        #expect(pacer.enqueue(try chunks(7, display: 3, bytes: 1_000), coalesceKey: "overview:3") == .queued)
-        pacer.cancel(seq: DarkoOverviewCancel.all)
-        #expect(pacer.queuedThumbnails == 0 && pacer.queuedBytes == 0)
-        // One entry always fits an empty queue, whatever its size.
-        let small = DarkoStreamBulkPacer(interval: 60, maxQueuedBytes: 1_000, maxQueuedEntries: 1, send: { _ in })
-        #expect(small.enqueue(try chunks(1, display: 1, bytes: 50_000)) == .queued)
-        #expect(small.enqueue(try chunks(2, display: 2, bytes: 10)) == .busy)
-        small.close()
-        #expect(small.enqueue(try chunks(3, display: 3, bytes: 10)) == .closed)
-        #expect(small.enqueue([]) == .empty)
-        pacer.close()
-        counters = pacer.counters
-        #expect(counters.thumbnailsCancelled == 4)   // seq 4, then 1, 3 and 7
-    }
-
-    /// Whole TLVs at once (`sendNow`): a newer one with the same key drops an older one not yet written; those in
-    /// flight are capped.
-    @Test func fable_bulkPacer_sendNowCoalescesAndIsBounded() throws {
-        let written = OSAllocatedUnfairLock<[Int]>(initialState: [])
-        let pacer = DarkoStreamBulkPacer(maxQueuedBytes: 1_000_000, maxQueuedEntries: 4,
-                                         send: { data in written.withLock { $0.append(data.count) } })
-        let hold = DispatchSemaphore(value: 0)
-        // Hold the pacer's queue so nothing is written while the TLVs queue up.
-        #expect(pacer.sendNow(Data([1]), unless: { hold.wait(); return false }) == .queued)
-        #expect(pacer.sendNow(Data([2, 2]), coalesceKey: "menu:top") == .queued)
-        #expect(pacer.sendNow(Data([3, 3, 3]), coalesceKey: "menu:top") == .coalesced)
-        #expect(pacer.sendNow(Data([4, 4, 4, 4])) == .queued)
-        #expect(pacer.sendNow(Data([5])) == .busy, "four in flight already")
-        hold.signal()
-        let counters = pacer.counters
-        #expect(counters.immediateSent == 3 && counters.immediateCoalesced == 1 && counters.immediateRefused == 1)
-        #expect(counters.immediateBytesSent == 1 + 3 + 4)
-        pacer.close()
-        #expect(pacer.sendNow(Data([6])) == .closed)
-    }
-
-    /// A View Only peer's INPUT is refused before the lease gate tracks it: however many distinct buttons it
-    /// presses, nothing is held (ported from the review's `review_inputLease_heldTrackingIsBoundedForViewOnlyPeer`).
-    @Test func fable_inputLease_viewOnlyPeerIsRefusedBeforeTracking() async throws {
-        let rig = M3Rig("fable-held", peer: DarkoPeer(isViewOnly: true))
-        rig.host.isPeerViewOnly = { _ in true }
-        try await rig.startAndAgree()
-        let n = 2_000
-        let before = rig.host.counters.inputsRefused
-        for i in 0 ..< n {
-            if i % 2 == 0 {
-                rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 5, y: 5, a: 1, b: 1_000 + i)
-            } else {
-                rig.viewer.sendInput(kind: DarkoInputKind.keyDown, x: 100_000 + i, y: 0, a: 0, b: 0)
-            }
-        }
-        let refused = await waitUntil(rig.pair, timeout: 60) { rig.host.counters.inputsRefused >= before + n }
-        #expect(refused)
-        #expect(rig.host.counters.inputsAdmitted == 0)
-        #expect(rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
-        #expect(rig.host.inputLeaseStatus?.heldKeys.isEmpty == true)
-        #expect((rig.host.inputDropReasons[.viewOnly] ?? 0) >= n)
-        rig.end()
-    }
-
-    /// The Host app switches the key to View Only mid-press: the held button is let go of at once, and from then on
-    /// nothing is tracked.
-    @Test func fable_inputLease_switchToViewOnlyMidPressReleases() async throws {
-        @MainActor final class Flag { var value = false }
-        let rig = M3Rig("fable-midpress")
-        let viewOnly = Flag()
-        rig.host.isPeerViewOnly = { _ in viewOnly.value }
-        try await rig.startAndAgree()
-        #expect(rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 9, y: 9, a: 1, b: 0))
-        let held = await waitUntil(rig.pair) { rig.host.inputLeaseStatus?.heldButtons == [0] }
-        try #require(held)
-        let releasedBefore = rig.host.counters.syntheticReleasesInjected
-        viewOnly.value = true
-        rig.host.isPeerViewOnly = { _ in viewOnly.value }   // the Host app's hook set again (or asked at the next INPUT)
-        let released = await waitUntil(rig.pair) {
-            rig.host.inputLeaseStatus?.heldButtons.isEmpty == true
-                && rig.host.counters.syntheticReleasesInjected == releasedBefore + 1
-        }
-        #expect(released)
-        rig.viewer.sendInput(kind: DarkoInputKind.buttonDown, x: 9, y: 9, a: 1, b: 1)
-        let refused = await waitUntil(rig.pair) { (rig.host.inputDropReasons[.viewOnly] ?? 0) >= 1 }
-        #expect(refused && rig.host.inputLeaseStatus?.heldButtons.isEmpty == true)
-        rig.end()
-    }
-}
-
-// MARK: - Fable review: Strict Lossless on a stock Host without a lossless keyframe
-
-extension DarkoEngineTests {
-    /// Fable's `review_S_stockHostStrictStaysHiddenWithoutAKeyframe`: a Strict Lossless dial without video to a stock
-    /// Host that paints the screen exactly but never applies a lossless keyframe must not stay hidden (and keep
-    /// input closed) for good. Past `strictKeyframeGraceSeconds` (3 s by default, shortened here) the picture shows.
+    /// A Strict Lossless dial without video to a stock Host that paints the screen exactly but never applies a lossless
+    /// keyframe must not stay hidden (and keep input closed) for good. Past `strictKeyframeGraceSeconds` (3 s by
+    /// default, shortened here) the picture shows.
     @Test func fable_strict_stockHostWithoutAKeyframeShowsAfterTheGrace() async {
-        let queue = DispatchQueue(label: "test.engine.review.s")
+        let queue = DispatchQueue(label: "test.engine.grace")
         let viewer = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
                                         playback: RecordingPlayback())
         #expect(viewer.strictKeyframeGraceSeconds == 3.0)
@@ -1324,13 +883,12 @@ extension DarkoEngineTests {
             pair.frame.fillRandom(&rng)
             pair.encodeFrame()
         }
-        let settled = queue.sync { pair.settle() }
+        #expect(queue.sync { pair.settle() })
         await drainMain()
         #expect(viewer.isBestEffortStrictLossless)
-        let shown = await waitUntil(pair, timeout: 5) { !viewer.shouldHidePictureUntilExactKeyframe }
-        let exact = queue.sync { pair.canvasMatchesFrame() }
-        #expect(settled && exact, "the Viewer's canvas is the Mac's screen, pixel for pixel")
-        #expect(shown, "an exact picture must not stay hidden")
+        #expect(await waitUntil(pair, timeout: 5) { !viewer.shouldHidePictureUntilExactKeyframe },
+                "an exact picture must not stay hidden")
+        #expect(queue.sync { pair.canvasMatchesFrame() }, "the Viewer's canvas is the Mac's screen, pixel for pixel")
         #expect(viewer.keyframeAppliedSinceHello || viewer.keyframeWaitTimedOut)
         #expect(!viewer.shouldBlockInput)
         viewer.detach()
@@ -1340,7 +898,7 @@ extension DarkoEngineTests {
     /// The grace starts at each HELLO and is void once the session moves on: a detach before it ends leaves the
     /// next connection's picture hidden for its own keyframe.
     @Test func fable_strict_keyframeGraceIsPerConnection() async {
-        let queue = DispatchQueue(label: "test.engine.review.s2")
+        let queue = DispatchQueue(label: "test.engine.grace2")
         let viewer = DarkoViewerSession(fidelityMode: .strictLossless, audioEnabled: false,
                                         playback: RecordingPlayback())
         viewer.strictKeyframeGraceSeconds = 1.0
@@ -1362,13 +920,120 @@ extension DarkoEngineTests {
         try? await Task.sleep(for: .milliseconds(600))
         await drainMain()
         #expect(viewer.shouldHidePictureUntilExactKeyframe && !viewer.keyframeWaitTimedOut)
-        var shown = false
-        for _ in 0..<250 where !shown {
-            try? await Task.sleep(for: .milliseconds(20))
-            await drainMain()
-            shown = !viewer.shouldHidePictureUntilExactKeyframe
-        }
-        #expect(shown && viewer.keyframeWaitTimedOut, "its own grace still shows it, best effort")
+        #expect(await waitFor(timeout: 5) { !viewer.shouldHidePictureUntilExactKeyframe })
+        #expect(viewer.keyframeWaitTimedOut, "its own grace still shows it, best effort")
         viewer.detach()
+    }
+}
+
+/// What a handler reads as it stands then (main).
+@MainActor
+private final class Flag {
+    var value: Bool
+    init(_ value: Bool) { self.value = value }
+}
+
+/// A Host app's menu handlers that answer at once, and what they were asked (main).
+@MainActor
+private final class M3Calls {
+    var requests: [DarkoMenuBarRequest] = []
+    var invokes: [DarkoMenuBarInvoke] = []
+    /// What they answer (nil: an empty `ok` tree, a plain press).
+    var tree: DarkoMenuBarTree?
+    var result: DarkoMenuBarResult?
+
+    func answer(_ rig: Rig) {
+        rig.host.onMenuBarRequest = { request in
+            self.requests.append(request)
+            return self.tree ?? DarkoMenuBarTree.answer(to: request, status: .ok)
+        }
+        rig.host.onMenuBarInvoke = { invoke in
+            self.invokes.append(invoke)
+            return self.result ?? DarkoMenuBarResult(answering: invoke, outcome: .pressed)
+        }
+    }
+}
+
+/// The Host app's menu mirror and press handler as they really work (main): each waits on `hold`, if there is one, and
+/// a press is made only on `canCommitMenuInvoke`'s word.
+@MainActor
+private final class M3Press {
+    private let rig: Rig
+    private let version: UInt32
+    private let appPID: Int32
+    var hold: Gate?
+    private(set) var requests: [DarkoMenuBarRequest] = []
+    private(set) var invokes: [DarkoMenuBarInvoke] = []
+    private(set) var verdicts: [DarkoMenuOutcome?] = []
+    private(set) var pressed: [UInt16] = []
+
+    init(_ rig: Rig, version: UInt32 = 7, appPID: Int32 = 4242, note: String = "") {
+        self.rig = rig
+        self.version = version
+        self.appPID = appPID
+        rig.host.onMenuBarRequest = { request in
+            self.requests.append(request)
+            await self.hold?.wait()
+            return request.isTopLevel ? M3Menus.top(token: 0, version: version, appPID: appPID)
+                                      : M3Menus.bigMenu(token: 0, version: version, appPID: appPID)
+        }
+        rig.host.onMenuBarInvoke = { [weak host = rig.host] invoke in
+            self.invokes.append(invoke)
+            await self.hold?.wait()
+            let verdict: DarkoMenuOutcome? = if let host { host.canCommitMenuInvoke(invoke) } else { .late }
+            self.verdicts.append(verdict)
+            if verdict == nil { self.pressed.append(invoke.token) }
+            return DarkoMenuBarResult(answering: invoke, outcome: verdict ?? .pressed, note: note)
+        }
+    }
+
+    func choose(_ token: UInt16) throws -> DarkoMenuBarInvoke {
+        try M3Menus.invoke(token, version: version, appPID: appPID)
+    }
+
+    /// Presses, and holds the handler until the returned gate opens.
+    func hold(_ token: UInt16) async throws -> Gate {
+        let gate = Gate()
+        hold = gate
+        #expect(rig.viewer.sendMenuBarInvoke(try choose(token)))
+        #expect(await rig.until { gate.waiters == 1 })
+        return gate
+    }
+
+    /// After a blackout: fresh leases and the checkpoint reopen the gate.
+    func reopenLease() async throws {
+        for _ in 0 ..< 4 where !rig.viewer.inputLeaseOpen {
+            rig.heartbeat()
+            _ = await rig.until(timeout: 0.3) { self.rig.viewer.inputLeaseOpen }
+        }
+        try #require(await rig.until { self.rig.isOpen })
+    }
+}
+
+private enum M3Menus {
+    static func invoke(_ token: UInt16, version: UInt32, appPID: Int32) throws -> DarkoMenuBarInvoke {
+        try #require(DarkoMenuBarInvoke(token: token, version: version, appPID: appPID, path: [1, 2], title: "New"))
+    }
+
+    /// A top level of three menus (well under 8 KiB).
+    static func top(token: UInt16, version: UInt32, appPID: Int32) -> DarkoMenuBarTree {
+        DarkoMenuBarTree(token: token, version: version, appPID: appPID, app: "TextEdit",
+                         bundleID: "com.apple.TextEdit",
+                         items: [DarkoMenuBarItem(index: 1, flags: .submenu, title: "File"),
+                                 DarkoMenuBarItem(index: 2, flags: .submenu, title: "Edit"),
+                                 DarkoMenuBarItem(index: 3, flags: .submenu, title: "Format")])!
+    }
+
+    /// A 600-font menu: 500 items kept (the rest in `more`), about 23 KiB, so it rides the bulk stream.
+    static func bigMenu(token: UInt16, version: UInt32, appPID: Int32) -> DarkoMenuBarTree {
+        let items: [DarkoMenuBarItem] = (0..<600).map { (i: Int) -> DarkoMenuBarItem in
+            let flags: DarkoMenuItemFlags = i % 50 == 49 ? .disabled : []
+            let mark: String = i == 3 ? "✓" : ""
+            let key: String = i < 9 ? "⌥⌘" + String(i) : ""
+            return DarkoMenuBarItem(index: UInt16(i), flags: flags, mark: mark,
+                                    title: "Font family number " + String(i) + " — Regular", key: key)
+        }
+        return DarkoMenuBarTree.fitting(token: token, version: version, appPID: appPID, path: [3], app: "TextEdit",
+                                        bundleID: "com.apple.TextEdit", items: items)!
     }
 }

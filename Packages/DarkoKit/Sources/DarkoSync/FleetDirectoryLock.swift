@@ -1,4 +1,4 @@
-// darko-display (MIT). Who may write the host directory, and when (DEC-05 / DEC-06). Two locks, both `flock` on a
+// darko-display (MIT). Who may write the host directory, and when. Two locks, both `flock` on a
 // companion file beside `darko-host-directory.json` (never on the JSON itself: an atomic save renames a new file
 // over it, so a lock on the old inode would guard nothing):
 //
@@ -113,14 +113,14 @@ public final class DirectoryOwnerLock: @unchecked Sendable {
 
     // MARK: Handoff
 
-    /// Asks the owner to hand the directory over: (re)writes the marker (who asked, and when), so its age (mtime)
-    /// starts now.
+    /// Asks the owner to hand the directory over: makes the marker (who asked, and when) afresh. The owner watches
+    /// the folder, which hears of a file made there and not of one rewritten in place.
     public func touchHandoff() throws {
+        clearHandoff()
         let fd = try FileLock.open(handoffURL)
         defer { close(fd) }
         let stamp = Array("\(getpid()) \(Int(Date().timeIntervalSince1970))\n".utf8)
-        guard ftruncate(fd, 0) == 0,
-              stamp.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == stamp.count
+        guard stamp.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == stamp.count
         else { throw FleetDirectoryLockError.io(errno) }
     }
 

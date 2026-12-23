@@ -1,18 +1,12 @@
-// darko-display (MIT). Source and View (UI blueprint §7). Source is what the Mac shares: a display — Fit to Screen
-// (a virtual display sized to this pane ÷ Aa), Scale or Native (a physical display, and which monitor) — or a single
-// window. View is how this device shows it: Fit, or Follow Pointer (zoomed, centred on the pointer). The rules are
-// DarkoCore's `SourceViewRules`: Follow Pointer moves Fit to Screen to Scale; picking a monitor moves Fit to Screen to
-// that monitor at Scale (the virtual display mirrors them all); Strict Lossless never asks for Scale.
-// M2 (extras blueprint §3.2): with two or more screens on the Mac, "All Screens…" opens the map of them
-// (`AllScreensSheet`), where a tap shows that screen. Fable review: the label, its symbol and the checkmarks name the
-// Source the Mac shows (`effective`): a Scale Source under Strict Lossless shows Native, so it says "Source: Native".
+// darko-display (MIT). Source and View. Source is what the Mac shares: a display (Fit to Screen, a virtual display
+// sized to this pane ÷ Aa; or Scale or Native, a physical one) or a single window. View is how this device shows it:
+// Fit, or Follow Pointer. The rules are DarkoCore's `SourceViewRules`.
 import DarkoCore
 import GlassActSession
 import SwiftUI
 
 struct SourceMenu: View {
     let model: SessionModel
-    @State private var showingWindows = false
 
     private var supportsVirtualDisplay: Bool { model.controller?.hostSupportsVirtualDisplay() ?? true }
     private var supportsWindowList: Bool { model.controller?.hostSupportsWindowList() ?? true }

@@ -3,7 +3,7 @@
 // main-actor isolation made explicit for Swift 6; modifiers come from `DarkoCore.MacModifier`.
 import DarkoCore
 
-/// Where input goes: Glass Act's `ViewerController.sendInput` (§3.5 INPUT, 0x0E), or a recorder in tests.
+/// Where input goes: Glass Act's `ViewerController.sendInput` (INPUT, 0x0E), or a recorder in tests.
 /// Kinds: 1 move, 2 button down, 3 button up (a = click count, b = button: 0 left, 1 right), 7 scroll in points
 /// (a = horizontal, b = vertical), 8 scroll in points with its gesture's phases (`PhasedScroll`), 5 key down, 6 key up
 /// (x = key code, a = CGEventFlags).
@@ -22,29 +22,6 @@ public enum InputKind {
     /// A scroll with its gesture's phases (`PhasedScroll`), to a Host whose HELLO carries Glass Act's
     /// `WireCaps.scrollPhases` (`DarkoCore.DarkoInputKind.phasedScroll`).
     public static let phasedScroll: UInt8 = 8
-}
-
-/// One INPUT message, for tests and the log.
-public struct InputEvent: Equatable, Sendable, CustomStringConvertible {
-    public var kind: UInt8, x: Int, y: Int, a: Int, b: Int
-    public init(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
-        self.kind = kind
-        self.x = x
-        self.y = y
-        self.a = a
-        self.b = b
-    }
-    public var description: String { "k\(kind)(\(x),\(y),\(a),\(b))" }
-}
-
-/// Holds a sink weakly, so a view's engines never keep a finished session alive.
-@MainActor
-public final class InputRelay: InputSink {
-    public weak var target: (any InputSink)?
-    public init(target: (any InputSink)? = nil) { self.target = target }
-    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
-        target?.sendInput(kind: kind, x: x, y: y, a: a, b: b)
-    }
 }
 
 /// Belt and braces at the start of every session: before anything else, a key up for each modifier (⌃ ⌥ ⇧ ⌘ fn),
@@ -68,11 +45,7 @@ public enum ConnectRelease {
 public final class InputGate: InputSink {
     public private(set) weak var target: (any InputSink)?
     public var isOpen: Bool { target != nil }
-    /// Every input that reaches the Mac, by kind (the session's keyboard rules watch clicks, moves and keys).
-    public var onSent: ((UInt8) -> Void)?
-    /// Inputs that went nowhere because the gate was shut (darko-display Wave 11: the session log's
-    /// `in_drop_gate_closed`), and each as it happens (`kind`, `b`), for the log's immediate line.
-    public private(set) var droppedWhileClosed = 0
+    /// Each input that went nowhere because the gate was shut, for the session log (`in_drop_gate_closed`).
     public var onDropped: ((_ kind: UInt8, _ b: Int) -> Void)?
 
     public init() {}
@@ -82,11 +55,9 @@ public final class InputGate: InputSink {
 
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
         guard let target else {
-            droppedWhileClosed += 1
             onDropped?(kind, b)
             return
         }
         target.sendInput(kind: kind, x: x, y: y, a: a, b: b)
-        onSent?(kind)
     }
 }

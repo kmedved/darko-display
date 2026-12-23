@@ -1,33 +1,15 @@
-// darko-display (MIT). The session in each layout (UI blueprint §8):
+// darko-display (MIT). The session in each layout:
 //
 //   .pad, .duoFlatLandscape       the picture full screen, the controls capsule floating over its top
 //   .phonePortrait, .duoFlatPortrait   controls, the picture, then (when shown) the input deck: click column |
-//                                 trackpad, and the modifier band; every target at least 44 pt
+//                                 trackpad, and the modifier band
 //   .phoneLandscape               the picture, the controls in a column on the right
-//   .duoLaptop(fold)              the picture strictly above the fold, controls + deck + band strictly below it,
-//                                 nothing that takes a touch in the fold
-//   .duoBook(fold)                the picture across both pages (its touch skips the fold), the controls split
-//                                 into a capsule per page, clear of the fold; no status bar
-//   .duoCover                     DuoDerived's `CoverSessionView` around the picture at one Mac point per point,
-//                                 geometry frozen
+//   .duoLaptop(fold)              the picture strictly above the fold, controls + deck + band strictly below it
+//   .duoBook(fold)                the picture across both pages (its touch skips the fold), a capsule per page
+//   .duoCover                     DuoDerived's `CoverSessionView` around the picture at one Mac point per point
 //
-// Every interactive part carries a frame probe (`darkoProbe`), which the app-hosted layout tests read.
-//
-// M2: the picture pane's size in each layout is one pure function (`pictureSlotSize`), which the connect screen's
-// estimate shares, so the handshake asks for the size the session shows (Carbon A.3); over the session, the input
-// lease's "Connection paused", Auto-Unlock's notice and Per-Window Aa's minimum-size line; All Screens as a sheet; a
-// Mac that locks while on the cover opens on its password field.
-// M3: the canvas is Picture in Picture's (its layer, its feeder, its window's scene), and its window's scene puts the
-// session's Mac menus in the iPad's menu bar (`MacMenuHub`).
-// Carbon Tiers 1–3: All Screens and the cover's host list never show over the app lock (they go as it locks), the
-// Session menu's actions are off behind it, the cover opens on a locked Mac's password field even when the session
-// starts (or folds) onto one already locked, the phone's stacked capsule keeps the gap from the screen's edges, and
-// choosing another Mac in the cover's host list ends this session first (it would otherwise be refused silently);
-// the on-screen keyboard's keys go through the session's `MacKeyboardEngine` (the band's latched modifiers apply).
-// Fable review: the floating capsule (iPad, the Duo flat) has Hide Controls, and hides itself after 5 s with nothing
-// touched while a session runs and nothing is presented (`ControlsAutoHide`; never for VoiceOver, the UI tests or the
-// launch fakes); hidden, a small pill at the top corner (`darko.showControls`) brings it back. Touches are only
-// watched (`WindowTouchObserver`: a recognizer that fails at once and never cancels or delays one).
+// Nothing in a fold takes a touch, every target is at least 44 pt, and every interactive part carries a frame probe
+// (`darkoProbe`), which the app-hosted layout tests read.
 import DarkoCore
 import DuoDerived
 import GlassActCore
@@ -52,22 +34,10 @@ struct SessionContainer: View {
                 // The cover chrome measures the safe area itself and spans the picture past it.
                 cover
             } else {
-                // The whole display (the fold is in the display's own space); the insets are applied per layout.
-                // They are measured, not read off the full-screen reader: a reader that ignores the safe area reports
-                // none (iPhone portrait's capsule sat under the clock and the battery). The outer reader keeps to the
-                // safe area, the inner one fills the display, and their frames' difference is the inset. The
+                // The whole display (the fold is in the display's own space); the insets are applied per layout. The
                 // on-screen keyboard is no inset here (the canvas lifts the pointer above it itself).
-                GeometryReader { safe in
-                    let safeFrame = safe.frame(in: .global)
-                    let safeInsets = safe.safeAreaInsets
-                    GeometryReader { full in
-                        content(size: full.size,
-                                insets: Self.insets(safe: safeFrame, full: full.frame(in: .global),
-                                                    reported: [safeInsets, full.safeAreaInsets]))
-                    }
-                    .ignoresSafeArea()
-                }
-                .ignoresSafeArea(.keyboard)
+                WholeDisplayReader { display, insets in content(size: display.size, insets: insets) }
+                    .ignoresSafeArea(.keyboard)
             }
         }
         .overlay(alignment: .bottom) { banners.padding(.bottom, 24).padding(.horizontal, 16) }
@@ -126,13 +96,15 @@ struct SessionContainer: View {
         case .phonePortrait:
             return stackedPictureSize(size: size, insets: insets, showsDeck: showsDeck)
         case .phoneLandscape:
-            let column = SessionControls.barHeight + 12
-            return CGSize(width: max(0, size.width - column - max(insets.trailing, 4) - insets.leading),
+            return CGSize(width: max(0, size.width - sideColumnWidth - max(insets.trailing, 4) - insets.leading),
                           height: size.height)
         case let .duoLaptop(fold):
             return CGSize(width: size.width, height: max(0, fold.minY))
         }
     }
+
+    /// The phone's column of controls, sideways.
+    private static let sideColumnWidth = SessionControls.barHeight + 12
 
     /// Controls, picture, deck, band, top to bottom: the deck's and the picture's heights.
     static func stackedHeights(size: CGSize, insets: EdgeInsets, showsDeck: Bool)
@@ -219,23 +191,16 @@ struct SessionContainer: View {
     /// Controls, picture, deck, band: top to bottom.
     private func stacked(size: CGSize, insets: EdgeInsets) -> some View {
         let gap = KeyLook.gap
-        let width = size.width - 2 * gap
-        let controlsHeight = SessionControls.barHeight
         let heights = Self.stackedHeights(size: size, insets: insets, showsDeck: presentation.showsDeck)
-        let bandHeight = heights.band, deckHeight = heights.deck, pictureHeight = heights.picture
         return VStack(spacing: gap) {
             SessionControls(model: model, presentation: presentation)
-                .frame(height: controlsHeight)
+                .frame(height: SessionControls.barHeight)
                 // Clear of the screen's edges, as the deck and the band below it.
                 .padding(.horizontal, gap)
-            PictureSlot(presentation: presentation, size: CGSize(width: size.width, height: pictureHeight),
+            PictureSlot(presentation: presentation, size: CGSize(width: size.width, height: heights.picture),
                         canvasOverride: canvasOverride)
             if presentation.showsDeck {
-                InputDeck(presentation: presentation)
-                    .frame(width: width, height: deckHeight)
-                ModifierBand(keyboard: presentation.keyboard)
-                    .frame(width: width, height: bandHeight)
-                    .darkoProbe("darko.band")
+                deckAndBand(width: size.width - 2 * gap, deckHeight: heights.deck, bandHeight: heights.band)
             }
         }
         .padding(.top, insets.top + gap)
@@ -243,21 +208,27 @@ struct SessionContainer: View {
         .frame(width: size.width, height: size.height, alignment: .top)
     }
 
+    /// The input deck, and the modifier band under it.
+    @ViewBuilder private func deckAndBand(width: CGFloat, deckHeight: CGFloat, bandHeight: CGFloat) -> some View {
+        InputDeck(presentation: presentation)
+            .frame(width: width, height: deckHeight)
+        ModifierBand(keyboard: presentation.keyboard)
+            .frame(width: width, height: bandHeight)
+            .darkoProbe("darko.band")
+    }
+
     /// Phone sideways: the picture, then a column of controls on the right.
     private func sideColumn(size: CGSize, insets: EdgeInsets) -> some View {
-        let column = SessionControls.barHeight + 12
-        let trailing = max(insets.trailing, 4)
-        let leading = insets.leading
-        return HStack(spacing: 0) {
+        HStack(spacing: 0) {
             PictureSlot(presentation: presentation,
                         size: Self.pictureSlotSize(layout: .phoneLandscape, size: size, insets: insets,
                                                    showsDeck: false),
                         canvasOverride: canvasOverride)
-                .padding(.leading, leading)
+                .padding(.leading, insets.leading)
             SessionControls(model: model, presentation: presentation, axis: .vertical)
-                .frame(width: column)
+                .frame(width: Self.sideColumnWidth)
                 .padding(.vertical, max(insets.top, 8))
-                .padding(.trailing, trailing)
+                .padding(.trailing, max(insets.trailing, 4))
         }
         .frame(width: size.width, height: size.height)
         .statusBarHidden()
@@ -270,8 +241,7 @@ struct SessionContainer: View {
         let bottom = max(0, size.height - fold.maxY)
         let width = size.width - 2 * gap
         let bandHeight = ModifierBand.height(width: width)
-        let controlsHeight = SessionControls.barHeight
-        let deckHeight = max(0, bottom - controlsHeight - bandHeight - 4 * gap)
+        let deckHeight = max(0, bottom - SessionControls.barHeight - bandHeight - 4 * gap)
         return VStack(spacing: 0) {
             PictureSlot(presentation: presentation, size: CGSize(width: size.width, height: top),
                         canvasOverride: canvasOverride)
@@ -282,12 +252,8 @@ struct SessionContainer: View {
                 .accessibilityHidden(true)
             VStack(spacing: gap) {
                 SessionControls(model: model, presentation: presentation)
-                    .frame(height: controlsHeight)
-                InputDeck(presentation: presentation)
-                    .frame(width: width, height: deckHeight)
-                ModifierBand(keyboard: presentation.keyboard)
-                    .frame(width: width, height: bandHeight)
-                    .darkoProbe("darko.band")
+                    .frame(height: SessionControls.barHeight)
+                deckAndBand(width: width, deckHeight: deckHeight, bandHeight: bandHeight)
             }
             .padding(.vertical, gap)
             .frame(width: size.width, height: bottom, alignment: .top)
@@ -367,6 +333,24 @@ struct SessionContainer: View {
                 }
             }
             .presentationDetents([.large])
+        }
+    }
+}
+
+/// The whole display and its safe-area insets. They are measured, since a reader that ignores the safe area may report
+/// none: the outer reader keeps to the safe area, and the inner one fills the display.
+struct WholeDisplayReader<Content: View>: View {
+    @ViewBuilder let content: (GeometryProxy, EdgeInsets) -> Content
+
+    var body: some View {
+        GeometryReader { safe in
+            let safeFrame = safe.frame(in: .global)
+            let safeInsets = safe.safeAreaInsets
+            GeometryReader { full in
+                content(full, SessionContainer.insets(safe: safeFrame, full: full.frame(in: .global),
+                                                      reported: [safeInsets, full.safeAreaInsets]))
+            }
+            .ignoresSafeArea()
         }
     }
 }
@@ -451,7 +435,7 @@ struct CanvasRepresentable: UIViewRepresentable {
         view.onSizeSettled = { [weak presentation] size in presentation?.paneSettled(size) }
         view.onCoverOriginChanged = { [weak presentation] origin in presentation?.coverMoved(to: origin) }
         let trackpad = presentation.trackpad
-        // The Mac's full display width (HOST_DISPLAY) sets the deck's speed and the scroll's scale (Carbon B.4).
+        // The Mac's full display width (HOST_DISPLAY) sets the deck's speed and the scroll's scale.
         trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)
         view.fullWidth = model.hostDisplayWidth
         trackpad.onPointer = { [weak view] x, y in view?.showLocalPointer(x: x, y: y) }
@@ -597,13 +581,11 @@ extension View {
 /// under them), nor for the UI tests and the launch fakes (`enabledForLaunch`).
 @MainActor @Observable
 final class ControlsAutoHide {
-    static let defaultDelay: Duration = .seconds(5)
-
     /// The capsule is put away (the pill shows instead).
     private(set) var hidden = false
     /// Hides by itself after `delay` (off: only Hide Controls hides it).
     @ObservationIgnored var enabled: Bool
-    @ObservationIgnored var delay: Duration = ControlsAutoHide.defaultDelay
+    @ObservationIgnored var delay: TimeInterval = 5
     /// Whether it may hide now: in a session, nothing presented, the app lock open (`SessionPresentationModel`).
     @ObservationIgnored var mayHide: () -> Bool = { false }
     /// An assistive technology that needs the controls on screen is running.
@@ -669,30 +651,21 @@ final class ControlsAutoHide {
     }
 
     /// The clock ran out: hidden if it still may.
-    func fire() {
+    private func fire() {
         armed = false
-        timer = nil
         guard enabled, live, !hidden, mayHide(), !assistiveTechnologyRunning() else { return }
         hidden = true
     }
 
     private func arm() {
-        timer?.cancel()
-        timer = nil
-        armed = false
+        disarm()
         guard enabled, live, !assistiveTechnologyRunning() else { return }
         armed = true
-        let wait = self.delay
-        timer = Task { [weak self] in
-            try? await Task.sleep(for: wait)
-            guard !Task.isCancelled else { return }
-            self?.fire()
-        }
+        timer = after(delay) { [weak self] in self?.fire() }
     }
 
     private func disarm() {
         timer?.cancel()
-        timer = nil
         armed = false
     }
 }

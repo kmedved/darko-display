@@ -8,10 +8,10 @@
 //   --darko-fake-locked            the same Mac, locked, before anything is typed (the cover's password spot)
 //   --darko-fake-window-min WxH    a single window (“Preview”) on a Host that sizes windows, which can't get smaller
 //                                  than W×H pt: the Per-Window Aa minimum-size line (`darko.windowAaClamp`)
-//   --darko-fake-menus             M3: the Mac's menus answered here (`FakeMacMenus`: File with a nested Open Recent
+//   --darko-fake-menus             the Mac's menus answered here (`FakeMacMenus`: File with a nested Open Recent
 //                                  and a disabled Close, Edit, a 500-item menu with more on the Mac); each press is
 //                                  `darko.menus`'s accessibility value
-//   --darko-fake-curtain           M3: a Host that offers the Privacy Curtain, lowered; raising it answers at once
+//   --darko-fake-curtain           a Host that offers the Privacy Curtain, lowered; raising it answers at once
 //   --darko-fake-recents A[,B…]    the connect screen's Recent addresses, in place of the saved ones (the connect
 //                                  screen stays up: no session screen); removing one saves what is left
 //

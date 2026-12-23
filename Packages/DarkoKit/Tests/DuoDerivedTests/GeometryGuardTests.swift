@@ -1,5 +1,5 @@
 import CoreGraphics
-import DarkoCore
+@testable import DarkoCore
 import DuoDerived
 import Testing
 

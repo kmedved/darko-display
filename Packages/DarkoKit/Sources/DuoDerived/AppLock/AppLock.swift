@@ -1,11 +1,11 @@
 // Adapted from Duo Desktop app/DuoDesktop/AppLock.swift at 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (UI blueprint §12): an injected clock and `DeviceAuthenticator` (so the whole state machine
-// runs in unit tests); LocalAuthentication kept on the main actor for Swift 6 (the reply-handler form, so no
-// `LAContext` crosses isolation); a relock-after setting (Immediately / 1 / 5 / 15 min, default 1) instead of Duo's
-// fixed 5 min; lock reasons; the privacy cover over the app-switcher snapshot (which Duo lacks); a manual lock only
-// while the requirement is on; `onDisabled` whenever the requirement goes off (M2: saved Mac passwords go with it).
-// Fable review §2: the time away is measured on a monotonic clock that counts while the device sleeps, besides the
-// wall clock, so setting the device's clock back no longer skips the relock (and a clock that went back fails closed).
+// darko-display changes: an injected clock and `DeviceAuthenticator` (so the whole state machine runs in unit tests);
+// LocalAuthentication kept on the main actor for Swift 6 (the reply-handler form, so no `LAContext` crosses isolation);
+// a relock-after setting (Immediately / 1 / 5 / 15 min, default 1) instead of Duo's fixed 5 min; lock reasons; the
+// privacy cover over the app-switcher snapshot (which Duo lacks); a manual lock only while the requirement is on;
+// `onDisabled` whenever the requirement goes off (saved Mac passwords go with it); the time away is measured on a
+// monotonic clock that counts while the device sleeps, besides the wall clock, so setting the device's clock back can't
+// skip the relock (and a clock that went back fails closed).
 import DarkoCore
 import Foundation
 import LocalAuthentication
@@ -27,11 +27,6 @@ public protocol DeviceAuthenticator: AnyObject {
     /// The device can authenticate its owner at all (`.deviceOwnerAuthentication`: a passcode is set), as of the last
     /// `refreshDevice`. False: there is nothing to unlock with, so the lock must never close.
     func canAuthenticate() -> Bool
-}
-
-extension DeviceAuthenticator {
-    /// Fakes that don't model the device have a passcode (the real one reads it: `LocalDeviceAuthenticator`).
-    public func canAuthenticate() -> Bool { true }
 }
 
 /// The real authenticator: `LAContext` with `.deviceOwnerAuthentication`, on the main actor.
@@ -116,13 +111,6 @@ public final class AppLock {
         case launch, timeout, manual
     }
 
-    public enum State: Equatable, Sendable {
-        case disabled
-        case locked(LockReason)
-        case unlocking(LockReason)
-        case unlocked
-    }
-
     public enum ScenePhase: Sendable {
         case active, inactive, background
     }
@@ -171,36 +159,22 @@ public final class AppLock {
 
     /// `now`: the wall clock (`backgroundedAt`). `uptime`: monotonic seconds that count while the device sleeps
     /// (default `continuousUptime`), which the time away is measured on as well: a wall clock set back can't skip
-    /// the relock. `bypass`: this run only, the lock is off and nothing is stored (UI tests). `passedForPicture`:
-    /// this run only, the lock is on and already passed, with no context (screenshots).
+    /// the relock. `bypass`: this run only, the lock is off and nothing is stored (UI tests).
     public init(defaults: UserDefaults = .standard, authenticator: any DeviceAuthenticator,
-                now: @escaping () -> Date = { Date() }, uptime: (() -> TimeInterval)? = nil, bypass: Bool = false,
-                passedForPicture: Bool = false) {
+                now: @escaping () -> Date = { Date() }, uptime: (() -> TimeInterval)? = nil, bypass: Bool = false) {
         self.defaults = defaults
         self.authenticator = authenticator
         self.now = now
         self.uptime = uptime ?? { AppLock.continuousUptime() }
         authenticator.refreshDevice() // before any request, and before the device's abilities are read
         // No passcode: never locked (nothing could unlock it, and a locked app can't turn the setting off).
-        let on = passedForPicture || (!bypass && authenticator.canAuthenticate() && Self.isOn(in: defaults))
+        let on = !bypass && authenticator.canAuthenticate() && Self.isOn(in: defaults)
         required = on
-        let startsLocked = passedForPicture ? false : on
-        locked = startsLocked
-        lockReason = startsLocked ? .launch : nil
-        autoAskDue = startsLocked
+        locked = on
+        lockReason = on ? .launch : nil
+        autoAskDue = on
         relockAfter = (defaults.object(forKey: Self.relockKey) as? Int).flatMap { RelockInterval(rawValue: $0) }
             ?? .default
-    }
-
-    /// The app's own lock with the device's LocalAuthentication.
-    public convenience init(defaults: UserDefaults = .standard) {
-        self.init(defaults: defaults, authenticator: LocalDeviceAuthenticator())
-    }
-
-    public var state: State {
-        guard locked else { return required ? .unlocked : .disabled }
-        let reason = lockReason ?? .manual
-        return busy ? .unlocking(reason) : .locked(reason)
     }
 
     /// The stored setting, on when never set.

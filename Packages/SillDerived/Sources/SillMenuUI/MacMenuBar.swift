@@ -1,4 +1,4 @@
-// Derived from Sill (github.com/Saffsanity/sill) iOSClient/SillAppDelegate.swift at 16a7d44 (its MacMenuBar enum; the app delegate's buildMenu(with:) is the app's glue). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: wrapped in #if os(iOS); public and main-actor, with no @available (the deployment target is iOS 27); only Sill's default `.perMenu` layout (the Mac's menus right after View, else before Window, else at the root's end), so the `.replace` and `.one` layouts, -SillMenuBarLayout and the S3 harness flags are left out; the focus comes from an injected MacMenuHub (MacMenuModel in place of StreamClient); the DEBUG dump reads -DarkoMenuDump; `build` returns its console line.
+// Derived from Sill (github.com/Saffsanity/sill) iOSClient/SillAppDelegate.swift (its MacMenuBar enum) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 
 #if os(iOS)
@@ -24,10 +24,9 @@ public import UIKit
 public enum MacMenuBar {
     /// One build of the main menu: the menus of the session in the app's one window, if it has any.
     /// What it did, for the console.
-    @discardableResult
-    public static func build(_ builder: any UIMenuBuilder, hub: MacMenuHub = .shared) -> String {
+    public static func build(_ builder: any UIMenuBuilder) -> String {
         guard MacMenuHub.hasMenuBar else { return "nothing inserted (not an iPad)" }
-        let focus = hub.focus
+        let focus = MacMenuHub.shared.focus
         var line = "nothing inserted (\(focus.why))"
         if let model = focus.model {
             if model.state.menus.isEmpty {
@@ -44,7 +43,7 @@ public enum MacMenuBar {
 
     /// Inserts the Mac's menus after View (else before Window, else at the root's end), once per build;
     /// what it did, for the console.
-    public static func insert(_ menus: [UIMenuElement], into builder: any UIMenuBuilder) -> String {
+    private static func insert(_ menus: [UIMenuElement], into builder: any UIMenuBuilder) -> String {
         guard let first = menus.first as? UIMenu else { return "nothing inserted (no menus)" }
         guard builder.menu(for: first.identifier) == nil else { return "nothing inserted (already in this build)" }
         let place: String
@@ -65,7 +64,7 @@ public enum MacMenuBar {
 
     #if DEBUG
     /// `-DarkoMenuDump 1`: the root after each build, on the console.
-    public static func dump(_ builder: any UIMenuBuilder) {
+    private static func dump(_ builder: any UIMenuBuilder) {
         guard let root = builder.menu(for: .root) else { print("menubar: dump: no root menu"); return }
         func walk(_ e: UIMenuElement, _ depth: Int) {
             let pad = String(repeating: "  ", count: depth)

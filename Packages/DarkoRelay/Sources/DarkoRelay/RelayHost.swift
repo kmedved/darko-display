@@ -1,49 +1,13 @@
-// darko-display (MIT). The Host's side of the relay (transport blueprint §3.4): keeps the Host's room socket open
-// (reconnecting with backoff), publishes the allowlist, answers each `incoming` viewer with a controlled
-// `ICESession`, and hands every connected ICE path to Glass Act's QUICServer (`HostControls.attachRemotePath`,
-// admitted `.remotePinnedOnly`: approved keys only, no prompt, no sign-in).
-//
-// Started from `HostExtensions+Darko.hostDidLaunch` with a `ClosureRelaySigner` over
-// `HostControls.signWithHostKey` / `hostPublicKeyX963`, and fed `HostControls.remoteViewerFingerprints` whenever the
-// approvals change.
+// darko-display (MIT). The Host's side of the relay: keeps the Host's room socket open (reconnecting with backoff),
+// publishes the allowlist, answers each `incoming` viewer with a controlled `ICESession`, and hands every connected
+// ICE path to Glass Act's QUICServer (`HostControls.attachRemotePath`, admitted `.remotePinnedOnly`: approved keys
+// only, no prompt, no sign-in).
 #if os(macOS)
 public import Foundation
 import GlassActTransport
 
 @MainActor
 public final class RelayHost {
-    public struct Configuration: Sendable {
-        /// The Worker (`RelayDefaults.signalingBaseURL`).
-        public var baseURL: URL
-        /// Nil: `RelayRoom.id(hostFingerprint: signer.fingerprint)` (the Worker only accepts the key's own room).
-        public var room: String?
-        /// `hello.dev`.
-        public var deviceName: String
-        /// Relay sessions negotiating or carrying media at once (the Worker allows 2 per room).
-        public var maxConcurrentSessions: Int
-        public var sessionOptions: ICESession.Options
-        /// How the room socket comes back after a drop: `.backoff`, which after a refusal that retrying can't fix
-        /// (1009 an `allow` too big, 4400, 4403 a key not in `ALLOWED_HOST_FPS`) waits 5 s, 10 s, 30 s, then 60 s
-        /// rather than knocking every second.
-        public var reconnect: SignalingReconnectPolicy
-        public var pingInterval: Duration
-        public var connector: SignalingConnector
-
-        public init(baseURL: URL, room: String? = nil, deviceName: String = "", maxConcurrentSessions: Int = 2,
-                    sessionOptions: ICESession.Options = ICESession.Options(),
-                    reconnect: SignalingReconnectPolicy = .backoff, pingInterval: Duration = .seconds(25),
-                    connector: @escaping SignalingConnector = URLSessionSignalingTransport.connector) {
-            self.baseURL = baseURL
-            self.room = room
-            self.deviceName = deviceName
-            self.maxConcurrentSessions = maxConcurrentSessions
-            self.sessionOptions = sessionOptions
-            self.reconnect = reconnect
-            self.pingInterval = pingInterval
-            self.connector = connector
-        }
-    }
-
     public let room: String
     /// The room socket is open and the Worker said `ready`.
     public private(set) var isOnline = false
@@ -58,15 +22,14 @@ public final class RelayHost {
     /// Relay sessions negotiating or carrying media.
     public var liveSessionCount: Int { sessions.count }
     public var onLog: ((String) -> Void)?
-    public var onOnlineChange: ((Bool) -> Void)?
 
-    private let configuration: Configuration
-    private let signer: any RelaySigning
+    private let makeClient: () -> SignalingClient
+    /// Relay sessions negotiating or carrying media at once: what the Worker allows per room.
+    private static let maxSessions = 2
+    private let sessionOptions: ICESession.Options
     private let attachRemotePath: @MainActor (ICEPacketTransport) -> Void
-    private let nowMS: @Sendable () -> Int64
     private var client: SignalingClient?
-    private var pump: Task<Void, Never>?
-    /// Every session not yet ended, by `sid`; connected ones stay here across socket drops (Carbon #1).
+    /// Every session not yet ended, by `sid`; connected ones stay here across socket drops.
     private var sessions: [String: ICESession] = [:]
     private var storedVersion: Int64 = 0
     /// The current `allowedViewers` changed while offline and has not been posted yet.
@@ -74,27 +37,31 @@ public final class RelayHost {
     /// `waitForAllowAck` callers, each resumed once: acked (true), or offline / stopped / timed out (false).
     private var allowWaiters: [UUID: (minVersion: Int64, continuation: CheckedContinuation<Bool, Never>)] = [:]
 
-    /// - Parameter attachRemotePath: `HostControls.attachRemotePath` (QUICServer `.remotePinnedOnly`).
-    public init(configuration: Configuration, signer: any RelaySigning,
-                nowMS: @escaping @Sendable () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) },
+    /// - Parameters:
+    ///   - baseURL: the Worker (`RelayDefaults.signalingBaseURL`).
+    ///   - attachRemotePath: `HostControls.attachRemotePath` (QUICServer `.remotePinnedOnly`).
+    public init(baseURL: URL, signer: RelaySigner, deviceName: String,
+                sessionOptions: ICESession.Options = ICESession.Options(),
+                reconnect: SignalingReconnectPolicy = .backoff,
+                connector: @escaping SignalingConnector = URLSessionSignalingTransport.connector,
                 attachRemotePath: @escaping @MainActor (ICEPacketTransport) -> Void) {
-        self.configuration = configuration
-        self.signer = signer
-        self.nowMS = nowMS
+        let room = RelayRoom.id(hostFingerprint: signer.fingerprint) // the only room the Worker lets this key host
+        self.room = room
+        self.sessionOptions = sessionOptions
         self.attachRemotePath = attachRemotePath
-        room = configuration.room ?? RelayRoom.id(hostFingerprint: signer.fingerprint)
+        makeClient = {
+            SignalingClient(baseURL: baseURL, room: room, role: .host, signer: signer, deviceName: deviceName,
+                            reconnect: reconnect, connector: connector)
+        }
     }
 
     /// Opens the room socket and keeps it open.
     public func start(allowedViewers fingerprints: [String]) {
         guard client == nil else { return setAllowedViewers(fingerprints) }
         allowedViewers = Self.canonical(fingerprints)
-        let client = SignalingClient(baseURL: configuration.baseURL, room: room, role: .host, signer: signer,
-                                     deviceName: configuration.deviceName, reconnect: configuration.reconnect,
-                                     pingInterval: configuration.pingInterval, connector: configuration.connector,
-                                     nowMS: nowMS)
+        let client = makeClient()
         self.client = client
-        pump = Task { [weak self] in
+        Task { [weak self] in
             await client.start()
             for await event in client.events {
                 guard let self else { return }
@@ -143,7 +110,6 @@ public final class RelayHost {
         sessions.removeAll()
         client?.finish()
         client = nil
-        pump = nil
         setOnline(false)
         resolveAllowWaiters(acked: false)
     }
@@ -157,7 +123,7 @@ public final class RelayHost {
         case .closed(let reason, let willReconnect):
             log("signaling closed: \(reason)\(willReconnect ? "; reconnecting" : "")")
             setOnline(false)
-            // Sessions still negotiating fail; connected ones keep their media (Carbon #1). Their `sid`s die with
+            // Sessions still negotiating fail; connected ones keep their media. Their `sid`s die with
             // the socket at the Worker, so nothing more is routed to them.
             for session in sessions.values { session.signalingClosed(reason) }
         case .message(let message):
@@ -198,13 +164,12 @@ public final class RelayHost {
             client.post(.bye(sid: sid))
             return
         }
-        guard sessions.count < configuration.maxConcurrentSessions else {
+        guard sessions.count < Self.maxSessions else {
             log("relay: refusing \(viewerFingerprint.prefix(16)) (\(sessions.count) sessions)")
             client.post(.bye(sid: sid))
             return
         }
-        let session = ICESession(incoming: sid, viewerFingerprint: viewerFingerprint, viewerDevice: device,
-                                 iceServers: iceServers, options: configuration.sessionOptions,
+        let session = ICESession(incoming: sid, iceServers: iceServers, options: sessionOptions,
                                  post: { client.post($0) })
         sessions[sid] = session
         session.onPhaseChange = { [weak self, weak session] phase in
@@ -231,7 +196,7 @@ public final class RelayHost {
 
     private func publishAllow() {
         guard isOnline, let client else { return }
-        let v = max(nowMS(), max(storedVersion, publishedAllowVersion) + 1)
+        let v = max(Date.nowMS, max(storedVersion, publishedAllowVersion) + 1)
         publishedAllowVersion = v
         allowUnpublished = false
         client.post(.allow(v: v, fps: allowedViewers))
@@ -249,7 +214,6 @@ public final class RelayHost {
         guard online != isOnline else { return }
         isOnline = online
         if !online { resolveAllowWaiters(acked: false) }
-        onOnlineChange?(online)
     }
 
     private func log(_ text: String) {

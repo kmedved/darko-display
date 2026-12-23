@@ -1,7 +1,7 @@
 // Key handling shared with Packages/DarkoRelay (Swift). Every constant and string
 // format here is part of the wire contract: change one side, change both.
 
-/** Domain separator for every relay hash and signature (blueprint §3.3, §3.5). */
+/** Domain separator for every relay hash and signature. */
 export const DOMAIN = "darko-display.relay.v1|";
 
 /**

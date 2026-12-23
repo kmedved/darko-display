@@ -5,19 +5,20 @@
 // Sends go through a `RecordingSocket` that holds each frame back 20 ms, so the outbox is always backed up
 // (credentials and candidates ahead of the `bye`) when the socket is asked to close.
 @testable import DarkoRelay
+import DarkoTestSupport
 import Foundation
 import GlassActTransport
 import Testing
 
 @Suite(.serialized) struct RelayByeDeliveryTests {
     static let base = URL(string: "wss://relay.test")!
-    static let loopback = ICESession.Options(includeLoopback: true, ipv4Only: true)
+    static let loopback = ICESession.Options(agent: .init(includeLoopback: true, ipv4Only: true))
 
     /// A bare host client in `room`: online, `viewers` allowed, never answering `incoming` (its sessions stay
     /// negotiating).
     static func onlineHost(in room: FakeRelayRoom, allowing viewers: [String]) async throws
         -> (client: SignalingClient, room: String) {
-        let signer = EphemeralRelaySigner()
+        let signer = RelaySigner.ephemeral()
         let id = RelayRoom.id(hostFingerprint: signer.fingerprint)
         let client = SignalingClient(baseURL: base, room: id, role: .host, signer: signer, connector: room.connector)
         await client.start()
@@ -31,7 +32,7 @@ import Testing
         let connects = Locked(0)
         let room = FakeRelayRoom()
         let client = SignalingClient(baseURL: Self.base, room: String(repeating: "2", count: 64), role: .viewer,
-                                     signer: EphemeralRelaySigner(), connector: { url in
+                                     signer: RelaySigner.ephemeral(), connector: { url in
                                          connects.mutate { $0 += 1 }
                                          return try await room.connector(url)
                                      })
@@ -51,7 +52,7 @@ import Testing
     @Test func finishFlushesTheOutboxBeforeClosing() async throws {
         let room = FakeRelayRoom()
         let wire = WireRecorder(sendDelay: .milliseconds(20))
-        let signer = EphemeralRelaySigner()
+        let signer = RelaySigner.ephemeral()
         let client = SignalingClient(baseURL: Self.base, room: RelayRoom.id(hostFingerprint: signer.fingerprint),
                                      role: .host, signer: signer, connector: wire.connector(room.connector))
         await client.start()
@@ -74,7 +75,7 @@ import Testing
     /// still go out ahead of the socket's close.
     @Test func aReleasedViewerSessionSendsByeBeforeItsSocketCloses() async throws {
         let room = FakeRelayRoom()
-        let viewerSigner = EphemeralRelaySigner()
+        let viewerSigner = RelaySigner.ephemeral()
         let host = try await Self.onlineHost(in: room, allowing: [viewerSigner.fingerprint])
         let wire = WireRecorder(sendDelay: .milliseconds(20))
 
@@ -104,8 +105,7 @@ import Testing
         let posted = Locked<[SignalingMessage]>([])
         weak var released: ICESession?
         do {
-            let session = ICESession(incoming: "abc", viewerFingerprint: String(repeating: "a", count: 64),
-                                     viewerDevice: "iPad", iceServers: [], options: Self.loopback,
+            let session = ICESession(incoming: "abc", iceServers: [], options: Self.loopback,
                                      post: { message in posted.mutate { $0.append(message) } })
             released = session
         }
@@ -118,11 +118,10 @@ import Testing
     @Test @MainActor func stoppingTheHostSendsEverySessionsByeBeforeClosing() async throws {
         let room = FakeRelayRoom()
         let wire = WireRecorder(sendDelay: .milliseconds(20))
-        let viewers = [EphemeralRelaySigner(), EphemeralRelaySigner()]
+        let viewers = [RelaySigner.ephemeral(), RelaySigner.ephemeral()]
         let relayHost = RelayHost(
-            configuration: .init(baseURL: Self.base, deviceName: "Test Mac", sessionOptions: Self.loopback,
-                                 reconnect: .never, connector: wire.connector(room.connector)),
-            signer: EphemeralRelaySigner()) { $0.cancel() }
+            baseURL: Self.base, signer: .ephemeral(), deviceName: "Test Mac", sessionOptions: Self.loopback,
+            reconnect: .never, connector: wire.connector(room.connector)) { $0.cancel() }
         relayHost.start(allowedViewers: viewers.map(\.fingerprint))
         let allowed = relayHost.allowedViewers
         #expect(await eventually { await room.allowList == allowed })
@@ -161,7 +160,7 @@ private final class CancelsOnRelease {
 
 @Suite struct ICEPacketCallbackTests {
     @Test func callbacksAreSetReadAndClearedUnderTheLock() throws {
-        let t = try ICEPacketTransport(options: .init(role: .controlled, includeLoopback: true))
+        let t = try ICEPacketTransport(role: .controlled, options: .init(includeLoopback: true))
         t.onPacket = { _, _, _ in }
         t.onDrainComplete = { _ in }
         t.onPathChange = { _ in }
@@ -183,13 +182,12 @@ private final class CancelsOnRelease {
         t.cancel()
         queue.sync {} // cancel() releases them on the packet queue
         #expect(t.onPacket == nil && t.onDrainComplete == nil && t.onPathChange == nil && t.onFailure == nil)
-        #expect(t.waitUntilClosed(timeout: 5))
     }
 
     /// Replacing a callback releases the old closure outside the lock: here it holds the last reference to an owner
     /// whose deinit cancels the transport (which takes the lock again).
     @Test func aReplacedCallbackIsReleasedOutsideTheLock() throws {
-        let t = try ICEPacketTransport(options: .init(role: .controlling, includeLoopback: true))
+        let t = try ICEPacketTransport(role: .controlling, options: .init(includeLoopback: true))
         do {
             let owner = CancelsOnRelease(t)
             t.onPacket = { _, _, _ in _ = owner }
@@ -198,6 +196,5 @@ private final class CancelsOnRelease {
         t.onPacket = nil
         #expect(t.isCancelled, "the owner's deinit ran and cancelled the transport, without deadlocking")
         #expect(t.onPacket == nil)
-        #expect(t.waitUntilClosed(timeout: 5))
     }
 }

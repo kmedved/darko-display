@@ -1,13 +1,14 @@
+// Copyright 2026 darko-display contributors. Licensed under the Apache License 2.0.
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 darko-display contributors. Written for darko-display (not derived from Sill's sources):
+//
 // MenuMirror against a fake MenuReading that counts every Accessibility call it would have made.
 //
 // The version moves (target, top level, tree, unsubscribe); nothing is read without a subscriber; the
-// locked Mac, the Apple menu, a bar menu, a path deeper than 8, another version or app, an empty title,
-// a stale app and the rate are refused with zero reads or presses; a lock or a target change drops every
+// locked Mac, another version or app, a stale app and the rate are refused with zero reads or presses; a lock or a target change drops every
 // kept read, and a read under way across one is not kept; a lock, a target change, the capture's app, a
 // late turn or the session's word found right before AXPress refuses the press unpressed.
 
+import DarkoCore
 import Foundation
 import SillMenuMirror
 import Testing
@@ -18,7 +19,7 @@ final class FakeMenuReader: MenuReading, @unchecked Sendable {
     final class Token: Sendable {}
     typealias Hook = @MainActor @Sendable () -> Void
     private let lock = NSLock()
-    private var _top: Result<MenuTopRead, MenuReadFailure>
+    private var _top: Result<[MenuRead], MenuReadFailure>
     private var _items: [String: Result<MenuItemsRead, MenuReadFailure>] = [:]
     private var _press = MenuPressRead(outcome: .pressed)
     private var _topCalls = 0, _itemsCalls = 0, _pressCalls = 0, _axPresses = 0
@@ -30,18 +31,18 @@ final class FakeMenuReader: MenuReading, @unchecked Sendable {
         _top = .success(Self.topRead(top))
     }
 
-    static func topRead(_ titles: [String]) -> MenuTopRead {
+    static func topRead(_ titles: [String]) -> [MenuRead] {
         // The bar's child 0 (the Apple menu) is never read: the menus start at 1.
-        MenuTopRead(reads: titles.enumerated().map { i, t in
-            MenuRead(item: RawMenuItem(title: t), index: i + 1, element: MenuElement(Token()))
-        })
+        titles.enumerated().map { i, t in
+            MenuRead(item: RawMenuItem(title: t), index: UInt16(i + 1), element: MenuElement(Token()))
+        }
     }
 
     static func items(_ titles: [(String, submenu: Bool)]) -> MenuItemsRead {
         MenuItemsRead(reads: titles.enumerated().map { i, t in
             MenuRead(item: RawMenuItem(title: t.0, enabled: true, childCount: t.submenu ? 1 : 0,
                                        firstChildRole: t.submenu ? "AXMenu" : nil),
-                     index: i, element: MenuElement(Token()))
+                     index: UInt16(i), element: MenuElement(Token()))
         }, total: titles.count)
     }
 
@@ -52,13 +53,13 @@ final class FakeMenuReader: MenuReading, @unchecked Sendable {
     var calls: Int { topCalls + itemsCalls + pressCalls }
     var lastPress: (path: MenuPath, title: String, ancestors: [String]?)? { lock.withLock { _lastPress } }
 
-    func setTop(_ result: Result<MenuTopRead, MenuReadFailure>) { lock.withLock { _top = result } }
+    func setTop(_ result: Result<[MenuRead], MenuReadFailure>) { lock.withLock { _top = result } }
     func setItems(_ id: String, _ result: Result<MenuItemsRead, MenuReadFailure>) { lock.withLock { _items[id] = result } }
     func setPress(_ result: MenuPressRead) { lock.withLock { _press = result } }
     func setDuringItems(_ hook: Hook?) { lock.withLock { _duringItems = hook } }
     func setDuringLookup(_ hook: Hook?) { lock.withLock { _duringLookup = hook } }
 
-    func topLevel(pid: Int32) async -> Result<MenuTopRead, MenuReadFailure> {
+    func topLevel(pid: Int32) async -> Result<[MenuRead], MenuReadFailure> {
         lock.withLock { _topCalls += 1; return _top }
     }
 
@@ -107,7 +108,7 @@ final class MirrorRig {
     var sessionSays: MenuRefusal?
     var capture: MenuMirror.Target?
     var prepared = 0
-    var pushed: [MirroredMenu] = []
+    var pushed: [DarkoMenuBarTree] = []
     var subscribedChanges: [Bool] = []
     let reader = FakeMenuReader(top: ["Notes", "File", "Edit"])
     let mirror: MenuMirror
@@ -135,10 +136,19 @@ final class MirrorRig {
         _ = await mirror.subscribe()
     }
 
+    func fetch(_ path: [UInt16], _ title: String, _ version: UInt32) async -> DarkoMenuBarTree {
+        await mirror.fetch(DarkoMenuBarRequest(token: 5, version: version, path: path, title: title)!)
+    }
+
+    /// File's Save.
+    func press(_ version: UInt32, app: Int32 = 42) async -> DarkoMenuBarResult {
+        await mirror.press(DarkoMenuBarInvoke(token: 6, version: version, appPID: app, path: [2, 2], title: "Save")!)
+    }
+
     /// Subscribed, the top level read, File (path [2]) read.
     func ready() async -> UInt32 {
         _ = await mirror.subscribe()
-        let file = await mirror.fetch(path: [2], shownTitle: "File", version: mirror.version)
+        let file = await fetch([2], "File", mirror.version)
         #expect(file.status == .ok)
         return mirror.version
     }
@@ -155,9 +165,9 @@ struct SillMenuMirrorTests {
         #expect(rig.mirror.version == 2)
         rig.mirror.setTarget(rig.notes)                               // equal: nothing
         #expect(rig.mirror.version == 2)
-        let fetched = await rig.mirror.fetch(path: [2], shownTitle: "File", version: 2)
+        let fetched = await rig.fetch([2], "File", 2)
         #expect(fetched.status == .changed)
-        let pressed = await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: 2, appPID: 42)
+        let pressed = await rig.press(2)
         #expect(pressed.outcome == .changed)
         rig.mirror.polled()
         await Task.yield()
@@ -175,7 +185,7 @@ struct SillMenuMirrorTests {
         #expect(top.appPID == 42 && top.app == "Notes" && top.bundleID == "com.apple.Notes")
         #expect(top.items.map(\.title) == ["Notes", "File", "Edit"])
         #expect(top.items.map(\.index) == [1, 2, 3])
-        #expect(top.items.allSatisfy { $0.submenu })
+        #expect(top.items.allSatisfy { $0.hasSubmenu })
         #expect(top.version == rig.mirror.version)
         #expect(rig.reader.topCalls == 1)
         #expect(rig.mirror.subscribed)
@@ -190,67 +200,57 @@ struct SillMenuMirrorTests {
         #expect(rig.reader.itemsCalls == 1)
         #expect(rig.prepared == 1)
         rig.now += 0.5
-        let again = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
+        let again = await rig.fetch([2], "File", v)
         #expect(again.kind == .menu && again.path == [2] && again.status == .ok)
         #expect(again.items.map(\.title) == ["New Note", "Open Recent", "Save"])
-        #expect(again.items[1].submenu)
+        #expect(again.items[1].hasSubmenu)
         #expect(rig.reader.itemsCalls == 1)
-        #expect(rig.mirror.counters.cached == 1)
         rig.now += 1
-        _ = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
+        _ = await rig.fetch([2], "File", v)
         #expect(rig.reader.itemsCalls == 2)
         // A submenu below: read under the titles shown on the way.
-        let recent = await rig.mirror.fetch(path: [2, 1], shownTitle: "Open Recent", version: v)
+        let recent = await rig.fetch([2, 1], "Open Recent", v)
         #expect(recent.items.map(\.title) == ["Shopping"])
     }
 
-    @Test("Refused with zero reads: locked, the Apple menu, deeper than 8, another version, an empty title")
+    @Test("Refused with zero reads: locked, another version; no request can name the Apple menu, a path deeper than 8 or no title")
     func fetchRefusals() async {
         let rig = MirrorRig()
         let v = await rig.ready()
         let before = rig.reader.calls
         let prepared = rig.prepared
         rig.now += 5                                                    // nothing fresh in the cache
-        #expect(await rig.mirror.fetch(path: [0], shownTitle: "Apple", version: v).status == .changed)
-        #expect(await rig.mirror.fetch(path: [0, 1], shownTitle: "About This Mac", version: v).status == .changed)
-        #expect(await rig.mirror.fetch(path: [2, 1, 1, 1, 1, 1, 1, 1, 1], shownTitle: "Deep", version: v).status == .changed)
-        #expect(await rig.mirror.fetch(path: [], shownTitle: "File", version: v).status == .changed)
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: v &+ 1).status == .changed)
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "", version: v).status == .changed)
+        #expect(await rig.fetch([2], "File", v &+ 1).status == .changed)
         rig.locked = true
-        let locked = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
+        let locked = await rig.fetch([2], "File", v)
         #expect(locked.status == .locked)
         #expect(locked.note == "The Mac is locked.")
         #expect(rig.reader.calls == before)
         #expect(rig.prepared == prepared)
         #expect(rig.mirror.version == v)
+        for (path, title) in [([0], "Apple"), ([0, 1], "About This Mac"), ([2, 1, 1, 1, 1, 1, 1, 1, 1], "Deep"), ([2], "")] as [([UInt16], String)] {
+            #expect(DarkoMenuBarRequest(token: 5, version: v, path: path, title: title) == nil)
+        }
     }
 
     @Test("Press: a leaf in this version, under the titles shown; refusals make no Accessibility call")
     func press() async {
         let rig = MirrorRig()
         let v = await rig.ready()
-        let pressed = await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42)
-        #expect(pressed == MenuMirror.PressAnswer(version: v, outcome: .pressed))
+        let pressed = await rig.press(v)
+        #expect(pressed == DarkoMenuBarResult(token: 6, version: v, outcome: .pressed))
         #expect(rig.reader.pressCalls == 1)
         #expect(rig.reader.lastPress?.path.id == "2.2")
         #expect(rig.reader.lastPress?.ancestors == ["File"])
-        #expect(rig.mirror.counters.presses == 1)
 
-        let refusals: [([Int], String, UInt32, Int32, MenuOutcome)] = [
-            ([2], "File", v, 42, .changed),                              // one of the bar's menus
-            ([0, 1], "About This Mac", v, 42, .changed),                 // the Apple menu
-            ([2, 1, 1, 1, 1, 1, 1, 1, 1], "Deep", v, 42, .changed),      // deeper than 8
-            ([2, 2], "", v, 42, .changed),                               // an empty title
-            ([2, 2], "Save", v &+ 1, 42, .changed),                      // another version
-            ([2, 2], "Save", v, 77, .changed),                           // another app
-        ]
-        for (path, title, version, pid, outcome) in refusals {
-            let answer = await rig.mirror.press(path: path, shownTitle: title, version: version, appPID: pid)
-            #expect(answer.outcome == outcome, "\(path) \(title)")
+        #expect(await rig.press(v &+ 1).outcome == .changed)             // another version
+        #expect(await rig.press(v, app: 77).outcome == .changed)         // another app
+        // One of the bar's menus, the Apple menu, deeper than 8, no title: no invoke can name them.
+        for (path, title) in [([2], "File"), ([0, 1], "About This Mac"), ([2, 1, 1, 1, 1, 1, 1, 1, 1], "Deep"), ([2, 2], "")] as [([UInt16], String)] {
+            #expect(DarkoMenuBarInvoke(token: 6, version: v, appPID: 42, path: path, title: title) == nil)
         }
         rig.locked = true
-        let locked = await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42)
+        let locked = await rig.press(v)
         #expect(locked.outcome == .locked)
         #expect(locked.note == "The Mac is locked.")
         #expect(rig.reader.pressCalls == 1)
@@ -263,23 +263,18 @@ struct SillMenuMirrorTests {
         let calls = rig.reader.calls
         let prepared = rig.prepared
         rig.locked = true
-        let locked = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)   // within the kept read's second
+        let locked = await rig.fetch([2], "File", v)   // within the kept read's second
         #expect(locked.status == .locked && locked.items.isEmpty && locked.note == "The Mac is locked.")
         #expect(rig.reader.calls == calls && rig.prepared == prepared)
         rig.locked = false
-        let after = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
+        let after = await rig.fetch([2], "File", v)
         #expect(after.status == .ok)
         #expect(rig.reader.itemsCalls == 2)                             // read afresh
-        #expect(rig.mirror.counters.cached == 0)
 
         // The glue's lock monitor alone (no fetch while locked): the kept read goes all the same.
-        rig.mirror.screenLockChanged(true)
-        rig.mirror.screenLockChanged(false)
-        _ = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
-        #expect(rig.reader.itemsCalls == 3 && rig.mirror.counters.cached == 0)
         rig.mirror.invalidateCache()
-        _ = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
-        #expect(rig.reader.itemsCalls == 4 && rig.mirror.counters.cached == 0)
+        _ = await rig.fetch([2], "File", v)
+        #expect(rig.reader.itemsCalls == 3)
     }
 
     @Test("Locked while it read, or while its app came forward: locked, nothing sent or kept")
@@ -288,13 +283,13 @@ struct SillMenuMirrorTests {
         let v = await rig.ready()
         rig.now += 5
         rig.reader.setDuringItems { [unowned rig] in rig.locked = true }
-        let read = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
+        let read = await rig.fetch([2], "File", v)
         #expect(read.status == .locked && read.items.isEmpty)
         #expect(rig.reader.itemsCalls == 2)
         rig.reader.setDuringItems(nil)
         rig.locked = false
-        _ = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
-        #expect(rig.reader.itemsCalls == 3 && rig.mirror.counters.cached == 0)   // the locked read was not kept
+        _ = await rig.fetch([2], "File", v)
+        #expect(rig.reader.itemsCalls == 3)   // the locked read was not kept
 
         // A read kept while the app was not frontmost answers only while it still is not: here the app
         // stays back, but the Mac locked while it was asked forward.
@@ -302,9 +297,9 @@ struct SillMenuMirrorTests {
         back.mirror.prepare = { false }
         let w = await back.ready()
         back.mirror.prepare = { [unowned back] in back.locked = true; return false }
-        let answer = await back.mirror.fetch(path: [2], shownTitle: "File", version: w)
+        let answer = await back.fetch([2], "File", w)
         #expect(answer.status == .locked && answer.items.isEmpty)
-        #expect(back.reader.itemsCalls == 1 && back.mirror.counters.cached == 0)
+        #expect(back.reader.itemsCalls == 1)
     }
 
     @Test("A target change drops every kept read, and a read under way across one is not kept")
@@ -314,32 +309,32 @@ struct SillMenuMirrorTests {
         // Another window of the same app: the same version, but nothing kept answers.
         rig.mirror.setTarget(MenuMirror.Target(pid: 42, app: "Notes", bundleID: "com.apple.Notes", window: 9))
         #expect(rig.mirror.version == v)
-        let again = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
+        let again = await rig.fetch([2], "File", v)
         #expect(again.status == .ok)
-        #expect(rig.reader.itemsCalls == 2 && rig.mirror.counters.cached == 0)
+        #expect(rig.reader.itemsCalls == 2)
 
         // The window changes while File is read: its answer goes (same menus), but is not kept.
         rig.now += 5
         rig.reader.setDuringItems { [unowned rig] in
             rig.mirror.setTarget(MenuMirror.Target(pid: 42, app: "Notes", bundleID: "com.apple.Notes", window: 10))
         }
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: v).status == .ok)
+        #expect(await rig.fetch([2], "File", v).status == .ok)
         rig.reader.setDuringItems(nil)
-        _ = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v)
-        #expect(rig.reader.itemsCalls == 4 && rig.mirror.counters.cached == 0)
+        _ = await rig.fetch([2], "File", v)
+        #expect(rig.reader.itemsCalls == 4)
 
         // Another app: the version moves, and the old one's paths are refused unread.
         rig.mirror.setTarget(rig.mail)
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: v).status == .changed)
+        #expect(await rig.fetch([2], "File", v).status == .changed)
         #expect(rig.reader.itemsCalls == 4)
         await rig.settle()                                              // the new app's top-level read
     }
 
     @Test("Right before AXPress: a lock, a target change, the capture's app, a late turn or the session's word refuse it unpressed")
     func pressLastWord() async {
-        func save(_ rig: MirrorRig, _ v: UInt32) async -> MenuMirror.PressAnswer {
+        func save(_ rig: MirrorRig, _ v: UInt32) async -> DarkoMenuBarResult {
             rig.now += 1                                                // within the press rate
-            return await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42)
+            return await rig.press(v)
         }
         // While its app came forward: nothing reaches the reader.
         let lockedRig = MirrorRig()
@@ -406,7 +401,6 @@ struct SillMenuMirrorTests {
         lookup.reader.setDuringLookup { [unowned lookup] in lookup.mirror.unsubscribe() }
         #expect(await save(lookup, v).outcome == .changed)
         #expect(lookup.reader.pressCalls == 5 && lookup.reader.axPresses == 0)
-        #expect(lookup.mirror.counters.presses == 0)
         #expect(lookup.mirror.version == v + 1)                         // only the unsubscribe moved it
     }
 
@@ -415,12 +409,12 @@ struct SillMenuMirrorTests {
         let rig = MirrorRig()
         let v = await rig.ready()
         rig.reader.setPress(MenuPressRead(outcome: .refused(.disabled)))
-        #expect(await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42).outcome == .disabled)
+        #expect(await rig.press(v).outcome == .disabled)
         rig.reader.setPress(MenuPressRead(outcome: .pressedNoAnswer))
-        #expect(await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42).outcome == .pressedNoAnswer)
+        #expect(await rig.press(v).outcome == .pressedNoAnswer)
         #expect(rig.mirror.version == v)
         rig.reader.setPress(MenuPressRead(outcome: .moved))
-        let moved = await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42)
+        let moved = await rig.press(v)
         #expect(moved.outcome == .changed)
         #expect(rig.mirror.version == v + 1)                             // the tree changed
     }
@@ -431,13 +425,13 @@ struct SillMenuMirrorTests {
         let v = await rig.ready()
         rig.now += 2
         for _ in 0..<4 {
-            #expect(await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42).outcome == .pressed)
+            #expect(await rig.press(v).outcome == .pressed)
         }
-        #expect(await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42).outcome == .tooMany)
+        #expect(await rig.press(v).outcome == .tooMany)
         #expect(rig.reader.pressCalls == 4)
-        for _ in 0..<20 { _ = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v) }
+        for _ in 0..<20 { _ = await rig.fetch([2], "File", v) }
         let reads = rig.reader.itemsCalls
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: v).status == .tooMany)
+        #expect(await rig.fetch([2], "File", v).status == .tooMany)
         #expect(rig.reader.itemsCalls == reads)
     }
 
@@ -459,7 +453,7 @@ struct SillMenuMirrorTests {
         // A re-read finds the top level changed: the version moves.
         rig.reader.setTop(.success(FakeMenuReader.topRead(["Mail", "File", "Edit", "Mailbox"])))
         rig.now += 5
-        let fetched = await rig.mirror.fetch(path: [2], shownTitle: "File", version: v + 1)
+        let fetched = await rig.fetch([2], "File", v + 1)
         #expect(fetched.status == .changed)
         #expect(rig.mirror.version == v + 2)
         #expect(rig.pushed.last?.items.count == 4)
@@ -467,10 +461,10 @@ struct SillMenuMirrorTests {
         // A submenu read again under another title: the tree changed below the top level.
         let w = rig.mirror.version
         rig.now += 5
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: w).status == .ok)
+        #expect(await rig.fetch([2], "File", w).status == .ok)
         rig.reader.setItems("2", .success(FakeMenuReader.items([("New Note", false), ("Open Shared", true), ("Save", false)])))
         rig.now += 5
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: w).status == .changed)
+        #expect(await rig.fetch([2], "File", w).status == .changed)
         #expect(rig.mirror.version == w + 1)
 
         // Leaving: the version moves, and what comes after is answered at once, unread.
@@ -479,7 +473,7 @@ struct SillMenuMirrorTests {
         #expect(rig.subscribedChanges == [true, false])
         #expect(rig.mirror.version == w + 2)
         #expect(!rig.mirror.subscribed)
-        #expect(await rig.mirror.fetch(path: [2], shownTitle: "File", version: w + 2).status == .changed)
+        #expect(await rig.fetch([2], "File", w + 2).status == .changed)
         #expect(rig.reader.calls == calls)
     }
 
@@ -488,19 +482,18 @@ struct SillMenuMirrorTests {
         let rig = MirrorRig()
         let v = await rig.ready()
         rig.reader.setItems("3", .failure(.notAnswering))
-        let edit = await rig.mirror.fetch(path: [3], shownTitle: "Edit", version: v)
-        #expect(edit.status == .notAnswering && edit.stale)
+        let edit = await rig.fetch([3], "Edit", v)
+        #expect(edit.status == .notAnswering && edit.flags == .stale)
         #expect(edit.note == "Notes isn’t responding.")
-        #expect(rig.pushed.last?.stale == true)
-        #expect(rig.mirror.counters.axTimeouts == 1)
-        let pressed = await rig.mirror.press(path: [2, 2], shownTitle: "Save", version: v, appPID: 42)
+        #expect(rig.pushed.last?.flags == .stale)
+        let pressed = await rig.press(v)
         #expect(pressed.outcome == .notAnswering)
         #expect(rig.reader.pressCalls == 0)
         let tops = rig.reader.topCalls
         rig.mirror.polled()
         await rig.settle()
         #expect(rig.reader.topCalls == tops + 2)                          // the poll's, then the settle's
-        #expect(rig.pushed.last?.stale == false)                          // pushed by the poll's read
+        #expect(rig.pushed.last?.flags == [])                          // pushed by the poll's read
         #expect(rig.mirror.version == v)
     }
 
@@ -511,7 +504,7 @@ struct SillMenuMirrorTests {
         rig.now += 5
         rig.mirror.prepare = { [unowned rig] in rig.now += 4.5; return true }   // the activation took too long
         let reads = rig.reader.itemsCalls
-        let answer = await rig.mirror.fetch(path: [3], shownTitle: "Edit", version: v)
+        let answer = await rig.fetch([3], "Edit", v)
         #expect(answer.status == .late)
         #expect(rig.reader.itemsCalls == reads)
     }

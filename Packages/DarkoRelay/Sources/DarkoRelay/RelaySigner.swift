@@ -1,27 +1,54 @@
-// darko-display (MIT). The relay `hello` signature (transport blueprint §3.3, §3.4; Server/SignalingWorker
-// src/auth.ts): ECDSA P-256 with SHA-256 over a UTF-8 string, as an X9.62 DER signature, by the device's existing
-// Glass Act key — including a Secure Enclave key, which never leaves the device (F7).
-public import CryptoKit
+// darko-display (MIT). The relay `hello` signature (Server/SignalingWorker src/auth.ts): ECDSA P-256 with SHA-256 over
+// a UTF-8 string, as an X9.62 DER signature, by the device's existing Glass Act key.
 public import Foundation
 import GlassActTransport
 public import Security
 
-/// Signs relay `hello`s with a device's P-256 key.
-public protocol RelaySigning: Sendable {
-    /// The public key as an uncompressed X9.63 point (65 bytes, `0x04 ‖ X ‖ Y`): the hello's `pub`.
-    var publicKeyX963: Data { get }
-    /// `QUICIdentity.fingerprint(p256PublicKey:)` of the key: its Glass Act key ID.
-    var fingerprint: String { get }
-    /// ECDSA P-256 / SHA-256 over `message`, X9.62 DER.
-    func sign(_ message: Data) throws -> Data
+public struct RelaySignerError: Error, Equatable, Sendable {
+    public let reason: String
+
+    public init(_ reason: String) { self.reason = reason }
 }
 
-public enum RelaySignerError: Error, Equatable, Sendable {
-    case noPrivateKey
-    case noPublicKey
-    /// The key isn't P-256 (or its point isn't an uncompressed 65-byte X9.63 point).
-    case notP256
-    case signingFailed(String)
+/// Signs relay `hello`s with a device's P-256 key, wherever it is held: a file, the keychain, the Secure Enclave, or
+/// the Host's `HostControls.signWithHostKey`.
+public struct RelaySigner: Sendable {
+    /// The public key as an uncompressed X9.63 point (65 bytes, `0x04 ‖ X ‖ Y`): the hello's `pub`.
+    public let publicKeyX963: Data
+    /// Its Glass Act key ID (`QUICIdentity.fingerprint(p256PublicKey:)`).
+    public let fingerprint: String
+    /// ECDSA P-256 / SHA-256 over the message, X9.62 DER.
+    public let sign: @Sendable (Data) throws -> Data
+
+    public init(publicKeyX963: Data, sign: @escaping @Sendable (Data) throws -> Data) throws {
+        guard publicKeyX963.count == 65, publicKeyX963.first == 0x04 else {
+            throw RelaySignerError("the public key isn't an uncompressed P-256 point")
+        }
+        self.publicKeyX963 = publicKeyX963
+        fingerprint = QUICIdentity.fingerprint(p256PublicKey: publicKeyX963)
+        self.sign = sign
+    }
+
+    /// A Viewer's own identity (`QUICIdentity`). A Secure Enclave key signs inside the enclave.
+    public init(identity: SecIdentity) throws {
+        var privateKey: SecKey?
+        guard SecIdentityCopyPrivateKey(identity, &privateKey) == errSecSuccess, let privateKey,
+              let publicKey = SecKeyCopyPublicKey(privateKey),
+              let point = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?,
+              SecKeyIsAlgorithmSupported(privateKey, .sign, .ecdsaSignatureMessageX962SHA256) else {
+            throw RelaySignerError("the identity has no P-256 key that signs")
+        }
+        // SecKey is immutable and safe to sign with from any thread; CF types just aren't marked Sendable.
+        nonisolated(unsafe) let key = privateKey
+        try self.init(publicKeyX963: point) { message in
+            var error: Unmanaged<CFError>?
+            guard let der = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData,
+                                                  &error) as Data? else {
+                throw RelaySignerError(error.map { String(describing: $0.takeRetainedValue()) } ?? "unknown")
+            }
+            return der
+        }
+    }
 }
 
 /// Which side a hello is for (`hello.role`).
@@ -30,87 +57,10 @@ public enum RelayRole: String, Codable, Sendable {
     case viewer
 }
 
-/// The exact bytes a client signs in `hello` (`authMessage` in auth.ts):
-/// `darko-display.relay.v1|auth|<role>|<room>|<nonce exactly as sent>|<ts in decimal ms>`.
-public enum RelayAuthMessage {
-    public static func string(role: RelayRole, room: String, nonce: String, timestampMS: Int64) -> String {
-        "\(RelayRoom.domain)auth|\(role.rawValue)|\(room)|\(nonce)|\(timestampMS)"
-    }
-
-    public static func payload(role: RelayRole, room: String, nonce: String, timestampMS: Int64) -> Data {
-        Data(string(role: role, room: room, nonce: nonce, timestampMS: timestampMS).utf8)
-    }
-}
-
-/// A Glass Act identity's key (`KeychainIdentity`, `QUICIdentity.loadOrCreate`), file, keychain or Secure Enclave:
-/// `SecKeyCreateSignature` signs inside whatever holds the key.
-public final class SecIdentityRelaySigner: RelaySigning, @unchecked Sendable {
-    // SecKey is immutable and thread-safe for signing; `@unchecked` only because CF types aren't marked Sendable.
-    private let privateKey: SecKey
-    public let publicKeyX963: Data
-    public let fingerprint: String
-
-    public convenience init(identity: SecIdentity) throws {
-        var key: SecKey?
-        guard SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess, let key else {
-            throw RelaySignerError.noPrivateKey
-        }
-        try self.init(privateKey: key)
-    }
-
-    public init(privateKey: SecKey) throws {
-        guard let publicKey = SecKeyCopyPublicKey(privateKey) else { throw RelaySignerError.noPublicKey }
-        guard let point = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?,
-              point.count == 65, point.first == 0x04,
-              SecKeyIsAlgorithmSupported(privateKey, .sign, .ecdsaSignatureMessageX962SHA256)
-        else { throw RelaySignerError.notP256 }
-        self.privateKey = privateKey
-        publicKeyX963 = point
-        fingerprint = QUICIdentity.fingerprint(p256PublicKey: point)
-    }
-
-    public func sign(_ message: Data) throws -> Data {
-        var error: Unmanaged<CFError>?
-        guard let der = SecKeyCreateSignature(privateKey, .ecdsaSignatureMessageX962SHA256, message as CFData,
-                                              &error) as Data? else {
-            let reason = error.map { String(describing: $0.takeRetainedValue()) } ?? "unknown"
-            throw RelaySignerError.signingFailed(reason)
-        }
-        return der
-    }
-}
-
-/// A key held elsewhere: the Host signs through `HostControls.signWithHostKey` (the key never leaves
-/// HostController) and publishes `HostControls.hostPublicKeyX963`.
-public struct ClosureRelaySigner: RelaySigning {
-    public let publicKeyX963: Data
-    public let fingerprint: String
-    private let signer: @Sendable (Data) -> Data?
-
-    public init(publicKeyX963: Data, sign: @escaping @Sendable (Data) -> Data?) throws {
-        guard publicKeyX963.count == 65, publicKeyX963.first == 0x04 else { throw RelaySignerError.notP256 }
-        self.publicKeyX963 = publicKeyX963
-        fingerprint = QUICIdentity.fingerprint(p256PublicKey: publicKeyX963)
-        signer = sign
-    }
-
-    public func sign(_ message: Data) throws -> Data {
-        guard let der = signer(message) else { throw RelaySignerError.signingFailed("the host key refused to sign") }
-        return der
-    }
-}
-
-/// A CryptoKit P-256 key in memory: tests, and tools with no Glass Act identity.
-public struct EphemeralRelaySigner: RelaySigning {
-    public let privateKey: P256.Signing.PrivateKey
-    public var publicKeyX963: Data { privateKey.publicKey.x963Representation }
-    public var fingerprint: String { QUICIdentity.fingerprint(p256PublicKey: publicKeyX963) }
-
-    public init(privateKey: P256.Signing.PrivateKey = P256.Signing.PrivateKey()) {
-        self.privateKey = privateKey
-    }
-
-    public func sign(_ message: Data) throws -> Data {
-        try privateKey.signature(for: message).derRepresentation
+enum RelayAuthMessage {
+    /// The exact bytes a client signs in `hello` (`authMessage` in auth.ts):
+    /// `darko-display.relay.v1|auth|<role>|<room>|<nonce exactly as sent>|<ts in decimal ms>`.
+    static func payload(role: RelayRole, room: String, nonce: String, timestampMS: Int64) -> Data {
+        Data("\(RelayRoom.domain)auth|\(role.rawValue)|\(room)|\(nonce)|\(timestampMS)".utf8)
     }
 }

@@ -1,21 +1,17 @@
-// darko-display (MIT). Picture in Picture's frame path (M3 blueprint §2.1). The canvas's composited IOSurface (BGRA,
-// sRGB) is copied into a pool buffer of the feeder's own — the presenter's surfaces (two, or the GPU composite's ring of
-// three) are reused by its later presents — the Mac's cursor is blended in, and the copy goes to the PiP layer's video
-// renderer as a sample buffer shown at once.
+// darko-display (MIT). Picture in Picture's frame path: the canvas's composited IOSurface (BGRA, sRGB) is copied into a
+// pool buffer of the feeder's own (the presenter reuses its surfaces for later presents), the Mac's cursor is blended
+// in, and the copy goes to the PiP layer's video renderer as a sample buffer shown at once.
 //
 // Threads: `push`, `reset` and the conversion state belong to the canvas's engine queue (`controller.queue`), the
 // queue that presents, so a surface is read before any later present writes it: in the queue turn that produced it, or
-// with the GPU composite (Wave 11.5) in the turn its pass's landing takes, ahead of the next present
-// (`PiPQueueBox.landed`). The gate (App Lock, the lease
-// deadline), the cursor and the cadence are behind `lock` and written on main. A push checks the gate before it
-// reads the surface and again, under the lock, as it enqueues; `flushAndRemoveImage()` flushes under the same lock,
-// so a frame copied while App Lock locked can never land after the flush that erased the PiP window. Its `async` form
-// returns only once the renderer has taken the image away (AVKit's restore waits on it).
+// with the GPU composite in the turn its pass's landing takes, ahead of the next present (`PiPQueueBox.landed`). The
+// gate (App Lock, the lease deadline), the cursor and the cadence are behind `lock` and written on main. A push checks
+// the gate before it reads the surface and again, under the lock, as it enqueues; `flushAndRemoveImage()` flushes under
+// the same lock, so a frame copied while App Lock locked can never land after the flush that erased the PiP window. Its
+// `async` form returns only once the renderer has taken the image away (AVKit's restore waits on it).
 //
-// iOS 27 SDK: `AVSampleBufferVideoRenderer`'s own `enqueue`, `flush`, `flush(removingDisplayedImage:…)` and
-// `isReadyForMoreMediaData` are deprecated for Swift (and the layer's `flushAndRemoveImage()` since iOS 18). The
-// renderer is driven through `AVSampleBufferRenderSynchronizer.sampleBufferReceiver(adding:)`: `Receiver.
-// enqueueImmediately(_:)`, `flush()` and `flush(removingDisplayedImage:) async`.
+// iOS 27 SDK: `AVSampleBufferVideoRenderer`'s own `enqueue`, `flush` and `isReadyForMoreMediaData` are deprecated for
+// Swift, so it is driven through `AVSampleBufferRenderSynchronizer.sampleBufferReceiver(adding:)`.
 import Accelerate
 import AVFoundation
 import CoreGraphics
@@ -241,7 +237,7 @@ final class PiPFrameFeeder: @unchecked Sendable {
     // MARK: Engine queue
 
     /// The canvas was reconfigured: the presenter's surfaces and the output size changed.
-    func reset(grid: TileGrid) {
+    func reset() {
         sources.removeAll()
         pool = nil
         poolWidth = 0

@@ -1,7 +1,7 @@
-// darko-display (MIT). The live loop after a saved Mac's key rotated: "MacBook Pro (M5)", saved at m5promax.local and
-// its tailnet name, presented a new key. Forget Saved Key forgot one address's pin and nothing else, so the next
-// Connect from My Hosts seeded the old key back and met the same "new identity" alert, forever.
+// darko-display (MIT). A saved Mac whose key rotated: Forget Saved Key forgets the old one everywhere it was kept, so
+// the next Connect from My Hosts can't seed it back and meet the same "new identity" alert, forever.
 @testable import DarkoDisplay
+import DarkoRelay
 import DarkoSync
 import DuoDerived
 import Foundation
@@ -18,40 +18,11 @@ struct HostKeyRotationTests {
     static let tailnet = HostAddress(kind: .magicDNS, host: "konstantins-macbook-pro-1.taild8f5ba.ts.net")
     static let miniLAN = HostAddress(kind: .lan, host: "konstantins-mac-mini.local")
 
-    /// `SessionModel.testing`, keeping the pin store, vault and defaults it is made with.
-    struct Rig {
-        let model: SessionModel
-        let knownHosts: KnownHosts
-        let vault: MemoryPasswordVault
-        let defaults: UserDefaults
-    }
-
-    static func rig(_ name: String) -> Rig {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("darko-tests-\(name)", isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let suite = "darko.tests.\(name)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        let vault = MemoryPasswordVault()
-        let knownHosts = KnownHosts(url: dir.appendingPathComponent("known_host_keys"))
-        let directory = HostDirectoryModel.makeLocal(url: dir.appendingPathComponent("directory.json"))
-        directory.passwordVault = vault
-        directory.passwordDefaults = defaults
-        let model = SessionModel(directory: directory,
-                                 services: .init(loadsIdentity: false, browsesNearby: false, startsControllers: false,
-                                                 defaults: defaults,
-                                                 knownHostsURL: dir.appendingPathComponent("known_host_keys"),
-                                                 knownHosts: knownHosts, monitorsNetwork: false, vault: vault,
-                                                 livePictureInPicture: false, pipHub: PiPHub()))
-        model.setLocked(false)
-        return Rig(model: model, knownHosts: knownHosts, vault: vault, defaults: defaults)
-    }
-
     @Test("Forget Saved Key forgets every address, leaves My Hosts, dials the new key on first use, then saves it back")
     func forgetSavedKeyEndsTheLoop() throws {
-        let rig = Self.rig("forgetSavedKeyEndsTheLoop")
+        let rig = Fixtures.rig()
         let model = rig.model, knownHosts = rig.knownHosts, directory = model.directory
+        model.setLocked(false)
 
         // My Hosts: the MacBook Pro at two addresses, both pinned to its old key from earlier connections, with
         // its relay and curtain choices and a saved Mac password; and an unrelated Mac mini.
@@ -69,8 +40,11 @@ struct HostKeyRotationTests {
         let saved = try #require(directory.hosts.first { $0.fp == Self.oldFP })
         #expect(saved.addrs == [Self.lan, Self.tailnet])
 
-        // Connect from My Hosts: pinned to the old key at m5promax.local; the Mac presents its new one.
+        // Connect from My Hosts: both addresses are asked for the old key, and the Mac presents its new one. That
+        // address is dialed, pinned to the old key, so the person is told.
         model.connect(to: saved)
+        #expect(model.controller == nil && model.dialPin == Self.oldFP)
+        model.raceFinished(.unanswered(otherKey: Self.lan))
         #expect(model.controller != nil)
         #expect(model.dialPin == Self.oldFP)
         #expect(model.directoryDial != nil)
@@ -118,6 +92,7 @@ struct HostKeyRotationTests {
         // From My Hosts again: pinned to the new key at every address, no "Key changed", no alert.
         model.connect(to: restored)
         #expect(model.pinConflict == nil)
+        model.raceFinished(.direct(Self.lan))
         #expect(model.controller != nil)
         #expect(model.dialPin == Self.newFP)
         #expect(knownHosts.fingerprint(host: Self.tailnet.host, port: Self.tailnet.port) == Self.newFP)
@@ -126,8 +101,8 @@ struct HostKeyRotationTests {
 
     @Test("A Host key entered for the dial gets no Forget, and forgetting leaves My Hosts alone")
     func enteredKeyIsCancelOnly() throws {
-        let rig = Self.rig("enteredKeyIsCancelOnly")
-        let model = rig.model
+        let model = Fixtures.model()
+        model.setLocked(false)
         model.directory.recordConnection(fingerprint: Self.miniFP, name: "Mac mini", address: Self.miniLAN,
                                          prefs: .empty)
         model.host = Self.lan.host

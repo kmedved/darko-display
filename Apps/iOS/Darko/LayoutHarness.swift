@@ -1,4 +1,4 @@
-// darko-display (MIT). The DEBUG posture harness (UI blueprint §14): simctl has no hinge control, so a headless run
+// darko-display (MIT). The DEBUG posture harness: simctl has no hinge control, so a headless run
 // is put in a Duo pose with launch arguments, read by SillPosture's `DuoPosture.HarnessStandIn` (Apache-2.0):
 //
 //   -DarkoLayout 669x951 -DarkoHinge half      the inner display upright, half open: the laptop pose
@@ -20,13 +20,13 @@ enum LayoutHarness {
 }
 
 /// The fake display: `standIn.size` points, centred in the real window, black around it, with the Duo display's safe
-/// area at its four sizes (`insets(streamScreen:)`).
+/// area at its four sizes (`insets`).
 struct LayoutHarnessDisplay<Content: View>: View {
     let standIn: DuoPosture.HarnessStandIn
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let insets = standIn.insets(streamScreen: true)
+        let insets = standIn.insets
         ZStack {
             Color.black.ignoresSafeArea()
             content()

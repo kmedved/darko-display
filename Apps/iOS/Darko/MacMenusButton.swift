@@ -1,4 +1,4 @@
-// darko-display (MIT). The session's Menus button (M3 blueprint §3.3, §4.4): the Mac's menus as a UIKit pull-down
+// darko-display (MIT). The session's Menus button: the Mac's menus as a UIKit pull-down
 // (`showsMenuAsPrimaryAction`), each opening asked of the Mac as it opens (SillMenuUI's `MacMenuElements`, deferred
 // elements). On iPhone it is the only way to the Mac's menus; on iPad it sits beside the menu bar's copy, and is each
 // window's own when several are open.
@@ -71,6 +71,6 @@ struct MacMenusButton: UIViewRepresentable {
         context.coordinator.revision = revision
         let menus = MacMenuElements.topMenus(model, barIdentifiers: false)
         let children = menus.isEmpty ? [MacMenuElements.noteAction(MacMenuState.notConnected)] : menus
-        button.menu = UIMenu(title: model.state.top.app ?? "", children: children)
+        button.menu = UIMenu(title: model.state.app ?? "", children: children)
     }
 }

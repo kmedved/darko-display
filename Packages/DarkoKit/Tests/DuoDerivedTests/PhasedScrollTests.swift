@@ -1,8 +1,8 @@
-// darko-display (MIT). Wave 13B: INPUT kind 8 from the picture's touch and the trackpad deck — the wire layout (Glass
-// Act's `PhasedScroll`, pinned here by value; DarkoDisplayTests checks it against GlassActWire itself), each engine's
-// gesture from its first delta to its glide's end, kind 7 without phases, and the glide's frame-rate independence.
+// darko-display (MIT). INPUT kind 8 from the picture's touch and the trackpad deck: the wire layout (Glass Act's
+// `PhasedScroll`, pinned here by value; DarkoDisplayTests checks it against GlassActWire itself), the gesture from its
+// first delta to its glide's end, kind 7 without phases, and the glide's frame-rate independence.
 import CoreGraphics
-import DarkoCore
+@testable import DarkoCore
 import DuoDerived
 import Foundation
 import Testing
@@ -46,20 +46,109 @@ struct PhasedScrollWireTests {
         #expect(PhasedScroll(dx: 0, dy: 0, phase: .none, momentum: .ended).b
                     == SyntheticRelease.scrollGestureEnd(momentum: true, x: 0, y: 0).b)
     }
+}
 
-    @Test func everyPhaseRoundTrips() {
-        let deltas: [(Int16, Int16)] = [(0, 0), (1, -1), (-32767, 32767), (.min, .max), (123, -4567)]
-        for phase in ScrollPhase.allCases {
-            for momentum in MomentumPhase.allCases {
-                for (dx, dy) in deltas {
-                    let s = PhasedScroll(dx: dx, dy: dy, phase: phase, momentum: momentum)
-                    #expect(PhasedScroll(a: s.a, b: s.b) == s)
-                    #expect(Int32(exactly: s.a) != nil && (0 ... 0xFFFF).contains(s.b))
-                }
-            }
+// MARK: - Both engines
+
+@Suite("Phased scrolls") @MainActor
+struct PhasedScrollGestureTests {
+    enum Engine: CaseIterable { case touch, trackpad }
+
+    /// The engine ready to scroll at (960, 540), nothing sent yet.
+    func make(_ engine: Engine) -> (sender: ScrollSender, sink: RecordingSink) {
+        let sink = RecordingSink()
+        let sender: ScrollSender
+        switch engine {
+        case .touch:
+            let touch = DirectTouchEngine(sink: sink)
+            touch.beginScroll(at: at)
+            sender = touch
+        case .trackpad:
+            sender = TrackpadEngine(sink: sink, now: { 1000 })
         }
-        // Unknown phases (a newer peer's) read as none; the reserved bits are ignored.
-        #expect(PhasedScroll(a: 0, b: 0x00FF_0907) == PhasedScroll(dx: 0, dy: 0, phase: .none, momentum: .none))
+        sink.clear()
+        sender.sendsScrollPhases = true
+        return (sender, sink)
+    }
+
+    let at = (960, 540)
+
+    @Test(arguments: Engine.allCases)
+    func aFlickIsOneGestureThenItsGlide(engine: Engine) {
+        let (sender, sink) = make(engine)
+        sender.scroll(dx: 0.4, dy: 0) // under a point: no empty `began`
+        #expect(sink.events.isEmpty)
+        sender.scroll(dx: 2, dy: -3.5)
+        sender.scroll(dx: 1, dy: 1)
+        sender.endScroll()
+        sender.glide(dx: 5, dy: 0)
+        sender.glide(dx: 3.5, dy: 0)
+        sender.glide(dx: 0.4, dy: 0) // 0.9: nothing whole, no empty `changed`
+        sender.endGlide()
+        #expect(sink.events == [
+            phased(2, -3, .began, at: at), phased(1, 0, .changed, at: at), phased(0, 0, .ended, at: at),
+            phased(5, 0, .none, .began, at: at), phased(3, 0, .none, .changed, at: at),
+            phased(0, 0, .none, .ended, at: at),
+        ])
+        sink.clear()
+        sender.endScroll()
+        sender.endGlide()
+        sender.cancelGlide()
+        #expect(sink.events.isEmpty, "nothing open, nothing sent")
+    }
+
+    @Test(arguments: Engine.allCases)
+    func cancelsAndCutsShort(engine: Engine) {
+        let (sender, sink) = make(engine)
+        sender.scroll(dx: 0, dy: 4)
+        sender.cancelScroll()
+        sender.cancelScroll()
+        sender.glide(dx: 0, dy: 9)
+        sender.cancelGlide()
+        #expect(sink.events == [
+            phased(0, 4, .began, at: at), phased(0, 0, .cancelled, at: at),
+            phased(0, 9, .none, .began, at: at), phased(0, 0, .none, .cancelled, at: at),
+        ])
+        // A finger scrolling while a glide nobody stopped still coasts: the glide is cancelled first.
+        sink.clear()
+        sender.glide(dx: 7, dy: 0)
+        sender.scroll(dx: -2, dy: 0)
+        #expect(sink.events == [phased(7, 0, .none, .began, at: at), phased(0, 0, .none, .cancelled, at: at),
+                                phased(-2, 0, .began, at: at)])
+    }
+
+    @Test(arguments: Engine.allCases)
+    func deltasClampToAnInt16AndCarry(engine: Engine) {
+        let (sender, sink) = make(engine)
+        sender.scroll(dx: 40_000, dy: -40_000.5)
+        sender.scroll(dx: 0, dy: 0)
+        #expect(sink.events == [phased(32767, -32767, .began, at: at), phased(7233, -7233, .changed, at: at)])
+    }
+
+    @Test(arguments: Engine.allCases)
+    func aGestureKeepsTheKindItOpenedIn(engine: Engine) {
+        let (sender, sink) = make(engine)
+        sender.scroll(dx: 1, dy: 0)
+        sender.sendsScrollPhases = false // the session ended mid-gesture
+        sender.scroll(dx: 1, dy: 0)
+        sender.endScroll()
+        sender.scroll(dx: 1, dy: 0)
+        #expect(sink.events == [phased(1, 0, .began, at: at), phased(1, 0, .changed, at: at),
+                                phased(0, 0, .ended, at: at), points(1, 0, at: at)])
+    }
+
+    @Test(arguments: Engine.allCases)
+    func withoutPhasesScrollsAreKind7AndEndsSendNothing(engine: Engine) {
+        let (sender, sink) = make(engine)
+        sender.sendsScrollPhases = false
+        sender.scroll(dx: 2.5, dy: 0)
+        sender.endScroll()
+        sender.glide(dx: 1.5, dy: -1)
+        sender.glide(dx: 0.6, dy: 0)
+        sender.endGlide()
+        sender.cancelGlide()
+        sender.cancelScroll()
+        #expect(sink.events == [points(2, 0, at: at), points(1, -1, at: at), points(1, 0, at: at)])
     }
 }
 
@@ -76,48 +165,11 @@ struct DirectTouchPhasedScrollTests {
         touch.sendsScrollPhases = true
     }
 
-    @Test func aFlickIsOneGestureThenItsGlide() {
+    /// The pointer goes to the scroll's start first, once whatever gesture is open has closed.
+    @Test func aScrollStartsAtItsPoint() {
         touch.beginScroll(at: at)
         #expect(sink.events == [InputEvent(kind: InputKind.move, x: 100, y: 200, a: 0, b: 0)])
-        sink.clear()
-        touch.scroll(dx: 0.4, dy: 0) // under a point: no empty `began`
-        #expect(sink.events.isEmpty)
-        touch.scroll(dx: 2, dy: -3.5)
-        touch.scroll(dx: 1, dy: 1)
-        touch.endScroll()
-        touch.glide(dx: 5, dy: 0)
-        touch.glide(dx: 3.5, dy: 0)
-        touch.glide(dx: 0.4, dy: 0) // 0.9: nothing whole, no empty `changed`
-        touch.endGlide()
-        #expect(sink.events == [
-            phased(2, -3, .began, at: at), phased(1, 0, .changed, at: at), phased(0, 0, .ended, at: at),
-            phased(5, 0, .none, .began, at: at), phased(3, 0, .none, .changed, at: at),
-            phased(0, 0, .none, .ended, at: at),
-        ])
-        sink.clear()
-        touch.endScroll()
-        touch.endGlide()
-        touch.cancelGlide()
-        #expect(sink.events.isEmpty, "nothing open, nothing sent")
-    }
-
-    @Test func cancelsAndCutsShort() {
-        touch.beginScroll(at: at)
-        touch.scroll(dx: 0, dy: 4)
-        touch.cancelScroll()
-        touch.glide(dx: 0, dy: 9)
-        touch.cancelGlide() // a new touch
-        #expect(Array(sink.events.dropFirst()) == [
-            phased(0, 4, .began, at: at), phased(0, 0, .cancelled, at: at),
-            phased(0, 9, .none, .began, at: at), phased(0, 0, .none, .cancelled, at: at),
-        ])
-        // A finger scrolling while a glide nobody stopped still coasts: the glide is cancelled first.
-        sink.clear()
-        touch.glide(dx: 7, dy: 0)
         touch.scroll(dx: -2, dy: 0)
-        #expect(sink.events == [phased(7, 0, .none, .began, at: at), phased(0, 0, .none, .cancelled, at: at),
-                                phased(-2, 0, .began, at: at)])
-        // A new scroll's start closes what is open before the pointer moves.
         sink.clear()
         touch.beginScroll(at: (5, 6))
         #expect(sink.events == [phased(0, 0, .cancelled, at: at),
@@ -140,14 +192,6 @@ struct DirectTouchPhasedScrollTests {
         #expect(sink.events.isEmpty, "once")
     }
 
-    @Test func deltasClampToAnInt16AndCarry() {
-        touch.beginScroll(at: at)
-        sink.clear()
-        touch.scroll(dx: 40_000, dy: -40_000.5)
-        touch.scroll(dx: 0, dy: 0)
-        #expect(sink.events == [phased(32767, -32767, .began, at: at), phased(7233, -7233, .changed, at: at)])
-    }
-
     @Test func aShrunkPictureScrollsInFullSizePoints() {
         touch.setCanvas(width: 960, height: 540, fullWidth: 1920)
         touch.beginScroll(at: at)
@@ -156,32 +200,6 @@ struct DirectTouchPhasedScrollTests {
         touch.glide(dx: 0, dy: -2)
         #expect(sink.events == [phased(3, 0, .began, at: at), phased(0, 0, .ended, at: at),
                                 phased(0, -4, .none, .began, at: at)])
-    }
-
-    @Test func aGestureKeepsTheKindItOpenedIn() {
-        touch.beginScroll(at: at)
-        touch.scroll(dx: 1, dy: 0)
-        touch.sendsScrollPhases = false // the session ended mid-gesture
-        touch.scroll(dx: 1, dy: 0)
-        touch.endScroll()
-        touch.scroll(dx: 1, dy: 0)
-        #expect(Array(sink.events.dropFirst()) == [phased(1, 0, .began, at: at), phased(1, 0, .changed, at: at),
-                                                   phased(0, 0, .ended, at: at), points(1, 0, at: at)])
-    }
-
-    @Test func withoutPhasesScrollsAreKind7AndEndsSendNothing() {
-        touch.sendsScrollPhases = false
-        touch.beginScroll(at: at)
-        sink.clear()
-        touch.scroll(dx: 2.5, dy: 0)
-        touch.endScroll()
-        touch.glide(dx: 1.5, dy: -1)
-        touch.glide(dx: 0.6, dy: 0)
-        touch.endGlide()
-        touch.cancelGlide()
-        touch.cancelScroll()
-        touch.releaseAll()
-        #expect(sink.events == [points(2, 0, at: at), points(1, -1, at: at), points(1, 0, at: at)])
     }
 
     /// The Host's input lease (DarkoCore) reads the engine's gesture as closed after each end and after `releaseAll`:
@@ -234,21 +252,6 @@ struct TrackpadPhasedScrollTests {
         pad.sendsScrollPhases = true
     }
 
-    @Test func twoFingersThenTheirGlide() {
-        pad.scroll(dx: 1.5, dy: -2.7)
-        pad.scroll(dx: 0.6, dy: 0)
-        pad.scroll(dx: 0.2, dy: 0.2) // remainders 0.3, -0.5: nothing whole, nothing sent
-        pad.endScroll()
-        pad.glide(dx: 4, dy: 0)
-        pad.glide(dx: 2, dy: 0)
-        pad.endGlide()
-        #expect(sink.events == [
-            phased(1, -2, .began, at: at), phased(1, 0, .changed, at: at), phased(0, 0, .ended, at: at),
-            phased(4, 0, .none, .began, at: at), phased(2, 0, .none, .changed, at: at),
-            phased(0, 0, .none, .ended, at: at),
-        ])
-    }
-
     @Test func theScrollButtonsOneFingerScrollEndsWithIt() {
         var released = 0
         pad.onScrollReleased = { released += 1 }
@@ -290,32 +293,13 @@ struct TrackpadPhasedScrollTests {
         pad.releaseAll()
         #expect(sink.events == [phased(0, 3, .none, .began, at: at), phased(0, 0, .none, .cancelled, at: at)])
     }
-
-    @Test func cancelledTouchesCancelTheGesture() {
-        pad.scroll(dx: -5, dy: 0)
-        pad.cancelScroll()
-        pad.cancelScroll()
-        #expect(sink.events == [phased(-5, 0, .began, at: at), phased(0, 0, .cancelled, at: at)])
-    }
-
-    @Test func withoutPhasesGlidesAreKind7AndEndsSendNothing() {
-        pad.sendsScrollPhases = false
-        pad.scroll(dx: 1.5, dy: 0)
-        pad.endScroll()
-        pad.glide(dx: 2.5, dy: 0)
-        pad.endGlide()
-        pad.cancelGlide()
-        pad.releaseAll()
-        #expect(sink.events == [points(1, 0, at: at), points(2, 0, at: at)])
-    }
 }
 
 // MARK: - The glide
 
 @Suite("ScrollGlide")
 struct ScrollGlideTests {
-    /// 0.5 s at 60 Hz and at 120 Hz (ProMotion): the same velocity left, and nearly the same distance. The old 0.93 a
-    /// tick kept 0.93^60 ≈ 1 % at 120 Hz, against 0.93^30 ≈ 11 % at 60 Hz.
+    /// 0.5 s at 60 Hz and at 120 Hz (ProMotion): the same velocity left, and nearly the same distance.
     @Test func decayIsTheSameAtAnyDisplayRate() {
         func run(hz: Double) -> (velocity: CGPoint, distance: CGFloat) {
             var v = CGPoint(x: 0, y: 1000)

@@ -1,6 +1,6 @@
 // Adapted from Duo Desktop app/DuoDesktop/AutoUnlock.swift (`AutoUnlockFailures`: stop after misses in a row) at
 // 8249be0. MIT, Copyright (c) 2026 Ben Thompson.
-// darko-display changes (extras blueprint §2.3): moved to the Host side and made independent of any one Viewer, so a
+// darko-display changes: moved to the Host side and made independent of any one Viewer, so a
 // stale saved password can't lock the Mac's account (macOS and MDM lock accounts out after 5–10 wrong passwords):
 // - per Viewer key, in memory: one typed attempt per lock epoch, and a 15-minute cooldown after a wrong password;
 // - global, persisted (`darko.unlock.consecutiveWrong`): after 2 wrong passwords in a row from any keys, everything is

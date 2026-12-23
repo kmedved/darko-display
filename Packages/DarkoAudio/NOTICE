@@ -5,7 +5,7 @@ Portions derived from Sill (https://github.com/Saffsanity/sill @16a7d44), Copyri
 
 This package is licensed under the Apache License, Version 2.0 (see LICENSE).
 Every source file derived from Sill names the Sill file it came from, carries
-Sill's copyright notice, and lists the changes made to it (Apache-2.0 §4(b)).
+Sill's copyright notice, and says that it was modified (Apache-2.0 §4(b)).
 
 Picture in Picture (darko-display M3) adds, from Sill's iOS client:
 

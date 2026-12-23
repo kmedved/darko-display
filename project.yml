@@ -1,4 +1,4 @@
-# darko-display's Xcode project (UI blueprint §3). Generate it with `just gen` (`xcodegen generate`, XcodeGen 2.49+):
+# darko-display's Xcode project. Generate it with `just gen` (`xcodegen generate`, XcodeGen 2.49+):
 # DarkoDisplay.xcodeproj is git-ignored and never edited by hand. `just gen` first builds
 # Packages/DarkoRelay/Binaries/DarkoICE.xcframework (`just ice`): SwiftPM validates binary targets when it resolves
 # packages, before any build phase, so a bare `xcodegen generate` on a fresh clone leaves DarkoRelay unresolvable.
@@ -44,11 +44,11 @@ packages:
     path: Packages/DarkoAudio
   DarkoEngine:
     path: Packages/DarkoEngine
-  # The zero-VPN internet path (M2 Option B): signaling, ICE under Glass Act's QUIC, the path race. Its binary
+  # The zero-VPN internet path: signaling, ICE under Glass Act's QUIC, the path race. Its binary
   # target DarkoICE.xcframework (Go/DarkoICE, git-ignored) comes from `just ice` / scripts/build-ice.sh.
   DarkoRelay:
     path: Packages/DarkoRelay
-  # Nearby links under Glass Act's QUIC (M3): USB (iPhone / iPad NCM) and Direct Wireless (AWDL). Network.framework
+  # Nearby links under Glass Act's QUIC: USB (iPhone / iPad NCM) and Direct Wireless (AWDL). Network.framework
   # and CryptoKit only; DarkoRelay's path race depends on it too.
   DarkoDirect:
     path: Packages/DarkoDirect
@@ -78,6 +78,7 @@ targets:
     type: application
     platform: macOS
     deploymentTarget: "14.4"
+    scheme: {}
     # INFOPLIST_FILE (Config/InfoPlists/DarkoHost-Info.plist, with GlassActAppFolder) comes from the xcconfig.
     configFiles:
       Debug: Config/DarkoHost.xcconfig
@@ -90,9 +91,9 @@ targets:
       - path: vendor/glassact/Apps/Shared
         excludes:
           - "*.entitlements"                # Config/Entitlements has ours
-          - Acknowledgements.txt            # merged with ours by scripts/xcode/bundle-notices.sh (G15)
+          - Acknowledgements.txt            # merged with ours by scripts/xcode/bundle-notices.sh
       - path: Apps/MacHost
-      # The fleet command line's Mac parts, in both Mac apps (DEC-05 / DEC-06).
+      # What both Mac apps share: the fleet command line's parts, the menu items.
       - path: Apps/MacShared
     dependencies:
       - package: glassact
@@ -113,14 +114,14 @@ targets:
       # Per-window Aa (Apache-2.0, Darko Host only; the GlassAct glue stays in Apps/MacHost).
       - package: SillDerived
         product: SillWindowResize
-      # The Mac's menu bar for the Viewer (lazy Accessibility mirror) and the Privacy Curtain (Apache-2.0, M3).
+      # The Mac's menu bar for the Viewer (lazy Accessibility mirror) and the Privacy Curtain (Apache-2.0).
       - package: SillDerived
         product: SillMenuMirror
       - package: SillDerived
         product: SillPrivacyCurtain
       - package: DarkoRelay
         product: DarkoRelay
-      # Direct Wireless: the `_darko-p2p._udp` listener, advertised only while idle (M3).
+      # Direct Wireless: the `_darko-p2p._udp` listener, advertised only while idle.
       - package: DarkoDirect
         product: DarkoDirect
     preBuildScripts:
@@ -140,6 +141,7 @@ targets:
     type: application
     platform: macOS
     deploymentTarget: "15.5"
+    scheme: {}
     configFiles:
       Debug: Config/DarkoViewer.xcconfig
       Release: Config/DarkoViewer.xcconfig
@@ -174,7 +176,7 @@ targets:
         product: DarkoViewerEngine
       - package: DarkoRelay
         product: DarkoRelay
-      # Direct Wireless to a saved Mac (M3 phase C; a Mac-to-Mac cable is already LAN, so no USB step).
+      # Direct Wireless to a saved Mac (a Mac-to-Mac cable is already LAN, so no USB step).
       - package: DarkoDirect
         product: DarkoDirect
     preBuildScripts:
@@ -193,6 +195,8 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "27.0"
+    scheme:
+      testTargets: [DarkoDisplayTests]
     # INFOPLIST_FILE = Apps/iOS/Info.plist comes from the xcconfig; XcodeGen never puts an Info.plist in a build
     # phase, so it isn't copied as a resource too.
     configFiles:
@@ -200,7 +204,7 @@ targets:
       Release: Config/DarkoDisplay.xcconfig
     sources:
       - path: Apps/iOS
-      # Two leaf files of upstream's iPad app (UI blueprint §3.4); the rest of Apps/iPad is replaced by Apps/iOS.
+      # Two leaf files of upstream's iPad app; the rest of Apps/iPad is replaced by Apps/iOS.
       - path: vendor/glassact/Apps/iPad/KeyboardProxy.swift
       - path: vendor/glassact/Apps/iPad/IPadPasteboard.swift
     dependencies:
@@ -218,7 +222,7 @@ targets:
         product: SillTextScale
       - package: SillDerived
         product: SillTextScaleUI
-      # The Mac's menus: the iPad's menu bar and the Menus button (Apache-2.0, M3).
+      # The Mac's menus: the iPad's menu bar and the Menus button (Apache-2.0).
       - package: SillDerived
         product: SillMenuUI
       - package: DarkoEngine
@@ -228,12 +232,12 @@ targets:
         product: DarkoAudioPlayout
       - package: DarkoRelay
         product: DarkoRelay
-      # USB and Direct Wireless: the nearby links' browse, transport and upgrade policy (M3).
+      # USB and Direct Wireless: the nearby links' browse, transport and upgrade policy.
       - package: DarkoDirect
         product: DarkoDirect
     preBuildScripts:
       - name: Rust AV1 library
-        # iphoneos / iphonesimulator → vendor/glassact/.build/rust/$(PLATFORM_NAME) (LIBRARY_SEARCH_PATHS, G8).
+        # iphoneos / iphonesimulator → vendor/glassact/.build/rust/$(PLATFORM_NAME) (LIBRARY_SEARCH_PATHS).
         script: exec "${SRCROOT}/vendor/glassact/scripts/build-rust" --xcode
         basedOnDependencyAnalysis: false
         showEnvVars: false
@@ -243,7 +247,7 @@ targets:
         basedOnDependencyAnalysis: false
         showEnvVars: false
 
-  # Tier 1 (UI blueprint §14): app-hosted unit tests, `scripts/test-ios.sh` on three simulators. No package products
+  # App-hosted unit tests, `scripts/test-ios.sh` on three simulators. No package products
   # here: the bundle loads into DarkoDisplay.app (BUNDLE_LOADER), whose modules (DarkoDirect, SillMenuUI, …) it
   # imports; linking a static product again would put a second copy of its types in the bundle.
   DarkoDisplayTests:
@@ -261,15 +265,17 @@ targets:
         BUNDLE_LOADER: $(TEST_HOST)
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_ENTITLEMENTS: ""
-        # The app's modules import GlassAct's, which autolink the Rust library (G8).
+        # The app's modules import GlassAct's, which autolink the Rust library.
         LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/glassact/.build/rust/$(PLATFORM_NAME)"]
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
-  # Tier 2: launch smoke tests (`just test-ios-ui`).
+  # Launch smoke tests (`just test-ios-ui`).
   DarkoDisplayUITests:
     type: bundle.ui-testing
     platform: iOS
     deploymentTarget: "27.0"
+    scheme:
+      testTargets: [DarkoDisplayUITests]
     sources:
       - path: Tests/DarkoDisplayUITests
     dependencies:
@@ -280,66 +286,3 @@ targets:
         TEST_TARGET_NAME: DarkoDisplay
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_ENTITLEMENTS: ""
-
-schemes:
-  DarkoHost:
-    build:
-      targets:
-        DarkoHost: all
-    run:
-      config: Debug
-    profile:
-      config: Release
-    analyze:
-      config: Debug
-    archive:
-      config: Release
-
-  DarkoViewer:
-    build:
-      targets:
-        DarkoViewer: all
-    run:
-      config: Debug
-    profile:
-      config: Release
-    analyze:
-      config: Debug
-    archive:
-      config: Release
-
-  DarkoDisplay:
-    build:
-      targets:
-        DarkoDisplay: all
-        DarkoDisplayTests: [test]
-    run:
-      config: Debug
-    test:
-      config: Debug
-      targets:
-        - DarkoDisplayTests
-    profile:
-      config: Release
-    analyze:
-      config: Debug
-    archive:
-      config: Release
-
-  DarkoDisplayUITests:
-    build:
-      targets:
-        DarkoDisplay: all
-        DarkoDisplayUITests: [test]
-    run:
-      config: Debug
-    test:
-      config: Debug
-      targets:
-        - DarkoDisplayUITests
-    profile:
-      config: Release
-    analyze:
-      config: Debug
-    archive:
-      config: Release

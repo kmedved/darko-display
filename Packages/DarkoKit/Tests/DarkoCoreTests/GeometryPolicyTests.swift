@@ -1,5 +1,5 @@
 import CoreGraphics
-import DarkoCore
+@testable import DarkoCore
 import Foundation
 import Testing
 
@@ -167,9 +167,6 @@ struct GeometryPolicyTests {
         #expect(AaScale.snapped(0.8) == 0.75)
         #expect(AaScale.snapped(9) == 1.5)
         #expect(AaScale.snapped(-1) == 1.0)
-        #expect(AaScale.step(from: 1.0, by: 1) == 1.25)
-        #expect(AaScale.step(from: 1.5, by: 1) == 1.5)
-        #expect(AaScale.step(from: 0.5, by: -1) == 0.5)
         #expect(AaScale.defaultValue(for: .pad) == 1.0)
         #expect(AaScale.defaultValue(for: .duoBook(fold: .zero)) == 0.75)
     }

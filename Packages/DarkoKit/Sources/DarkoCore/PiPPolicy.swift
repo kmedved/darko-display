@@ -1,4 +1,4 @@
-// Picture in Picture's rules (M3 blueprint §2.1–§2.2): when a session window's picture is offered to iOS for Picture
+// Picture in Picture's rules: when a session window's picture is offered to iOS for Picture
 // in Picture, how many frames go there, what counts as watched or heard meanwhile, what ends it, and how App Lock
 // bounds it. darko-display's own (MIT): the rules follow Sill's (issues #291 and #379), no Sill code is copied. Pure:
 // no AVKit, UIKit or clock; times are seconds on one monotonic clock the caller passes in (e.g. systemUptime).
@@ -53,10 +53,6 @@ public enum PiPPolicy {
         public var qualifies: Bool {
             switchOn && supported && connected && streaming && pictureCame && !covered && appLockOK
         }
-
-        /// iOS may take this window's picture as the person leaves Darko
-        /// (`canStartPictureInPictureAutomaticallyFromInline`). Darko never starts it itself.
-        public func offered(chosen: Bool) -> Bool { chosen && qualifies }
     }
 
     /// One session window, for the choice among several.
@@ -133,11 +129,6 @@ public enum PiPPolicy {
 
     /// Paused: the picture frozen and silent, the connection kept.
     public static func frozen(_ pip: State) -> Bool { pip.active && pip.paused }
-
-    /// The Mac's sound is heard: the app and this window's scene in the foreground, or Picture in Picture playing.
-    public static func soundHeard(appForeground: Bool, sceneForeground: Bool, pip: State) -> Bool {
-        (appForeground && sceneForeground) || (pip.active && !pip.paused)
-    }
 
     /// The picture shows only in Picture in Picture (the person is in another app). Then no viewport goes to the Mac
     /// (iOS's snapshot layouts must not resize its capture) and the Mac's copies aren't written to the clipboard.
@@ -236,15 +227,9 @@ public enum PiPPolicy {
             /// Stop Picture in Picture (`stopPictureInPicture()`), for this reason; AVKit's didStop follows.
             public var stop: Ending?
             /// Tell AVKit the playback state changed (`invalidatePlaybackState()`).
-            public var invalidate: Bool
+            public var invalidate = false
             /// Call `tick` at this time (a pause's end or the lease's, whichever is first); one already past means now.
             public var lookAt: TimeInterval?
-
-            public init(stop: Ending? = nil, invalidate: Bool = false, lookAt: TimeInterval? = nil) {
-                self.stop = stop
-                self.invalidate = invalidate
-                self.lookAt = lookAt
-            }
 
             public static let none = Effects()
         }

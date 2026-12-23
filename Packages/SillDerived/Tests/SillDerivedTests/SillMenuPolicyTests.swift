@@ -1,53 +1,46 @@
-// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/menus/main.swift at 16a7d44 (its MenuCache, PressDecision, SubmenuRecord, RequestRate and RequestDeadline checks). Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display: Swift Testing; the refusals' wire outcomes and statuses, the Accessibility timeouts' split and the .locked refusal are checked too.
+// Derived from Sill (github.com/Saffsanity/sill) Tests/checks/menus/main.swift (its MenuCache, PressDecision, SubmenuRecord, RequestRate and RequestDeadline checks) at 16a7d44. Copyright 2026 Noah Saffer. Licensed under the Apache License 2.0. Modified by darko-display.
 // SPDX-License-Identifier: Apache-2.0
 //
 // The mirror's pure rules: the cache, the press's order, the tree's record, the rate and the deadline.
 
+import DarkoCore
 import SillMenuMirror
 import Testing
 
+private func path(_ indexes: UInt16...) -> MenuPath { MenuPath(indexes)! }
+
 @Suite("Menus: MenuPolicy")
 struct SillMenuPolicyTests {
-    let items = [MirroredMenuItem(index: 0, title: "New")]
+    let items = [DarkoMenuBarItem(index: 0, title: "New")]
 
     func entry(_ title: String = "File", at: Double, frontmost: Bool) -> MenuCache.Entry {
         MenuCache.Entry(title: title, items: items, more: 0, at: at, appWasFrontmost: frontmost)
     }
 
-    @Test("Limits: per-element timeouts, never one for the whole process")
-    func limits() {
-        #expect(MenuLimits.attributeTimeout == 0.25)
-        #expect(MenuLimits.openTimeout == 1.0)
-        #expect(MenuLimits.readBudget == 1.5)
-        #expect(MenuLimits.maxDepth == 8)
-        #expect(MenuLimits.maxMenus == 32)
-        #expect(MenuLimits.maxItems == 500)
-    }
-
     @Test("Cache: fresh under a second, under its own title, frontmost reads answer either way")
     func cacheFresh() {
         var cache = MenuCache()
-        cache.store("2", entry(at: 10, frontmost: true))
-        #expect(cache.fresh("2", title: "File", now: 10.5, frontmostNow: true) != nil)
-        #expect(cache.fresh("2", title: "File", now: 10.5, frontmostNow: false) != nil)
-        #expect(cache.fresh("2", title: "File", now: 11.0, frontmostNow: true) == nil)      // a second old
-        #expect(cache.fresh("2", title: "Edit", now: 10.5, frontmostNow: true) == nil)      // another title
-        #expect(cache.fresh("3", title: "File", now: 10.5, frontmostNow: true) == nil)
+        cache.store(path(2), entry(at: 10, frontmost: true))
+        #expect(cache.fresh(path(2), title: "File", now: 10.5, frontmostNow: true) != nil)
+        #expect(cache.fresh(path(2), title: "File", now: 10.5, frontmostNow: false) != nil)
+        #expect(cache.fresh(path(2), title: "File", now: 11.0, frontmostNow: true) == nil)      // a second old
+        #expect(cache.fresh(path(2), title: "Edit", now: 10.5, frontmostNow: true) == nil)      // another title
+        #expect(cache.fresh(path(3), title: "File", now: 10.5, frontmostNow: true) == nil)
         cache.clear()
-        #expect(cache.isEmpty)
+        #expect(cache.fresh(path(2), title: "File", now: 10.5, frontmostNow: true) == nil)
     }
 
     @Test("Cache: a read made in the background answers only a background ask; the frontmost one waits it out")
     func cacheBackground() {
         var cache = MenuCache()
-        cache.store("2", entry(at: 10, frontmost: false))
-        #expect(cache.fresh("2", title: "File", now: 10.2, frontmostNow: false) != nil)
-        #expect(cache.fresh("2", title: "File", now: 10.2, frontmostNow: true) == nil)
-        #expect(abs(cache.wait("2", now: 10.2) - 0.85) < 1e-9)
-        #expect(cache.wait("2", now: 11.1) == 0)
-        cache.store("4", entry(at: 10, frontmost: true))
-        #expect(cache.wait("4", now: 10.2) == 0)
-        #expect(cache.wait("9", now: 10.2) == 0)
+        cache.store(path(2), entry(at: 10, frontmost: false))
+        #expect(cache.fresh(path(2), title: "File", now: 10.2, frontmostNow: false) != nil)
+        #expect(cache.fresh(path(2), title: "File", now: 10.2, frontmostNow: true) == nil)
+        #expect(abs(cache.wait(path(2), now: 10.2) - 0.85) < 1e-9)
+        #expect(cache.wait(path(2), now: 11.1) == 0)
+        cache.store(path(4), entry(at: 10, frontmost: true))
+        #expect(cache.wait(path(4), now: 10.2) == 0)
+        #expect(cache.wait(path(9), now: 10.2) == 0)
     }
 
     @Test("ShownTitle: empty or missing never matches")
@@ -60,46 +53,51 @@ struct SillMenuPolicyTests {
 
     @Test("PressDecision: the title first, then a leaf, then enabled")
     func pressOrder() {
+        func refusal(_ now: String?, shown: String, enabled: Bool?, hasChildren: Bool = false) -> MenuRefusal? {
+            PressDecision.refusal(current: now, shown: shown, enabled: enabled, hasChildren: hasChildren)
+        }
         // 1. Title: a retitled, disabled submenu reads as changed.
-        #expect(PressDecision.decide(elementValid: true, current: "Undo Paste", shown: "Undo Typing", enabled: false, hasChildren: true) == .refuse(.changed))
-        #expect(PressDecision.decide(elementValid: true, current: nil, shown: "Save", enabled: true, hasChildren: false) == .refuse(.changed))
-        #expect(PressDecision.decide(elementValid: true, current: "", shown: "", enabled: true, hasChildren: false) == .refuse(.changed))
+        #expect(refusal("Undo Paste", shown: "Undo Typing", enabled: false, hasChildren: true) == .changed)
+        #expect(refusal(nil, shown: "Save", enabled: true) == .changed)
+        #expect(refusal("", shown: "", enabled: true) == .changed)
         // 2. A leaf only, before enabled.
-        #expect(PressDecision.decide(elementValid: true, current: "Open Recent", shown: "Open Recent", enabled: false, hasChildren: true) == .refuse(.changed))
+        #expect(refusal("Open Recent", shown: "Open Recent", enabled: false, hasChildren: true) == .changed)
         // 3. Enabled.
-        #expect(PressDecision.decide(elementValid: true, current: "Save", shown: "Save", enabled: false, hasChildren: false) == .refuse(.disabled))
-        // Pressed: the kept element, or the one found again by its path. A missing AXEnabled presses.
-        #expect(PressDecision.decide(elementValid: true, current: "Save", shown: "Save", enabled: true, hasChildren: false) == .press)
-        #expect(PressDecision.decide(elementValid: false, current: "Save", shown: "Save", enabled: nil, hasChildren: false) == .pressFound)
+        #expect(refusal("Save", shown: "Save", enabled: false) == .disabled)
+        // Pressed. A missing AXEnabled presses.
+        #expect(refusal("Save", shown: "Save", enabled: true) == nil)
+        #expect(refusal("Save", shown: "Save", enabled: nil) == nil)
     }
+
+    func submenu(_ index: UInt16, _ title: String) -> DarkoMenuBarItem { DarkoMenuBarItem(index: index, flags: .submenu, title: title) }
 
     @Test("SubmenuRecord: a submenu moved or retitled within a version is a tree change")
     func submenuRecord() {
         var record = SubmenuRecord()
-        #expect(record.read(menu: "4", found: [(2, "Open Recent", true), (3, "Save", false)], examined: 10) == true)
-        #expect(record.title(of: "4.2") == "Open Recent")
-        #expect(record.title(of: "4.3") == nil)                 // leaves are not recorded
-        #expect(record.title(of: "4") == nil)                   // the bar's menus are the top level's
+        #expect(record.read(menu: path(4), items: [submenu(2, "Open Recent"), DarkoMenuBarItem(index: 3, title: "Save")], examined: 10) == true)
+        #expect(record.title(of: path(4, 2)) == "Open Recent")
+        #expect(record.title(of: path(4, 3)) == nil)            // leaves are not recorded
+        #expect(record.title(of: path(4)) == nil)               // the bar's menus are the top level's
         #expect(record.count == 1)
         // The same again: fine.
-        #expect(record.read(menu: "4", found: [(2, "Open Recent", true)], examined: 10) == true)
+        #expect(record.read(menu: path(4), items: [submenu(2, "Open Recent")], examined: 10) == true)
         // An item added above it: "Open Recent" moved to 3, another title at 2.
-        #expect(record.read(menu: "4", found: [(2, "New Tab", false), (3, "Open Recent", true)], examined: 10) == false)
-        #expect(record.title(of: "4.3") == nil)                 // nothing recorded on a change
+        #expect(record.read(menu: path(4), items: [DarkoMenuBarItem(index: 2, title: "New Tab"), submenu(3, "Open Recent")], examined: 10) == false)
+        #expect(record.title(of: path(4, 3)) == nil)            // nothing recorded on a change
         // A read that stops before the recorded place says nothing about it.
-        #expect(record.read(menu: "4", found: [(0, "Share", true)], examined: 2) == true)
+        #expect(record.read(menu: path(4), items: [submenu(0, "Share")], examined: 2) == true)
         #expect(record.count == 2)
         record.clear()
-        #expect(record.count == 0 && record.title(of: "4.2") == nil)
+        #expect(record.count == 0 && record.title(of: path(4, 2)) == nil)
     }
 
     @Test("SubmenuRecord: past its limit the version moves")
     func submenuLimit() {
         var record = SubmenuRecord()
-        let many = (0..<SubmenuRecord.limit).map { (index: $0, title: "M\($0)", submenu: true) }
-        #expect(record.read(menu: "1", found: many, examined: many.count) == true)
+        let many = (0..<SubmenuRecord.limit).map { submenu(UInt16($0), "M\($0)") }
+        #expect(record.read(menu: path(1), items: many, examined: many.count) == true)
         #expect(record.count == SubmenuRecord.limit)
-        #expect(record.read(menu: "2", found: [(0, "One more", true)], examined: 1) == false)
+        #expect(record.read(menu: path(2), items: [submenu(0, "One more")], examined: 1) == false)
     }
 
     @Test("RequestRate: 20 fetches and 4 presses a second; refusals don't count; one ignored line a second")
@@ -117,15 +115,10 @@ struct SillMenuPolicyTests {
         #expect(rate.ignoredLineDue(now: 2.0) == true)
     }
 
-    @Test("RequestDeadline: 4 s, or four worst round trips; less one round trip and the margin")
+    @Test("RequestDeadline: the Viewer's 4 s less a margin")
     func deadline() {
-        #expect(RequestDeadline.wait(rttMs: nil) == 4)
-        #expect(RequestDeadline.wait(rttMs: -5) == 4)
-        #expect(RequestDeadline.wait(rttMs: 2000) == 8)
-        #expect(abs(RequestDeadline.answerBy(rttMs: nil) - 3.9) < 1e-9)
-        #expect(abs(RequestDeadline.answerBy(rttMs: 200) - 3.7) < 1e-9)
-        #expect(!RequestDeadline.expired(waited: 3.6, rttMs: 200))
-        #expect(RequestDeadline.expired(waited: 3.7, rttMs: 200))
+        #expect(!RequestDeadline.expired(waited: 3.8))
+        #expect(RequestDeadline.expired(waited: 3.9))
     }
 
     @Test("Refusals: notes, wire outcomes and statuses")
