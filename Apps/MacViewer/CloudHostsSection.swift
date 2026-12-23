@@ -292,8 +292,10 @@ final class HostDirectoryModel: SavedMacs {
     private(set) var connectProblem: String?
     /// The last dial made from here, and what its redials may try. Any other dial's stay on its own endpoint.
     @ObservationIgnored private var dialed: (address: HostAddress, fingerprint: String, authority: DialAuthority)?
-    /// A redial's race found a path and holds it.
-    @ObservationIgnored var onRedialPathHeld: (() -> Void)?
+    /// A redial's race found the Mac another way than the dial still under way.
+    @ObservationIgnored var onRedialPathFound: (() -> Void)?
+    /// The Mac's user is still deciding whether to allow this one.
+    var isAwaitingApproval: Bool { app?.isAwaitingApproval == true }
 
     /// Connect (the row's button, a double-click): races the Mac's saved addresses and its LAN sightings, Direct
     /// Wireless when the Mac was reached over it before or the user chose Search Nearby, and the Zero-VPN relay when it
@@ -383,7 +385,7 @@ final class HostDirectoryModel: SavedMacs {
             }
             guard request.finish() else { return true }
             log("only", address)
-            connect(record, via: address, authority: .addresses)
+            connect(record, via: address, authority: match.authority)
             return true
         }
         startRace(plan.race, fingerprint: match.pin, awaiting: match.awaited(at: typedIndex)) { model, winner in
@@ -395,7 +397,7 @@ final class HostDirectoryModel: SavedMacs {
             case .pinned(let address):
                 guard request.finish() else { return }
                 log(otherKey ? "typed-other-key-pinned" : outcome == .unanswered ? "unanswered" : "direct", address)
-                model.connect(record, via: address, authority: .addresses)
+                model.connect(record, via: address, authority: match.authority)
             case .asTyped:
                 guard request.dialAsTyped() else { return }
                 log(otherKey ? "typed-other-key" : "typed", match.typed)
@@ -405,12 +407,13 @@ final class HostDirectoryModel: SavedMacs {
     }
 
     /// A session or dial pinned to a saved Mac's key was lost, and the Viewer is about to redial `target`. That
-    /// address may be out of reach now (this Mac changed networks), so the Mac's paths are raced again meanwhile and
-    /// the winner is held for the redial. Only ways the person's Connect allowed (`DialAuthority`), and none while the
-    /// Mac's user decides whether to allow this one. `warmRelay`: the relay kept beside a failed link.
+    /// address may be out of reach now (this Mac changed networks), so the Mac's paths are raced again meanwhile: the
+    /// dial moves to the address that wins, and a relay or a link is held for the redial. Only ways the person's Connect
+    /// allowed (`DialAuthority`), and none while the Mac's user decides whether to allow this one. `warmRelay`: the relay
+    /// kept beside a failed link.
     func raceForRedial(of target: ViewerDialTarget, warmRelay: ICESession?) {
         let targetAddress = HostAddress(kind: .lan, host: target.host, port: target.port)
-        guard raceTask == nil, !pathDial.isHolding, let app, !app.isAwaitingApproval,
+        guard raceTask == nil, !pathDial.isHolding, let app, !isAwaitingApproval,
               let dialed, dialed.address.pinKey == targetAddress.pinKey, dialed.authority != .endpoint,
               let record = record(fingerprint: target.fingerprint), record.fp == dialed.fingerprint else {
             warmRelay?.close()
@@ -419,7 +422,8 @@ final class HostDirectoryModel: SavedMacs {
         let networks = OnLinkNetworks.current()
         let plan = ConnectPlan(saved: record.addrs, lastWorking: workingAddresses[record.fp],
                                networks: networks, sightings: lanSightings(for: record, networks: networks))
-        let addresses = dialed.authority.redialed(plan?.race ?? [], of: targetAddress).filter { address in
+        let addresses = (plan?.race ?? []).filter { address in
+            guard dialed.authority.allows(address) else { return false }
             // An address pinned here to another key waits for a Connect, where "Key Changed" is confirmed first.
             let local = app.knownHosts.fingerprint(host: address.host, port: address.port)
             if case .keyChanged = HostDirectoryRules.checkPin(localFingerprint: local,
@@ -434,13 +438,19 @@ final class HostDirectoryModel: SavedMacs {
         }
         startRace(addresses, fingerprint: record.fp, relay: relay, findNearby: findNearby, warmRelay: warmRelay,
                   dialedAfter: .seconds(ReconnectPolicy.delaySeconds)) { model, winner in
+            // Asked of the Mac's user meanwhile: only the address that asked them answers.
+            guard !model.isAwaitingApproval, model.dialed?.address == dialed.address else { return winner.discard() }
             switch winner {
-            case .direct(let address) where isTarget(address): return // the redial gets there by itself
-            case .unanswered: return
-            default: break
+            case .direct(let address):
+                guard !isTarget(address), // the redial gets there by itself
+                      app.moveDial(host: address.host, port: address.port) else { return }
+                model.dialed?.address = address
+            case .relay, .link:
+                model.pathDial.hold(winner, fingerprint: record.fp, host: target.host, port: target.port)
+            case .unanswered:
+                return
             }
-            model.pathDial.hold(winner, fingerprint: record.fp, host: target.host, port: target.port)
-            model.onRedialPathHeld?()
+            model.onRedialPathFound?()
         }
     }
 
@@ -492,12 +502,16 @@ final class HostDirectoryModel: SavedMacs {
     /// or Cancel before the Viewer checks what was typed (`connectsSuperseded`), a session that reached its Host, and
     /// one that ended for good.
     func cancelProbe() {
+        cancelRace()
+        pathDial.discardPending()
+        connectProblem = nil
+    }
+
+    func cancelRace() {
         raceTask?.cancel()
         raceTask = nil
         raceGeneration += 1
-        pathDial.discardPending()
         probingRecord = nil
-        connectProblem = nil
     }
 
     /// "Connect over Direct Wireless": the Mac is listed nearby now (its tag verified against its key), so the link

@@ -231,6 +231,9 @@ final class SessionModel {
     /// The link this dial runs over and the relay that had already connected beside it, until the link's session is
     /// ready (then the relay's `bye`) or fails (then the link is refused, and the relay joins the next race).
     @ObservationIgnored private var pendingLink: (candidate: LinkCandidate, standby: ICESession?)?
+    /// The nearby link whose Mac is asking its user to allow this device, and the dial it is for: its redials go back
+    /// over it while they decide.
+    @ObservationIgnored private var approvalLink: (candidate: LinkCandidate, host: String, pin: String)?
     /// A nearby Mac chosen on a link (listed on a cable, or a Direct Wireless row): `connect()` dials it over that
     /// link while it is listed and not refused.
     @ObservationIgnored private var linkDial: LinkDial?
@@ -1180,9 +1183,13 @@ final class SessionModel {
         start(at: address)
     }
 
-    /// The link this dial runs over at once: a saved Mac's USB cable, or the nearby Mac or Direct Wireless row chosen.
+    /// The link this dial runs over at once: the one whose Mac is asking its user, a saved Mac's USB cable, or the nearby
+    /// Mac or Direct Wireless row chosen.
     /// Nil once it is no longer listed, or refused.
     private func linkCandidate() -> LinkCandidate? {
+        if phase.approvalCode != nil, let link = approvalLink, link.host == dialHost, link.pin == dialPin {
+            return link.candidate
+        }
         guard let links = directLinks else { return nil }
         guard let dial = linkDial else {
             return dialRecord.flatMap { links.usbCandidate(for: $0, nearbyName: nil) }
@@ -1898,6 +1905,7 @@ final class SessionModel {
         let wasInSession = phase == .inSession
         let failedLink = pendingLink
         pendingLink = nil
+        approvalLink = nil
         let awaitingApproval = !wrongKeyOnLink && failed.lastFailureAwaitsApproval && !wasInSession
         // A redial can fail before the host's key is seen, without a code; while its user is still deciding, the
         // code is the one shown.
@@ -1910,11 +1918,12 @@ final class SessionModel {
         windowFlow.connectionLost()
         if let failedLink {
             let kind = failedLink.candidate.kind
-            if awaitingApproval || presentedKey != nil {
+            if !wrongKeyOnLink, code != nil || presentedKey != nil {
                 // The Mac answered on the link with its key and is asking its user (ApprovalAlert): the link works,
                 // so it isn't refused (for 60 s, which would abort the approval redial), and that comes back to it.
                 SessionLog.shared.write("link_awaiting_approval", "kind=\(kind.rawValue)")
                 failedLink.standby?.close()
+                approvalLink = (failedLink.candidate, dialHost, dialPin)
             } else {
                 // Refused, so the redial doesn't loop on it.
                 directLinks?.refuse(failedLink.candidate)
@@ -1929,7 +1938,8 @@ final class SessionModel {
                 }
             }
         }
-        dialFailed(code: code, presentedKey: presentedKey, wasInSession: wasInSession, reason: reason)
+        dialFailed(code: code, presentedKey: presentedKey, wasInSession: wasInSession, reason: reason,
+                   overDirectWireless: failedLink?.candidate.kind == .peerToPeer)
     }
 
     private func hostEndedSession(_ reason: String) {
@@ -1959,10 +1969,12 @@ final class SessionModel {
 
     /// After a failed dial or a lost session (the controller is gone), as upstream: ask how new viewers join once per
     /// Connect, then redial (bounded). A pinned dial that never saw a key has nothing to ask (the 5 s sign-in query would
-    /// only time out at that address). Internal for the tests.
-    func dialFailed(code: String?, presentedKey: String?, wasInSession: Bool, reason: String) {
+    /// only time out at that address), nor has one over Direct Wireless (its Mac can't be asked at an address, and has
+    /// asked its user already). Internal for the tests.
+    func dialFailed(code: String?, presentedKey: String?, wasInSession: Bool, reason: String,
+                    overDirectWireless: Bool = false) {
         let pinnedSilence = code == nil && presentedKey == nil && !dialPin.isEmpty
-        if !wasInSession, !askedHowToJoin, phase == .connecting, !pinnedSilence {
+        if !wasInSession, !askedHowToJoin, phase == .connecting, !pinnedSilence, !overDirectWireless {
             askedHowToJoin = true
             askHowToJoin(code: code, presentedKey: presentedKey, reason: reason)
             return
@@ -2565,8 +2577,11 @@ final class SessionModel {
         sourceChosen = true
     }
 
-    /// Tests: the route a dial would have taken (the path's label and away follow `applyPath`).
-    func applyFake(route fake: Route?) { route = fake }
+    /// Tests: the route a dial would have taken (the path's label and away follow `applyPath`), and its link.
+    func applyFake(route fake: Route?, over link: LinkCandidate? = nil) {
+        route = fake
+        if let link { pendingLink = (link, nil) }
+    }
 
     /// Tests: this dial's handshake finished with the Host presenting `key` (`configured`, as a real session's
     /// would): its key remembered as trusted on first use, the saved Mac recorded.

@@ -227,17 +227,18 @@ extension HostAddress {
 public enum DialAuthority: Sendable, Equatable {
     /// Its endpoint alone: one typed, or picked from a saved Mac's addresses.
     case endpoint
-    /// The saved Mac's addresses: a typed endpoint that is plainly one of its. On a custom port, those on that port.
-    case addresses
+    /// The saved Mac's addresses: a typed endpoint that is plainly one of its (`TypedHostMatch.authority`). `port`: only
+    /// those on it.
+    case addresses(port: UInt16?)
     /// Its addresses, the relay and Direct Wireless: the saved Mac's row.
     case everyPath
 
-    /// Which of the saved Mac's `addresses` a redial of `target` may race.
-    public func redialed(_ addresses: [HostAddress], of target: HostAddress) -> [HostAddress] {
+    /// Whether a redial may go to `address`, one of the saved Mac's, wherever the dial is now.
+    public func allows(_ address: HostAddress) -> Bool {
         switch self {
-        case .endpoint: []
-        case .addresses where target.port != HostAddress.defaultPort: addresses.filter { $0.port == target.port }
-        case .addresses, .everyPath: addresses
+        case .endpoint: false
+        case .addresses(let port): port == nil || address.port == port
+        case .everyPath: true
         }
     }
 }

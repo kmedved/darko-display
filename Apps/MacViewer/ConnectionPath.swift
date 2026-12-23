@@ -15,8 +15,8 @@ import SwiftUI
 
 // MARK: - The held path
 
-/// A path a race won, waiting for its dial, and the one under the live session. The Viewer dials an address of its own
-/// choosing; a dial of the one a path is held for runs over that path instead.
+/// A relay or Direct Wireless link a race won, waiting for its dial, and the one under the live session. The Viewer dials
+/// an address; a dial of the one a path is held for runs over that path instead.
 @MainActor
 final class ViewerPathDial {
     typealias Path = ConnectionPathSelector.Winner<ICESession>
@@ -47,18 +47,7 @@ final class ViewerPathDial {
     var isHolding: Bool { pending != nil }
 
     /// The live session came over the relay or a link: it says nothing about the address the Viewer dialed.
-    var bypassesAddresses: Bool {
-        switch live?.path {
-        case .relay?, .link?: true
-        default: false
-        }
-    }
-
-    /// The live session's address, when a redial's race moved it from the one the Viewer dialed.
-    var movedTo: HostAddress? {
-        if case .direct(let address)? = live?.path { return address }
-        return nil
-    }
+    var bypassesAddresses: Bool { live != nil }
 
     func noteIdentity(_ identity: SecIdentity?) {
         if let identity { self.identity = identity }
@@ -103,16 +92,12 @@ final class ViewerPathDial {
         }
         let made: ViewerController
         switch held.path {
-        case .direct(let address):
-            made = ViewerController(host: address.host, port: address.port, fingerprint: target.fingerprint,
-                                    identity: target.identity, cursorMetadata: target.cursorMetadata,
-                                    videoDecoders: target.videoDecoders, deviceName: target.deviceName)
         case .link(let candidate, _):
             made = controller(over: NWPacketTransport.dial(candidate))
         case .relay(let session):
             guard let path = session.usablePath() else { return nil }
             made = controller(over: path)
-        case .unanswered:
+        case .direct, .unanswered: // never held
             return nil
         }
         live = held
@@ -131,12 +116,18 @@ final class ViewerPathDial {
 
     /// The dial's controller stopped: a relay session ends (`bye`). A link that failed, rather than ended, is refused
     /// for a while, so the redial doesn't loop on it, and the relay still warm beside it is returned for the redial's
-    /// race.
-    func sessionEnded(failed: Bool) -> ICESession? {
-        let ended = live?.path
+    /// race. `awaitsApproval`: the Mac is asking its user, so the link works and the redial goes back over it; a relay
+    /// never asks.
+    func sessionEnded(failed: Bool, awaitsApproval: Bool) -> ICESession? {
+        guard let ended = live else { return nil }
         live = nil
-        guard failed, case .link(let candidate, let standby)? = ended else {
-            ended?.discard()
+        guard failed, case .link(let candidate, let standby) = ended.path else {
+            ended.path.discard()
+            return nil
+        }
+        if awaitsApproval {
+            standby?.close()
+            hold(.link(candidate, standby: nil), fingerprint: ended.fingerprint, host: ended.host, port: ended.port)
             return nil
         }
         links.refuse(candidate)

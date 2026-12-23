@@ -66,7 +66,7 @@ final class DarkoViewerExtension: ViewerExtension {
 
     func viewerDidLaunch(_ app: any ViewerAppControls) {
         directory.start(app: app)
-        directory.onRedialPathHeld = { [weak self] in self?.giveUpUnansweredDial() }
+        directory.onRedialPathFound = { [weak self] in self?.giveUpUnansweredDial() }
         leaseHUD.attach(app)
         let writer = StatusFileWriter<ViewerFleetFiles.Status>(ViewerFleetFiles.statusURL) { [weak self] in
             guard let self else { return nil }
@@ -143,8 +143,6 @@ final class DarkoViewerExtension: ViewerExtension {
     }
 
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {
-        let movedTo = directory.pathDial.movedTo
-        let (host, port) = (movedTo?.host ?? host, movedTo?.port ?? port)
         dialGeneration += 1
         let generation = dialGeneration
         dial = (controller, host, port)
@@ -183,7 +181,8 @@ final class DarkoViewerExtension: ViewerExtension {
 
     func sessionDidEnd() {
         let failed = dialFailed
-        let awaitsApproval = dial?.controller.lastFailureAwaitsApproval == true
+        // Later redials of a Mac still asking its user often fail without saying so.
+        let awaitsApproval = dial?.controller.lastFailureAwaitsApproval == true || directory.isAwaitingApproval
         dialFailed = false
         dialGeneration += 1
         dial = nil
@@ -194,10 +193,12 @@ final class DarkoViewerExtension: ViewerExtension {
         autoUnlock?.sessionEnded()
         autoUnlock = nil
         curtain.dialEnded(redials: failed)
-        let warmRelay = directory.pathDial.sessionEnded(failed: failed)
+        let warmRelay = directory.pathDial.sessionEnded(failed: failed, awaitsApproval: awaitsApproval)
         directory.links.setConnected(false)
-        // While the Host asks its user to allow this Mac, the address works and only redialing it tells the answer.
-        if failed, !awaitsApproval, let lastTarget {
+        if failed, awaitsApproval {
+            // The address or the link that asked the Mac's user works, and only redialing it tells the answer.
+            directory.cancelRace()
+        } else if failed, let lastTarget {
             directory.raceForRedial(of: lastTarget, warmRelay: warmRelay)
         } else {
             warmRelay?.close()
@@ -221,8 +222,8 @@ final class DarkoViewerExtension: ViewerExtension {
         session.onCurtainState = { [weak self] state in self?.curtain.stateArrived(state) }
     }
 
-    /// The redial's race holds a path, and the Viewer is still dialing an address that hasn't answered: that dial
-    /// fails now, not at its timeout, and the redial a second later runs over the held path.
+    /// The redial's race found the Mac, and the Viewer is still dialing an address that hasn't answered: that dial
+    /// fails now, not at its timeout, and the redial a second later goes the way that was found.
     private func giveUpUnansweredDial() {
         guard let dial, dial.controller.observedHostFingerprint == nil else { return }
         dial.controller.onConnectionFailed?()

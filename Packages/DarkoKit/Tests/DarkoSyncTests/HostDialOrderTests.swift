@@ -14,16 +14,25 @@ import Testing
         #expect(HostAddress(kind: .lan, host: host).isLinkLocal == linkLocal)
     }
 
-    /// A typed endpoint is redialed alone; one that is plainly a saved Mac's, at its addresses (a custom port keeps to
-    /// that port); the Mac's row, at all of them.
-    @Test func redialsTryOnlyWhatTheConnectAllowed() {
-        let lan = HostAddress(kind: .lan, host: "192.168.1.20"), tailnet = HostAddress(kind: .tailscale, host: "100.101.1.2")
-        let custom = HostAddress(kind: .lan, host: "192.168.1.20", port: 5000)
-        let all = [lan, tailnet, custom]
-        for target in all { #expect(DialAuthority.endpoint.redialed(all, of: target) == []) }
-        #expect(DialAuthority.addresses.redialed(all, of: tailnet) == all)
-        #expect(DialAuthority.addresses.redialed(all, of: custom) == [custom])
-        #expect(DialAuthority.everyPath.redialed(all, of: custom) == all)
+    /// A typed endpoint is redialed alone; one that is plainly a saved Mac's, at the addresses its own port allowed,
+    /// whichever of them the dial is at now; the Mac's row, at all of them.
+    @Test func redialsTryOnlyWhatTheConnectAllowed() throws {
+        let studio = HostAddress(kind: .lan, host: "studio.local")
+        let vpn = HostAddress(kind: .lan, host: "studio-vpn.example", port: 5443)
+        let custom = HostAddress(kind: .lan, host: "studio.local", port: 5443)
+        let record = HostRecordV1(fp: String(repeating: "ab", count: 32), name: "Studio", addrs: [studio, vpn, custom],
+                                  editedAt: Date(timeIntervalSince1970: 0))
+        func typed(port: UInt16) throws -> TypedHostMatch {
+            guard case .match(let match) = TypedHostMatch.resolve(host: "studio.local", port: port, among: [record])
+            else { throw CocoaError(.keyValueValidation) }
+            return match
+        }
+        let byDefault = try typed(port: 4433).authority, onCustom = try typed(port: 5443).authority
+        // Typed on the default port: 5443 may win the race, and 4433 is still allowed after it.
+        #expect(record.addrs.filter(byDefault.allows) == record.addrs)
+        #expect(record.addrs.filter(onCustom.allows) == [vpn, custom])
+        #expect(record.addrs.filter(DialAuthority.endpoint.allows) == [])
+        #expect(record.addrs.filter(DialAuthority.everyPath.allows) == record.addrs)
     }
 }
 

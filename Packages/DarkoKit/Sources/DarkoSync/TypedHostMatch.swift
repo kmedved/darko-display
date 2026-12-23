@@ -91,6 +91,12 @@ public struct TypedHostMatch: Sendable, Equatable {
                                      typed: HostAddress(kind: .inferred(forHost: trimmed), host: trimmed, port: port)))
     }
 
+    /// What its Connect may dial besides what was typed: the Mac's addresses, no relay or Direct Wireless. A custom port
+    /// (not `HostAddress.defaultPort`) is the user's explicit choice of endpoint: only those on that port.
+    public var authority: DialAuthority {
+        .addresses(port: typed.port == HostAddress.defaultPort ? nil : typed.port)
+    }
+
     /// How the probe waits for the typed address, at `index` in the race (`AddressProbeRule.Awaited`): a saved
     /// endpoint within the Happy Eyeballs grace (its answer with another key is then surfaced), a name for its proof.
     public func awaited(at index: Int) -> AddressProbeRule.Awaited {
@@ -187,15 +193,12 @@ public enum TypedConnectTarget: Sendable, Equatable {
 extension ConnectPlan {
     /// A typed Connect's race: the matched Mac's own, with the typed address among its addresses where its kind puts it
     /// (a typed Tailscale address behind the Mac's LAN address on this link), each asked once, all pinned to the Mac's
-    /// key (`TypedHostMatch.pin`). The typed address is the fallback. A custom port (not `HostAddress.defaultPort`) is
-    /// the user's explicit choice of endpoint: only the Mac's addresses on that port are raced.
+    /// key (`TypedHostMatch.pin`), only those it may dial (`TypedHostMatch.authority`). The typed address is the fallback.
     public init(typed match: TypedHostMatch, lastWorking: String?, networks: OnLinkNetworks,
                 sightings: [HostAddress]) {
-        let port = match.typed.port
-        let explicit = port != HostAddress.defaultPort
-        func allowed(_ address: HostAddress) -> Bool { !explicit || address.port == port }
-        race = HostDialOrder.ordered(match.record.addrs.filter(allowed) + [match.typed], lastWorking: lastWorking,
-                                     networks: networks, freshLAN: sightings.filter(allowed))
+        let allows = match.authority.allows
+        race = HostDialOrder.ordered(match.record.addrs.filter(allows) + [match.typed], lastWorking: lastWorking,
+                                     networks: networks, freshLAN: sightings.filter(allows))
         fallback = match.typed
     }
 }

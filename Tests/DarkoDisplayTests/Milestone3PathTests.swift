@@ -544,6 +544,57 @@ struct Milestone3PathTests {
         model.notice = nil
     }
 
+    #if DEBUG // `applyFake(route:over:)`
+    @Test("While the Mac asks its user over Direct Wireless, every redial goes back over that link, and nothing else is asked")
+    func approvalRedialsKeepTheLink() async throws {
+        let model = Fixtures.model(idleDirectLinks: true)
+        let links = try #require(model.directLinks)
+        let link = LinkCandidate(kind: .peerToPeer, endpoint: .hostPort(host: "::1", port: 1),
+                                 interface: try #require(await loopback()), name: "Studio Mac", listedSince: .now)
+        func isOverTheLink() -> Bool { if case .link(.peerToPeer)? = model.route { true } else { false } }
+        model.setLocked(false)
+        model.host = "192.0.2.44"
+        model.hostKey = String(repeating: "ab", count: 32)
+
+        // The first refusal carries the code: shown at once, not after a sign-in query of the address.
+        model.connect()
+        model.applyFake(route: .link(.peerToPeer), over: link)
+        model.controller?.stop()
+        model.dialFailed(code: "ABCD-EFGH", presentedKey: model.hostKey, wasInSession: false, reason: "",
+                         overDirectWireless: true)
+        #expect(model.phase == .awaitingApproval(code: "ABCD-EFGH"))
+
+        // The ones after it say nothing, not even the Mac's key.
+        for _ in 0 ..< 3 {
+            model.applyFake(route: .link(.peerToPeer), over: link)
+            model.controller?.onConnectionFailed?()
+            #expect(model.controller == nil && model.phase == .awaitingApproval(code: "ABCD-EFGH"))
+            #expect(!links.isRefused(link))
+            model.connect() // the redial, before its delay
+            #expect(model.controller != nil && isOverTheLink())
+        }
+
+        // Given up: the next Connect is its address's again.
+        model.cancel()
+        model.connect()
+        #expect(model.controller != nil && !isOverTheLink())
+
+        // Nobody is being asked: a silent link is refused.
+        model.applyFake(route: .link(.peerToPeer), over: link)
+        model.controller?.onConnectionFailed?()
+        #expect(links.isRefused(link))
+        model.cancel()
+    }
+
+    /// Any interface will do: nothing is dialed.
+    private func loopback() async -> NWInterface? {
+        let monitor = NWPathMonitor(requiredInterfaceType: .loopback)
+        defer { monitor.cancel() }
+        for await path in monitor { return path.availableInterfaces.first }
+        return nil
+    }
+    #endif
+
     @Test("A session that fails or drops tells the nearby links it is no longer connected")
     func dropResetsTheLinksConnected() {
         let model = Fixtures.model(idleDirectLinks: true)
