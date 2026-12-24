@@ -887,13 +887,56 @@ final class SoundEngine: @unchecked Sendable {
 private enum SharedSession {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var engines = 0
+    /// The microphone is open for the Mac (`takeForMicrophone`): the category stays its own, whoever else plays.
+    private static let recording = OSAllocatedUnfairLock(initialState: false)
+
+    private static func setCategory() throws {
+        let session = AVAudioSession.sharedInstance()
+        if recording.withLock({ $0 }) {
+            try session.setCategory(.playAndRecord, mode: .voiceChat)
+        } else {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
+    }
+
+    /// Activated for the microphone (`.playAndRecord`, a voice chat's), until `giveMicrophone`.
+    static func takeForMicrophone() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        recording.withLock { $0 = true }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try setCategory()
+            try? session.setPreferredSampleRate(AudioPlayout.rate)
+            try? session.setPreferredIOBufferDuration(0.01)
+            try session.setActive(true)
+        } catch {
+            endRecording()
+            throw error
+        }
+    }
+
+    static func giveMicrophone() {
+        lock.lock()
+        defer { lock.unlock() }
+        endRecording()
+    }
+
+    /// Back to playing only, for whoever still plays (under `lock`).
+    private static func endRecording() {
+        recording.withLock { $0 = false }
+        if engines == 0 {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        try? setCategory()
+    }
 
     /// Activated (`.playback`, mixing with other audio) for one more engine, or Picture in Picture's hold.
     static func take() throws {
         lock.lock()
         defer { lock.unlock() }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try setCategory()
         try? session.setPreferredSampleRate(AudioPlayout.rate)
         try? session.setPreferredIOBufferDuration(0.005)
         try session.setActive(true)
@@ -906,7 +949,7 @@ private enum SharedSession {
     /// activation.
     static func prepareCategory() {
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try setCategory()
         } catch {
             playoutSay("audio: Picture in Picture: the audio session's category: \(error.localizedDescription)")
         }
@@ -917,7 +960,7 @@ private enum SharedSession {
         lock.lock()
         defer { lock.unlock() }
         engines = max(0, engines - 1)
-        guard engines == 0 else { return }
+        guard engines == 0, !recording.withLock({ $0 }) else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
@@ -942,6 +985,12 @@ extension AudioOutput {
         SharedSession.give()
         return false
     }
+
+    /// This device's microphone's hold on the app's audio session, while it is the Mac's (`.playAndRecord`; the Mac's
+    /// sound is muted meanwhile, and Picture in Picture's hold stands). Any thread off the main one, one call after the
+    /// other: activating a session can block a while.
+    public static func holdSessionForMicrophone() throws { try SharedSession.takeForMicrophone() }
+    public static func releaseSessionForMicrophone() { SharedSession.giveMicrophone() }
 
     /// The category Picture in Picture needs (`.playback`, mixing with other audio, as every engine sets
     /// it), without making the session active: set once a window's picture can go there, before AVKit's

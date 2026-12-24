@@ -142,6 +142,10 @@ struct SessionControls: View {
             .accessibilityIdentifier("darko.composeButton")
             .target("compose")
         }
+        // (With the deck out, its own mic is held for this.)
+        if model.offers(.remoteMic), !presentation.showsDeck {
+            RemoteMicButton(model: model).target("macMic")
+        }
         PasteToMac { text in model.sendClipboard(text) }
             .frame(width: 44, height: 44)
             .accessibilityLabel("Paste to Mac")
@@ -233,6 +237,17 @@ struct ConnectionInfo: View {
             }
             if let code = model.verificationCode {
                 Text("Code \(code)").font(.callout.monospaced()).foregroundStyle(.secondary)
+            }
+            if model.offers(.remoteMic) {
+                RemoteMicButton(model: model)
+                    .frame(minHeight: KeyLook.minTouch)
+                    .darkoProbe("darko.macMic")
+            }
+            if !model.layout.isCover {
+                Toggle("Whole-Screen Touchpad", isOn: $model.wholeScreenTouchpad)
+                    .frame(minHeight: KeyLook.minTouch)
+                    .accessibilityIdentifier("darko.touchpadModeToggle")
+                    .darkoProbe("darko.touchpadModeToggle")
             }
             if model.layout != .pad {
                 Toggle("Left-Handed Trackpad", isOn: $model.leftHandedDeck)

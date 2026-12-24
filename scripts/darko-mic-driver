@@ -1,0 +1,133 @@
+#!/bin/bash
+# darko-display (MIT). darko-mic-driver: Darko Microphone's Core Audio driver, from a shell (Darko Host's menu does the
+# same: Remote Mic).
+#
+#   darko-mic-driver status                 what is installed, whether Core Audio has it, and what uses sound now
+#   darko-mic-driver install [--force]      Darko Host's own copy to /Library/Audio/Plug-Ins/HAL, root:wheel
+#   darko-mic-driver uninstall [--force]    takes it away
+#
+# Install and uninstall need an administrator (they ask through sudo) and restart Core Audio, which cuts off every sound
+# and recording on this Mac for a moment: they refuse while any audio device is in use, unless --force.
+# DARKO_HOST_APP points at another copy of Darko Host (default: /Applications/Darko Host.app).
+# Exit codes: 0 done · 1 error · 2 usage · 20 not ready (no Darko Host, or its driver isn't signed) · 30 audio in use.
+set -euo pipefail
+
+name="DarkoMicrophone.driver"
+uid="com.kmedved.darko-display.microphone"
+installed="/Library/Audio/Plug-Ins/HAL/$name"
+app="${DARKO_HOST_APP:-/Applications/Darko Host.app}"
+bundled="$app/Contents/Library/Audio/Plug-Ins/HAL/$name"
+
+usage() {
+    sed -n '5,7p' "$0" | sed 's/^# //' >&2
+    exit 2
+}
+
+fail() {
+    echo "darko-mic-driver: $2" >&2
+    exit "$1"
+}
+
+# Core Audio's devices, a line each: "1" when an app plays to it or records from it now
+# (kAudioDevicePropertyDeviceIsRunningSomewhere), its UID and its name, between tabs.
+devices() {
+    osascript -l JavaScript <<'JS'
+ObjC.import('Foundation');
+$.NSBundle.bundleWithPath('/System/Library/Frameworks/CoreAudio.framework').load;
+for (const [f, out] of [['AudioObjectGetPropertyDataSize', []], ['AudioObjectGetPropertyData', ['void *']]])
+    ObjC.bindFunction(f, ['int', ['unsigned int', 'void *', 'unsigned int', 'void *', 'void *', ...out]]);
+const code = s => [...s].reduce((n, c) => n * 256 + c.charCodeAt(0), 0);
+const u32 = values => $(values.flatMap(v => [0, 8, 16, 24].map(i => String.fromCharCode((v >>> i) & 255))).join(''))
+    .dataUsingEncoding($.NSISOLatin1StringEncoding);
+const numbers = data => {
+    const s = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSISOLatin1StringEncoding));
+    const list = [];
+    for (let i = 0; i + 4 <= s.length; i += 4)
+        list.push([0, 1, 2, 3].reduce((n, k) => n + s.charCodeAt(i + k) * 2 ** (8 * k), 0));
+    return list;
+};
+const read = (object, selector) => {
+    const address = u32([code(selector), code('glob'), 0]), size = $.NSMutableData.dataWithLength(4);
+    if ($.AudioObjectGetPropertyDataSize(object, address.bytes, 0, $(), size.mutableBytes) !== 0) return [];
+    const data = $.NSMutableData.dataWithLength(numbers(size)[0]);
+    if ($.AudioObjectGetPropertyData(object, address.bytes, 0, $(), size.mutableBytes, data.mutableBytes) !== 0) return [];
+    return numbers(data);
+};
+const string = (object, selector) => {
+    const address = u32([code(selector), code('glob'), 0]), size = u32([8]).mutableCopy, ref = Ref('id');
+    return $.AudioObjectGetPropertyData(object, address.bytes, 0, $(), size.mutableBytes, ref) === 0
+        ? ObjC.unwrap(ref[0]) : '';
+};
+read(1, 'dev#').map(d => [read(d, 'gone')[0] ? 1 : 0, string(d, 'uid '), string(d, 'lnam')].join('\t')).join('\n');
+JS
+}
+
+# Names of the devices in use, a line each.
+in_use() { devices | awk -F '\t' '$1 == 1 { print $3 }'; }
+
+confirm_quiet() {
+    local busy
+    busy=$(in_use) || fail 1 "couldn't ask Core Audio what is in use"
+    [[ -z "$busy" ]] && return
+    echo "Restarting Core Audio would cut off the sound or recording on:" >&2
+    sed 's/^/  /' <<<"$busy" >&2
+    [[ "$force" == 1 ]] || fail 30 "audio is in use; stop it first, or pass --force"
+}
+
+team_of() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
+
+action="${1:-}"
+[[ $# -gt 0 ]] && shift
+force=0
+for arg in "$@"; do
+    [[ "$arg" == "--force" ]] || usage
+    force=1
+done
+
+case "$action" in
+status)
+    [[ $# -eq 0 ]] || usage
+    if [[ -d "$installed" ]]; then
+        echo "installed: yes ($(defaults read "$installed/Contents/Info" CFBundleShortVersionString), team $(team_of "$installed"))"
+        if [[ -d "$bundled" ]] && ! cmp -s "$installed/Contents/MacOS/DarkoMicrophone" "$bundled/Contents/MacOS/DarkoMicrophone"; then
+            echo "differs from the copy in $app: install again to update"
+        fi
+    else
+        echo "installed: no"
+    fi
+    all=$(devices) || fail 1 "couldn't ask Core Audio for its devices"
+    if cut -f 2 <<<"$all" | grep -qxF "$uid"; then echo "loaded: yes"; else echo "loaded: no"; fi
+    busy=$(awk -F '\t' '$1 == 1 { printf "%s%s", separator, $3; separator = ", " }' <<<"$all")
+    echo "audio in use: ${busy:-none}"
+    ;;
+install)
+    [[ -d "$bundled" ]] || fail 20 "no $name in $app (set DARKO_HOST_APP)"
+    team=$(team_of "$app")
+    [[ -n "$team" && "$team" != "not set" ]] || fail 20 "$app isn't signed by a team, so its driver can't be checked"
+    prefix=$(defaults read "$app/Contents/Info" CFBundleIdentifier)
+    requirement="=anchor apple generic and identifier \"${prefix%.host}.microphone\" and certificate leaf[subject.OU] = \"$team\""
+    codesign --verify --strict -R "$requirement" "$bundled" || fail 20 "the driver in $app isn't signed by its team ($team)"
+    confirm_quiet
+    # Checked again where only root can change it, then moved into place whole.
+    sudo /bin/bash -euo pipefail -c '
+        staged=$(mktemp -d /Library/Audio/Plug-Ins/.darko.XXXXXX)
+        trap '\''rm -rf "$staged"'\'' EXIT
+        ditto --noqtn "$1" "$staged/$4"
+        chown -R root:wheel "$staged"
+        chmod -R go-w "$staged"
+        codesign --verify --strict -R "$2" "$staged/$4"
+        mkdir -p "$(dirname "$3")"
+        rm -rf "$3"
+        mv "$staged/$4" "$3"
+        killall coreaudiod
+    ' _ "$bundled" "$requirement" "$installed" "$name"
+    echo "installed $installed; Core Audio restarted"
+    ;;
+uninstall)
+    [[ -e "$installed" ]] || { echo "not installed"; exit 0; }
+    confirm_quiet
+    sudo /bin/bash -euo pipefail -c 'rm -rf "$1"; killall coreaudiod' _ "$installed"
+    echo "removed $installed; Core Audio restarted"
+    ;;
+*) usage ;;
+esac

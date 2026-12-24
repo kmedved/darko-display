@@ -1,7 +1,8 @@
 // Adapted from Glass Act Apps/iPad/SessionModel.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
 // darko-display changes: Source × View and Aa in place of upstream's `Resolution`, a `DarkoViewerSession` on every
 // dial, raced paths and nearby links, input only through the `InputGate`, the app lock, the host directory, Picture in
-// Picture, the Mac's menus and screens, Auto-Unlock, the Privacy Curtain, the window switcher and Compose & Send.
+// Picture, the Mac's menus and screens, Auto-Unlock, the Privacy Curtain, the window switcher, Compose & Send and this
+// device as the Mac's microphone.
 import DarkoCore
 import DarkoDirect
 import Darwin
@@ -91,6 +92,8 @@ final class SessionModel {
         var livePictureInPicture = true
         /// The windows' Picture in Picture choice (nil: the app's one).
         var pipHub: PiPHub?
+        /// The microphone for the Mac (nil: this device's own).
+        var microphone: (any RemoteMicCapturing)?
 
         static var live: Services { Services() }
     }
@@ -170,6 +173,7 @@ final class SessionModel {
         var features: DarkoFeatures = []
         var agentStatus: DarkoAgentStatus?
         var secureInput = false
+        var remoteMicCaps: DarkoRemoteMicCaps?
     }
     private(set) var fakeHost: FakeHost?
     /// Tests: the Host key a test dial's unstarted controller stands for (`applyFake(configuredWithHostKey:)`), until
@@ -333,15 +337,41 @@ final class SessionModel {
     @ObservationIgnored private var composeSeq: UInt16 = 0
     /// Apple's on-device dictation into the draft.
     let dictation = OnDeviceDictationEngine()
-    /// The person muted the Mac here before dictation did.
-    @ObservationIgnored private var mutedBeforeDictation: Bool?
+    /// This device as the Mac's microphone.
+    let remoteMic: RemoteMicEngine
+    /// What has this device's microphone open: the Mac's sound here is muted meanwhile, and as it was before after.
+    enum MicrophoneUser { case dictation, remoteMic }
+    private(set) var microphoneUsers: Set<MicrophoneUser> = []
+    @ObservationIgnored private var mutedBeforeMicrophone = false
 
     static let leftHandedDeckKey = "darko.ios.leftHandedDeck"
     static let deckMicDictatesKey = "darko.ios.deckMicDictates"
+    static let macMayStartMicKey = "darko.allowAutoRemoteMic"
+    static let wholeScreenTouchpadKey = "darko.ios.wholeScreenTouchpad"
     /// The trackpad deck's click buttons go on the right.
     var leftHandedDeck: Bool { didSet { services.defaults.set(leftHandedDeck, forKey: Self.leftHandedDeckKey) } }
     /// The deck's mic starts dictation as it opens Compose & Send (off: the keyboard's own dictation is the person's).
     var deckMicDictates: Bool { didSet { services.defaults.set(deckMicDictates, forKey: Self.deckMicDictatesKey) } }
+    /// A Mac whose Remote Mic is on Always may turn this device's microphone on by itself (off by default).
+    /// Backed directly by `services.defaults` so every iPad window shares live consent.
+    var macMayStartMic: Bool {
+        get {
+            access(keyPath: \.macMayStartMic)
+            return services.defaults.bool(forKey: Self.macMayStartMicKey)
+        }
+        set {
+            withMutation(keyPath: \.macMayStartMic) {
+                lastObservedMacMayStartMic = newValue
+                services.defaults.set(newValue, forKey: Self.macMayStartMicKey)
+            }
+        }
+    }
+    @ObservationIgnored private var lastObservedMacMayStartMic = false
+    @ObservationIgnored private nonisolated(unsafe) var defaultsObserver: (any NSObjectProtocol)?
+    /// Fingers on the picture work the Mac's pointer as on a trackpad.
+    var wholeScreenTouchpad: Bool {
+        didSet { services.defaults.set(wholeScreenTouchpad, forKey: Self.wholeScreenTouchpadKey) }
+    }
 
     /// The app's host directory, shared by every window (CloudKit under `DARKO_CLOUDKIT`, this device only otherwise).
     let directory: HostDirectoryModel
@@ -354,6 +384,8 @@ final class SessionModel {
     private(set) var locked = true
     /// The scene is in front (input and the picture pause otherwise).
     private(set) var sceneActive = true
+    /// Nothing at all lies over the scene, not even a system alert or Control Center: the microphone needs that.
+    private(set) var sceneUncovered = true
 
     static let log = Logger(subsystem: "app.darko-display.viewer", category: "ios")
     private var identity: SecIdentity?
@@ -430,15 +462,22 @@ final class SessionModel {
             ? DirectLinks(defaults: services.defaults) : nil
         leftHandedDeck = services.defaults.bool(forKey: Self.leftHandedDeckKey)
         deckMicDictates = services.defaults.bool(forKey: Self.deckMicDictatesKey)
+        lastObservedMacMayStartMic = services.defaults.bool(forKey: Self.macMayStartMicKey)
+        wholeScreenTouchpad = services.defaults.bool(forKey: Self.wholeScreenTouchpadKey)
+        remoteMic = RemoteMicEngine(capture: services.microphone ?? DeviceMicrophone())
         restore(d)
         // The model's own parts, wired to each other (nothing outside it starts here). The directory starts syncing
         // once the app is in front and unlocked (`resume()`), never behind the lock.
         wireDarko()
         wireMultiScreen()
         wirePiP()
+        wireRemoteMic()
     }
 
-    deinit { pathMonitor?.cancel() }
+    deinit {
+        pathMonitor?.cancel()
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+    }
 
     /// The window appeared: this device's identity, the Bonjour browses (`NearbyHosts`, `DirectLinks`), the nearby
     /// links' watches over the directory and the listings, and the network monitor start, once. Never from `init`
@@ -446,6 +485,16 @@ final class SessionModel {
     func start() {
         guard !started else { return }
         started = true
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: services.defaults, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = self.services.defaults.bool(forKey: Self.macMayStartMicKey)
+                guard now != self.lastObservedMacMayStartMic else { return }
+                self.withMutation(keyPath: \.macMayStartMic) { self.lastObservedMacMayStartMic = now }
+            }
+        }
         loadIdentityIfNeeded()
         if services.browsesNearby {
             nearby.start()
@@ -1496,6 +1545,7 @@ final class SessionModel {
         darko.onStockHostNeedsTileOnlyReconnect = { [weak self] in self?.stockHostNeedsTileOnlyReconnect() }
         darko.onLockState = { [weak self] state in
             self?.autoUnlock?.lockStateArrived(state)
+            self?.macLockMayHaveChanged()
             // A locked Mac covers Picture in Picture (`pipConditions.covered`).
             self?.pip.refresh()
         }
@@ -1511,7 +1561,17 @@ final class SessionModel {
         darko.onAppLaunchResult = { [weak self] result in self?.appLaunchEnded(result) }
         darko.onHumanTextResult = { [weak self] result in self?.compose.answered(result) }
         dictation.onText = { [weak self] text, final in self?.compose.dictated(text, final: final) }
-        dictation.onListening = { [weak self] on in self?.dictationListens(on) }
+        dictation.onStart = { [weak self] in
+            self?.remoteMic.end(.dictationStarted)
+            DeviceMicrophone.stopCurrentForDictation()
+        }
+        dictation.microphoneFree = { [weak self] in
+            await self?.remoteMic.microphoneClosed()
+            await DeviceMicrophone.waitUntilSessionReleased()
+        }
+        dictation.onListening = { [weak self] on in self?.microphone(.dictation, on) }
+        darko.onRemoteMicCaps = { [weak self] caps in self?.remoteMic.capsArrived(caps) }
+        darko.onRemoteMicState = { [weak self] state in self?.remoteMic.stateArrived(state) }
         darko.onMenuBarTree = { [weak self] tree in self?.menus.treeArrived(tree) }
         darko.onMenuBarResult = { [weak self] result in self?.menus.resultArrived(result) }
         darko.onCurtainState = { [weak self] state in
@@ -1675,6 +1735,7 @@ final class SessionModel {
         // The pane may have settled while the picture was on its way.
         applyGeometry(reconnectIfNeeded: false)
         pip.refresh()
+        remoteMic.startForMacIfAllowed()
     }
 
     private func geometryChanged(_ grid: TileGrid) {
@@ -1865,6 +1926,7 @@ final class SessionModel {
     /// The connection is over, ended here or lost: its controller goes, and with it everything its Mac reported and
     /// everything that ran over it. What a redial needs (the phase, the window choice, the curtain's) stays.
     private func dropController() {
+        remoteMic.end(.disconnected)
         awaitingPicture = false
         dialGeneration += 1
         throughputTimer?.invalidate()
@@ -1873,6 +1935,7 @@ final class SessionModel {
         darko.detach()
         controller?.stop()
         controller = nil
+        remoteMic.capsArrived(nil)
         fakeObservedHostKey = nil
         closeICE()
         autoUnlock?.sessionEnded()
@@ -2216,21 +2279,68 @@ final class SessionModel {
         compose.clear()
     }
 
-    /// Dictation hears the room: the Mac's sound here is muted meanwhile.
-    private func dictationListens(_ on: Bool) {
-        if on, mutedBeforeDictation == nil {
-            mutedBeforeDictation = darko.audioMuted
+    /// The microphone hears the room: the Mac's sound here is muted from the first that opens it until the last has
+    /// closed it (one may still be closing it as the other opens it).
+    private func microphone(_ user: MicrophoneUser, _ open: Bool) {
+        if open {
+            if microphoneUsers.isEmpty { mutedBeforeMicrophone = darko.audioMuted }
+            microphoneUsers.insert(user)
             darko.audioMuted = true
-        } else if !on, let before = mutedBeforeDictation {
-            mutedBeforeDictation = nil
-            darko.audioMuted = before
+        } else if microphoneUsers.remove(user) != nil, microphoneUsers.isEmpty {
+            darko.audioMuted = mutedBeforeMicrophone
         }
+    }
+
+    // MARK: - This device as the Mac's microphone
+
+    /// What a start depends on, now.
+    var remoteMicConditions: RemoteMicConditions {
+        RemoteMicConditions(connected: fakeHost != nil || (controller != nil && phase == .inSession),
+                            negotiated: offers(.remoteMic), caps: fakeHost?.remoteMicCaps ?? darko.remoteMicCaps,
+                            foreground: sceneActive && sceneUncovered, unlocked: !locked, macLocked: macPictureLocked,
+                            dictating: dictation.state != .idle)
+    }
+
+    private func wireRemoteMic() {
+        remoteMic.session = RemoteMicEngine.Session(
+            conditions: { [weak self] in self?.remoteMicConditions ?? RemoteMicConditions() },
+            macMayStart: { [weak self] in self?.macMayStartMic ?? false },
+            sendStart: { [weak self] start in self?.sendRemoteMicStart(start) ?? false },
+            sendAudio: { [weak self] audio in self?.sendRemoteMicAudio(audio) ?? false },
+            sendStop: { [weak self] stop in self?.darko.sendRemoteMicStop(stop) ?? false },
+            muteMac: { [weak self] on in self?.microphone(.remoteMic, on) },
+            stopDictation: { [weak self] in
+                self?.dictation.cancel()
+                OnDeviceDictationEngine.cancelActive()
+            },
+            dictationClosed: { [weak self] in
+                await self?.dictation.microphoneClosed()
+                await OnDeviceDictationEngine.waitUntilClosed()
+            })
+    }
+
+    private func sendRemoteMicStart(_ start: DarkoRemoteMicStart) -> Bool {
+        #if DEBUG
+        if fakeHost != nil {
+            remoteMic.stateArrived(DarkoRemoteMicState(seq: start.seq, sessionID: start.sessionID, status: .active))
+            return true
+        }
+        #endif
+        note("the Mac is asked to use this device’s microphone")
+        return darko.sendRemoteMicStart(start)
+    }
+
+    private func sendRemoteMicAudio(_ audio: DarkoRemoteMicAudio) -> Bool { darko.sendRemoteMicAudio(audio) }
+
+    private func macLockMayHaveChanged() {
+        if macPictureLocked { remoteMic.end(.macLocked) } else { remoteMic.startForMacIfAllowed() }
     }
 
     private func hostNoticeChanged(_ code: UInt8) {
         hostNoticeCode = code
         defer { pip.refresh() }
         autoUnlock?.screenLockNoticeArrived(locked: code == HostNotice.screenLocked)
+        macLockMayHaveChanged()
         switch code {
         case HostNotice.sessionOffScreen, HostNotice.screenLocked, HostNotice.none:
             // A locked Mac shares its display (the lock screen) in the window's place.
@@ -2563,6 +2673,7 @@ final class SessionModel {
         if on {
             inputGate.close()
             controller?.releaseHeldInput()
+            remoteMic.end(.appLocked)
             endComposing()
             // Behind the lock the screen may sleep.
             holdsAwake = false
@@ -2577,6 +2688,8 @@ final class SessionModel {
     /// run; past that, leave cleanly and dial again on a return.
     func didEnterBackground() {
         sceneActive = false
+        sceneUncovered = false
+        remoteMic.end(.leftForeground)
         // Held keys and buttons are let go before either early return below: nothing stays down on the Mac while
         // the picture plays on in Picture in Picture.
         inputGate.close()
@@ -2595,6 +2708,13 @@ final class SessionModel {
             return
         }
         enterBackground()
+    }
+
+    /// Something lies over the scene (Control Center, a system alert, the app switcher): the microphone closes. Not for
+    /// the system's own question whether it may open.
+    func sceneCovered() {
+        sceneUncovered = false
+        if !remoteMic.askingPermission { remoteMic.end(.leftForeground) }
     }
 
     /// `startSettle` after leaving with Picture in Picture offered: it didn't start, so the usual background path.
@@ -2634,6 +2754,7 @@ final class SessionModel {
         backgroundSettle?.cancel()
         pipEndSettle?.cancel()
         sceneActive = true
+        sceneUncovered = true
         guard !locked else {
             setLocked(true)
             inputGate.close()
@@ -2660,6 +2781,7 @@ final class SessionModel {
             controller.windowVisibilityChanged(visible: true)
             openInputIfAllowed()
             autoUnlock?.appLockPassed()
+            remoteMic.startForMacIfAllowed()
         } else if resumeOnForeground || connectWhenUnlocked {
             // A launch `--connect` held for the lock's first report is a first dial, not a reconnect.
             if resumeOnForeground, phase == .idle { phase = .reconnecting(attempt: 1) }
@@ -2940,7 +3062,18 @@ final class SessionModel {
     }
 
     /// The session controls a fake Host offers, and what it says of them.
-    func applyFake(host fake: FakeHost) { fakeHost = fake }
+    func applyFake(host fake: FakeHost) {
+        fakeHost = fake
+        remoteMic.capsArrived(fake.remoteMicCaps)
+    }
+    /// Its caps change, or it ends a session.
+    func applyFake(remoteMicCaps caps: DarkoRemoteMicCaps) {
+        fakeHost?.remoteMicCaps = caps
+        remoteMic.capsArrived(caps)
+    }
+    func applyFake(remoteMicState status: DarkoRemoteMicStatus) {
+        remoteMic.stateArrived(DarkoRemoteMicState(seq: 0, sessionID: remoteMic.policy.sessionID, status: status))
+    }
 
     /// Tests: the Mac's answers, as they would arrive.
     func applyFake(windowList windows: [WireWindow]) { windowListArrived(windows) }

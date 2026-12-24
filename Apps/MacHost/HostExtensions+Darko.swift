@@ -32,6 +32,7 @@ final class DarkoHostExtension: HostExtension {
     private let menuBar = HostMenuBar()
     private let curtain = HostCurtain()
     private let sessionControls = HostSessionControls()
+    private var remoteMic: HostRemoteMic?
     private var approvalsWatcher: HostApprovalsWatcher?
     private var statusWriter: StatusFileWriter<HostFleetFiles.Status>?
     private var observers: [any NSObjectProtocol] = []
@@ -47,13 +48,20 @@ final class DarkoHostExtension: HostExtension {
             guard let controller else { return false }
             return controller.agentAccess.admit(agentInput: false) == nil
         }
+        // The default microphone a crash left lent to the viewer goes back; Quit and the signals below give it back too.
+        let remoteMic = HostRemoteMic(log: log)
+        remoteMic.recoverAtLaunch()
+        self.remoteMic = remoteMic
         // First, before anything can move a window: what a crash left moved goes back (the ledger), then Quit and
         // the signals put every window back. The stage display is Glass Act's `VirtualDisplay`, never mirrored. Both
         // lift the Privacy Curtain before anything else (synchronous: the screen is lit whatever the restore does),
         // with "Lock This Mac When the Curtain Lifts" locking this Mac first (`HostCurtain.liftNow`), so SIGTERM, SIGINT,
         // SIGHUP and Quit never bare an unlocked Mac. A View Only key sizes no window.
         let windowAa = HostWindowAa(log: log)
-        windowAa.recoverAndArmShutdown(beforeRestore: { [curtain] in curtain.liftNow() })
+        windowAa.recoverAndArmShutdown(beforeRestore: { [curtain, remoteMic] in
+            curtain.liftNow()
+            remoteMic.end()
+        })
         windowAa.mayResize = peerHasControl
         self.windowAa = windowAa
 
@@ -93,6 +101,7 @@ final class DarkoHostExtension: HostExtension {
                       stageDisplayID: { [weak windowAa] in windowAa?.stageBridge.current?.displayID }, log: log)
         // An agent stopped from the Viewer, the Mac's apps opened, composed text typed.
         sessionControls.start(controller: controller, darko: darko, peerHasControl: peerHasControl, log: log)
+        remoteMic.start(darko: darko)
         direct.start(controller: controller)
         bridge.attach(direct: direct, menuBar: menuBar, curtain: curtain)
 
@@ -109,10 +118,12 @@ final class DarkoHostExtension: HostExtension {
         // View Only mid-session (an approval switched at this Mac, `setViewerViewOnly`): Glass Act's observer runs
         // after every approvals change (a last-seen note too); while a session is up and its plain input is no
         // longer admitted, the curtain refuses (`notAllowed`; its session's end still lifts by its rule), the menu
-        // mirror lets go of its subscription, and per-window Aa puts back what it sized. Each does nothing when it
-        // has nothing of the peer's (a key View Only from the start), so the observer firing again changes nothing.
+        // mirror lets go of its subscription, per-window Aa puts back what it sized, and the session ends the remote mic
+        // and lets go of held input. Each does nothing when it has nothing of the peer's (a key View Only from the
+        // start), so the observer firing again changes nothing.
         controller.addApprovalsObserver { [bridge, weak windowAa, menuBar, curtain] in
             guard bridge.inSession, !peerHasControl() else { return }
+            bridge.darko?.peerAccessChanged()
             curtain.peerDemotedToViewOnly()
             menuBar.peerDemotedToViewOnly()
             windowAa?.peerDemotedToViewOnly()
@@ -161,6 +172,7 @@ final class DarkoHostExtension: HostExtension {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.curtain.liftNow()
+                self?.remoteMic?.end()
                 self?.relay.stop()
                 self?.approvalsWatcher?.stop()
                 self?.statusWriter?.stop()
@@ -267,6 +279,7 @@ final class DarkoHostExtension: HostExtension {
                 isOn: windowAa.prefersStage) { [weak windowAa] in windowAa?.prefersStage.toggle() })
         }
 
+        items += remoteMic?.menuItems() ?? []
         items += curtain.menuItems()
         return items
     }

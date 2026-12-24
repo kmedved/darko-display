@@ -1,6 +1,7 @@
 // DarkoEngine — the Viewer side of darko-display's extensions: the fidelity mode, the Mac's sound, Auto-Unlock, All
 // Screens, per-window Aa, the input freshness lease, the Mac's menu bar, the Privacy Curtain, stopping an agent,
-// opening an app, typing composed text and Picture in Picture's sound, for DarkoViewer (Mac) and DarkoDisplay (iOS).
+// opening an app, typing composed text, this device as the Mac's microphone and Picture in Picture's sound, for
+// DarkoViewer (Mac) and DarkoDisplay (iOS).
 
 import Foundation
 public import Observation
@@ -83,6 +84,9 @@ public final class DarkoViewerSession {
     public private(set) var curtainState: DarkoCurtainState?
     /// The Host's last `AGENT_STATUS` (nil before any this connection).
     public private(set) var agentStatus: DarkoAgentStatus?
+    /// The Host's last `REMOTE_MIC_CAPS` and `REMOTE_MIC_STATE` (nil before any this connection).
+    public private(set) var remoteMicCaps: DarkoRemoteMicCaps?
+    public private(set) var remoteMicState: DarkoRemoteMicState?
     /// A password field has the Mac's keyboard (`SECURE_INPUT_STATE`): composed text is refused.
     public private(set) var hostSecureInputActive = false
     /// Picture in Picture as the app last set it (`setPictureInPicture`): showing, and paused there.
@@ -153,6 +157,9 @@ public final class DarkoViewerSession {
     @ObservationIgnored public var onAppList: ((DarkoAppList) -> Void)?
     @ObservationIgnored public var onAppLaunchResult: ((DarkoAppLaunchResult) -> Void)?
     @ObservationIgnored public var onHumanTextResult: ((DarkoHumanTextResult) -> Void)?
+    /// Main actor: every `REMOTE_MIC_CAPS` and `REMOTE_MIC_STATE` (also kept).
+    @ObservationIgnored public var onRemoteMicCaps: ((DarkoRemoteMicCaps) -> Void)?
+    @ObservationIgnored public var onRemoteMicState: ((DarkoRemoteMicState) -> Void)?
     /// Main actor: the lease gate closed (or closed for a new reason). Clear gesture and modifier state now; held
     /// keys and buttons are released through the controller (`releaseHeldInput`).
     @ObservationIgnored public var onInputLeasePaused: ((ViewerInputPauseReason) -> Void)?
@@ -539,6 +546,8 @@ public final class DarkoViewerSession {
         windowAaState = nil
         curtainState = nil
         agentStatus = nil
+        remoteMicCaps = nil
+        remoteMicState = nil
         hostSecureInputActive = false
         needsReconnectForStockFallback = false
         keyframeAppliedSinceHello = false
@@ -815,6 +824,37 @@ public final class DarkoViewerSession {
         var stamped = send
         (stamped.leaseGeneration, stamped.leaseToken) = stamp
         sendToHost(.humanTextSend(stamped))
+        return true
+    }
+
+    /// Asks to be the Mac's microphone (`REMOTE_MIC_START`; with `.remoteMic` and `.inputLease` in force, false
+    /// otherwise), stamped with the input lease so a stale start never switches the Mac's microphone after a blackout.
+    /// The answer comes as `remoteMicState` with the start's `seq`.
+    @discardableResult
+    public func sendRemoteMicStart(_ start: DarkoRemoteMicStart) -> Bool {
+        guard activeFeatures.contains([.remoteMic, .inputLease]), let stamp = stampForChoice() else { return false }
+        var stamped = start
+        (stamped.leaseGeneration, stamped.leaseToken) = stamp
+        sendToHost(.remoteMicStart(stamped))
+        return true
+    }
+
+    /// That session's sound (`REMOTE_MIC_AUDIO`), stamped with the input lease as it is said: not sent (false) while the
+    /// lease gate is closed, so nothing said into a dead link is heard once it is back.
+    @discardableResult
+    public func sendRemoteMicAudio(_ audio: DarkoRemoteMicAudio) -> Bool {
+        guard activeFeatures.contains([.remoteMic, .inputLease]), let stamp = stampForChoice() else { return false }
+        var stamped = audio
+        (stamped.leaseGeneration, stamped.leaseToken) = stamp
+        sendToHost(.remoteMicAudio(stamped))
+        return true
+    }
+
+    /// Ends it (`REMOTE_MIC_STOP`), whatever the lease.
+    @discardableResult
+    public func sendRemoteMicStop(_ stop: DarkoRemoteMicStop) -> Bool {
+        guard activeFeatures.contains(.remoteMic) else { return false }
+        sendToHost(.remoteMicStop(stop))
         return true
     }
 
@@ -1317,9 +1357,15 @@ public final class DarkoViewerSession {
             onHumanTextResult?(result)
         case .secureInputState(let state):
             hostSecureInputActive = state.secure
+        case .remoteMicCaps(let caps):
+            remoteMicCaps = caps
+            onRemoteMicCaps?(caps)
+        case .remoteMicState(let state):
+            remoteMicState = state
+            onRemoteMicState?(state)
         case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
              .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .agentControl, .appListRequest,
-             .appLaunch, .humanTextSend, .unknown:
+             .appLaunch, .humanTextSend, .remoteMicStart, .remoteMicAudio, .remoteMicStop, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
     }

@@ -278,6 +278,7 @@ final class WindowState: ObservableObject {
             model.didEnterBackground()
         case .inactive:
             presentation.releaseHeldInput()
+            model.sceneCovered()
         case .active:
             if old == .background || old == .inactive { model.willEnterForeground(locked: lock.locked) }
         @unknown default:

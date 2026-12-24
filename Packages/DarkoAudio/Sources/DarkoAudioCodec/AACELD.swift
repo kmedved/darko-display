@@ -30,12 +30,12 @@ func check(_ status: OSStatus, _ step: String) throws {
 /// its state for the next call ('nomo', never a real AudioToolbox error).
 let converterNoMoreInput: OSStatus = 0x6E6F_6D6F
 
-/// AAC-ELD at 48 kHz stereo, `framesPerPacket` frames a packet, as AudioToolbox fills it in.
-func eldFormat(framesPerPacket: Int) throws -> AudioStreamBasicDescription {
+/// AAC-ELD at 48 kHz in `channels` channels, `framesPerPacket` frames a packet, as AudioToolbox fills it in.
+func eldFormat(framesPerPacket: Int, channels: Int) throws -> AudioStreamBasicDescription {
     var format = AudioStreamBasicDescription()
     format.mFormatID = kAudioFormatMPEG4AAC_ELD
     format.mSampleRate = 48_000
-    format.mChannelsPerFrame = 2
+    format.mChannelsPerFrame = UInt32(channels)
     var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
     try check(AudioFormatGetProperty(kAudioFormatProperty_FormatInfo, 0, nil, &size, &format), "AAC-ELD's format")
     format.mFramesPerPacket = UInt32(framesPerPacket)

@@ -28,22 +28,27 @@ public final class AudioDecoder {
     public let framesPerPacket: Int
 
     private let converter: Converter
-    private let feed = DecoderFeed()
+    private let feed: DecoderFeed
     private let list: UnsafeMutableAudioBufferListPointer
-    private let left: UnsafeMutablePointer<Float>
-    private let right: UnsafeMutablePointer<Float>
+    /// A buffer per channel.
+    private let decoded: [UnsafeMutablePointer<Float>]
 
     /// A decoder for AAC-ELD at 48 kHz stereo, `framesPerPacket` frames a packet, with the encoder's
     /// magic cookie (its AudioSpecificConfig).
-    public init(framesPerPacket: Int, cookie: Data) throws {
+    public convenience init(framesPerPacket: Int, cookie: Data) throws {
+        try self.init(framesPerPacket: framesPerPacket, cookie: cookie, channels: Self.channels)
+    }
+
+    /// The same in `channels` channels (`MonoAudioDecoder`).
+    init(framesPerPacket: Int, cookie: Data, channels: Int) throws {
         guard (1...Self.maxFramesPerPacket).contains(framesPerPacket) else {
             throw AudioCodecFailure(status: kAudio_ParamError, step: "the packet size")
         }
         let output = AudioStreamBasicDescription(mSampleRate: Self.sampleRate, mFormatID: kAudioFormatLinearPCM,
                                                  mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
                                                  mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
-                                                 mChannelsPerFrame: UInt32(Self.channels), mBitsPerChannel: 32, mReserved: 0)
-        let converter = try Converter(from: eldFormat(framesPerPacket: framesPerPacket), to: output)
+                                                 mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 32, mReserved: 0)
+        let converter = try Converter(from: eldFormat(framesPerPacket: framesPerPacket, channels: channels), to: output)
         if !cookie.isEmpty {
             try check(cookie.withUnsafeBytes {
                 AudioConverterSetProperty(converter.ref, kAudioConverterDecompressionMagicCookie, UInt32(cookie.count), $0.baseAddress!)
@@ -51,34 +56,39 @@ public final class AudioDecoder {
         }
         self.converter = converter
         self.framesPerPacket = framesPerPacket
-        left = .allocate(capacity: framesPerPacket)
-        right = .allocate(capacity: framesPerPacket)
-        list = AudioBufferList.allocate(maximumBuffers: Self.channels)
+        feed = DecoderFeed(channels: channels)
+        decoded = (0..<channels).map { _ in .allocate(capacity: framesPerPacket) }
+        list = AudioBufferList.allocate(maximumBuffers: channels)
     }
 
     deinit {
-        left.deallocate()
-        right.deallocate()
+        for channel in decoded { channel.deallocate() }
         free(list.unsafeMutablePointer)
     }
 
     /// One packet's frames, a buffer per channel: `framesPerPacket` of them from a packet the decoder can
     /// use. Nil when the converter made nothing (a packet it refused) or for an empty packet.
     public func decode(_ packet: Data) -> (left: [Float], right: [Float])? {
+        decodeChannels(packet).map { ($0[0], $0[1]) }
+    }
+
+    /// `decode`, whatever the channels.
+    func decodeChannels(_ packet: Data) -> [[Float]]? {
         guard !packet.isEmpty else { return nil }
-        return packet.withUnsafeBytes { raw -> (left: [Float], right: [Float])? in
+        return packet.withUnsafeBytes { raw -> [[Float]]? in
             feed.packet = raw.baseAddress
             feed.bytes = raw.count
             defer { feed.packet = nil; feed.bytes = 0 }
             let byteCount = UInt32(framesPerPacket * MemoryLayout<Float>.size)
-            list[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteCount, mData: left)
-            list[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteCount, mData: right)
+            for (i, channel) in decoded.enumerated() {
+                list[i] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteCount, mData: channel)
+            }
             var frames = UInt32(framesPerPacket)
             let status = AudioConverterFillComplexBuffer(converter.ref, decoderSupply, Unmanaged.passUnretained(feed).toOpaque(),
                                                          &frames, list.unsafeMutablePointer, nil)
             guard status == noErr || status == converterNoMoreInput, frames > 0 else { return nil }
             let n = Int(frames)
-            return (Array(UnsafeBufferPointer(start: left, count: n)), Array(UnsafeBufferPointer(start: right, count: n)))
+            return decoded.map { Array(UnsafeBufferPointer(start: $0, count: n)) }
         }
     }
 
@@ -91,9 +101,11 @@ public final class AudioDecoder {
 /// The packet the input proc hands the converter, once, with its description: memory of its own, since
 /// the converter reads the description after the proc returns.
 private final class DecoderFeed {
+    let channels: Int
     var packet: UnsafeRawPointer?
     var bytes = 0
     let description = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
+    init(channels: Int) { self.channels = channels }
     deinit { description.deallocate() }
 }
 
@@ -105,7 +117,7 @@ private let decoderSupply: AudioConverterComplexInputDataProc = { _, count, data
     }
     count.pointee = 1
     data.pointee.mNumberBuffers = 1
-    data.pointee.mBuffers.mNumberChannels = UInt32(AudioDecoder.channels)
+    data.pointee.mBuffers.mNumberChannels = UInt32(feed.channels)
     data.pointee.mBuffers.mDataByteSize = UInt32(feed.bytes)
     data.pointee.mBuffers.mData = UnsafeMutableRawPointer(mutating: packet)
     feed.description.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(feed.bytes))

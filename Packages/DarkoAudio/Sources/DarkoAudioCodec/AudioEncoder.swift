@@ -35,18 +35,24 @@ public final class AudioEncoder {
     private let converter: Converter
     private let maxPacketBytes: Int
     private let output: UnsafeMutableRawPointer
-    private let feed = EncoderFeed()
+    private let feed: EncoderFeed
 
     /// A converter from interleaved stereo Float32 at 48 kHz to AAC-ELD at 48 kHz, `framesPerPacket`
     /// (480 or 512) frames a packet.
-    public init(framesPerPacket: Int) throws {
-        let ch = UInt32(Self.channels)
+    public convenience init(framesPerPacket: Int) throws {
+        try self.init(framesPerPacket: framesPerPacket, channels: Self.channels, bitrate: Self.bitrate)
+    }
+
+    /// The same in `channels` channels at `bitrate` (`MonoAudioEncoder`).
+    init(framesPerPacket: Int, channels: Int, bitrate target: Int) throws {
+        feed = EncoderFeed(channels: channels)
+        let ch = UInt32(channels)
         let input = AudioStreamBasicDescription(mSampleRate: Self.sampleRate, mFormatID: kAudioFormatLinearPCM,
                                                 mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
                                                 mBytesPerPacket: 4 * ch, mFramesPerPacket: 1, mBytesPerFrame: 4 * ch,
                                                 mChannelsPerFrame: ch, mBitsPerChannel: 32, mReserved: 0)
-        converter = try Converter(from: input, to: eldFormat(framesPerPacket: framesPerPacket))
-        var rate = UInt32(Self.bitrate)
+        converter = try Converter(from: input, to: eldFormat(framesPerPacket: framesPerPacket, channels: channels))
+        var rate = UInt32(target)
         try check(AudioConverterSetProperty(converter.ref, kAudioConverterEncodeBitRate, UInt32(MemoryLayout<UInt32>.size), &rate),
                   "the bitrate")
 
@@ -79,10 +85,10 @@ public final class AudioEncoder {
         output.deallocate()
     }
 
-    /// One packet for exactly one block: `framesPerPacket` frames of interleaved stereo Float32. Nil for
+    /// One packet for exactly one block: `framesPerPacket` frames of interleaved Float32. Nil for
     /// a block of another size, or when the converter makes nothing.
     public func encode(_ block: [Float]) -> Data? {
-        guard block.count == framesPerPacket * Self.channels else { return nil }
+        guard block.count == framesPerPacket * feed.channels else { return nil }
         return block.withUnsafeBufferPointer { samples -> Data? in
             feed.samples = UnsafeRawPointer(samples.baseAddress)
             feed.frames = framesPerPacket
@@ -90,7 +96,7 @@ public final class AudioEncoder {
             var packets: UInt32 = 1
             var description = AudioStreamPacketDescription()
             var list = AudioBufferList(mNumberBuffers: 1,
-                                       mBuffers: AudioBuffer(mNumberChannels: UInt32(Self.channels),
+                                       mBuffers: AudioBuffer(mNumberChannels: UInt32(feed.channels),
                                                              mDataByteSize: UInt32(maxPacketBytes), mData: output))
             let status = AudioConverterFillComplexBuffer(converter.ref, encoderSupply, Unmanaged.passUnretained(feed).toOpaque(),
                                                          &packets, &list, &description)
@@ -108,8 +114,10 @@ public final class AudioEncoder {
 
 /// The block the input proc hands the converter, once.
 private final class EncoderFeed {
+    let channels: Int
     var samples: UnsafeRawPointer?
     var frames = 0
+    init(channels: Int) { self.channels = channels }
 }
 
 private let encoderSupply: AudioConverterComplexInputDataProc = { _, count, data, _, context in
@@ -118,7 +126,7 @@ private let encoderSupply: AudioConverterComplexInputDataProc = { _, count, data
         count.pointee = 0
         return converterNoMoreInput
     }
-    let channels = AudioEncoder.channels
+    let channels = feed.channels
     let frames = min(Int(count.pointee), feed.frames)
     count.pointee = UInt32(frames)
     data.pointee.mNumberBuffers = 1

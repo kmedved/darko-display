@@ -17,7 +17,8 @@ struct AudioControls: View {
             Toggle(isOn: Binding(get: { darko.audioMuted }, set: { model.setAudioMuted($0) })) {
                 Label("Mute on This Device", systemImage: "speaker.slash")
             }
-            .disabled(!darko.audioEnabled)
+            // (muted by itself while this device's microphone is open)
+            .disabled(!darko.audioEnabled || !model.microphoneUsers.isEmpty)
             Picker("Sound Source", selection: Binding(get: { darko.audioSource }, set: { model.setAudioSource($0) })) {
                 Text("Follow Shared Content").tag(AudioRequestSource.followSharedContent)
                 Text("Whole Mac").tag(AudioRequestSource.wholeMac)

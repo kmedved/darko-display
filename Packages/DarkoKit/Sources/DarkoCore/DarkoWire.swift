@@ -56,10 +56,12 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable, DarkoWireField {
     public static let appLaunch = DarkoFeatures(rawValue: 1 << 10)
     /// `HUMAN_TEXT_*` / `SECURE_INPUT_STATE` (Compose & Send).
     public static let humanText = DarkoFeatures(rawValue: 1 << 11)
+    /// `REMOTE_MIC_*` (this device as the Mac's microphone).
+    public static let remoteMic = DarkoFeatures(rawValue: 1 << 12)
     /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
     public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
                                             .menuBar, .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch,
-                                            .humanText]
+                                            .humanText, .remoteMic]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -218,6 +220,11 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case humanTextSend(DarkoHumanTextSend)
     case humanTextResult(DarkoHumanTextResult)
     case secureInputState(DarkoSecureInputState)
+    case remoteMicCaps(DarkoRemoteMicCaps)
+    case remoteMicStart(DarkoRemoteMicStart)
+    case remoteMicState(DarkoRemoteMicState)
+    case remoteMicAudio(DarkoRemoteMicAudio)
+    case remoteMicStop(DarkoRemoteMicStop)
     case unknown(sub: UInt8, body: [UInt8])
 
     private var payload: any DarkoWirePayload {
@@ -256,6 +263,11 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case let .humanTextSend(m): m
         case let .humanTextResult(m): m
         case let .secureInputState(m): m
+        case let .remoteMicCaps(m): m
+        case let .remoteMicStart(m): m
+        case let .remoteMicState(m): m
+        case let .remoteMicAudio(m): m
+        case let .remoteMicStop(m): m
         case .unknown: preconditionFailure("an unknown message has only its bytes")
         }
     }
@@ -314,6 +326,11 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case DarkoHumanTextSend.sub: try .humanTextSend(.init(wire: &r))
         case DarkoHumanTextResult.sub: try .humanTextResult(.init(wire: &r))
         case DarkoSecureInputState.sub: try .secureInputState(.init(wire: &r))
+        case DarkoRemoteMicCaps.sub: try .remoteMicCaps(.init(wire: &r))
+        case DarkoRemoteMicStart.sub: try .remoteMicStart(.init(wire: &r))
+        case DarkoRemoteMicState.sub: try .remoteMicState(.init(wire: &r))
+        case DarkoRemoteMicAudio.sub: try .remoteMicAudio(.init(wire: &r))
+        case DarkoRemoteMicStop.sub: try .remoteMicStop(.init(wire: &r))
         default: .unknown(sub: sub, body: Array(r.rest()))
         }
     }

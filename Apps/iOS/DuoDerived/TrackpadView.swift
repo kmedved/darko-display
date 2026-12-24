@@ -2,7 +2,8 @@
 // The click buttons are adapted from the same commit's app/DuoDesktop/KeyboardView.swift (`ClickColumn`,
 // `ClickButton`) and MacKeyboard.swift (`BandButton`, `ClickButtonsLayout`).
 // darko-display changes: backed by `DuoDerived.TrackpadEngine`; the glide decays per 60th of a second (`ScrollGlide`),
-// whatever the display's rate; a touch the system cancels lets a click button go.
+// whatever the display's rate; a touch the system cancels lets a click button go; two pads may share an engine, and one
+// can leave its fingers to a pinch (`PictureTouchpad`).
 import DuoDerived
 import QuartzCore
 import SwiftUI
@@ -11,7 +12,7 @@ import UIKit
 /// The trackpad panel: raw touches turned into `TrackpadEngine` calls. One finger moves; a tap clicks; two fingers
 /// tapping right-click; two fingers moving scroll (with a short glide after lift); a tap then touch and hold, then
 /// move, drags; with the Scroll button held, one finger scrolls. No drawn buttons: the whole pad clicks.
-final class TrackpadUIView: UIView {
+class TrackpadUIView: UIView {
     var engine: TrackpadEngine?
     private static let tapMaxDuration: TimeInterval = 0.3
     private static let tapMaxTravel: CGFloat = 8
@@ -19,7 +20,10 @@ final class TrackpadUIView: UIView {
     private var touches: Set<UITouch> = []
     private var startTime: TimeInterval = 0
     private var startPoint = CGPoint.zero
-    private var travel: CGFloat = 0
+    /// How far the fingers have moved since the first came down.
+    private(set) var travel: CGFloat = 0
+    /// The fingers down are someone else's gesture until they lift.
+    private var yielded = false
     private var maxTouches = 0
     private var pendingDrag = false
     private var lastCentroid = CGPoint.zero
@@ -67,6 +71,10 @@ final class TrackpadUIView: UIView {
         stopGlide()
         let now = event?.timestamp ?? CACurrentMediaTime()
         if touches.isEmpty {
+            // Another pad on this engine (the deck, the picture) lets go; the releases are this one's from here.
+            engine?.onReleaseAll?()
+            hookReleases()
+            yielded = false
             engine?.onFingerDown?(true)
             startTime = now
             startPoint = centroid(new)
@@ -86,7 +94,7 @@ final class TrackpadUIView: UIView {
     }
 
     override func touchesMoved(_ moved: Set<UITouch>, with event: UIEvent?) {
-        guard let engine else { return }
+        guard let engine, !yielded else { return }
         let now = event?.timestamp ?? CACurrentMediaTime()
         let c = centroid(touches)
         let dx = c.x - lastCentroid.x, dy = c.y - lastCentroid.y
@@ -190,6 +198,12 @@ final class TrackpadUIView: UIView {
         travel = .infinity
     }
 
+    /// The fingers down turned out to be another gesture's: nothing more of them reaches the Mac.
+    func yieldTouches() {
+        cancelGlideAndTouches()
+        yielded = true
+    }
+
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
             stopGlide()
@@ -202,8 +216,12 @@ final class TrackpadUIView: UIView {
     func attach(_ engine: TrackpadEngine) {
         guard self.engine !== engine else { return }
         self.engine = engine
-        engine.onReleaseAll = { [weak self] in self?.cancelGlideAndTouches() }
-        engine.onScrollReleased = { [weak self] in self?.stopGlide() }
+        hookReleases()
+    }
+
+    private func hookReleases() {
+        engine?.onReleaseAll = { [weak self] in self?.cancelGlideAndTouches() }
+        engine?.onScrollReleased = { [weak self] in self?.stopGlide() }
     }
 }
 

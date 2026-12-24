@@ -585,10 +585,20 @@ struct SettingsSheet: View {
                         .accessibilityIdentifier("darko.leftHandedToggle")
                     Toggle("Trackpad Mic Starts Dictation", isOn: $model.deckMicDictates)
                         .accessibilityIdentifier("darko.deckMicToggle")
+                    Toggle("Whole-Screen Touchpad", isOn: $model.wholeScreenTouchpad)
+                        .accessibilityIdentifier("darko.touchpadModeToggle")
                 } header: {
                     Text("Trackpad")
                 } footer: {
-                    Text("Left-handed puts the click buttons on the right. The mic opens a text field for the Mac, ready for a dictation keyboard; with this on it also starts Apple’s dictation, which stays on this device.")
+                    Text("Left-handed puts the click buttons on the right. The mic opens a text field for the Mac, ready for a dictation keyboard; with this on it also starts Apple’s dictation, which stays on this device. Whole-Screen Touchpad moves the Mac’s pointer from anywhere on the picture, instead of touching what is under your finger.")
+                }
+                Section {
+                    Toggle("Allow Mac to Start \(RemoteMicPill.device) Mic", isOn: $model.macMayStartMic)
+                        .accessibilityIdentifier("darko.allowAutoRemoteMic")
+                } header: {
+                    Text("Mac Microphone")
+                } footer: {
+                    Text("Hold the trackpad’s mic to use this device as your Mac’s microphone. With this on, a Mac whose Remote Mic is set to Always turns it on by itself when an app there listens. Darko must be open and unlocked; an orange Stop Mic button always shows while it is on.")
                 }
                 lockSection
                 pipSection

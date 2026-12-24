@@ -1,7 +1,8 @@
 // Adapted from Glass Act Apps/iPad/CanvasView.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
 // darko-display changes: the picture's frame comes from a `DarkoCore.PresentationMode`; touch goes through
-// `DuoDerived.DirectTouchEngine` and all input through the session's `InputGate`; Picture in Picture is fed from the
-// frames this view presents, or from a pump of its own in the background.
+// `DuoDerived.DirectTouchEngine`, or works a trackpad as large as the picture (`PictureTouchpad`), and all input goes
+// through the session's `InputGate`; Picture in Picture is fed from the frames this view presents, or from a pump of its
+// own in the background.
 import AVFoundation
 import DarkoCore
 import DuoDerived
@@ -63,7 +64,32 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// The cover picture moved (a finger in Vertical, two in Free): the new Mac point at the display's top-left.
     var onCoverOriginChanged: ((CGPoint) -> Void)?
     /// A band (view points) that takes no touches: the book pose's fold.
-    var deadBand: CGRect?
+    var deadBand: CGRect? { didSet { touchpadView?.deadBand = deadBand } }
+    /// Fingers on the picture work this trackpad instead of touching the Mac's screen (Whole-Screen Touchpad): one moves
+    /// the pointer, two scroll, a tap clicks. A pinch still zooms the fitted picture; a mouse or trackpad over the picture
+    /// is as ever.
+    var touchpad: TrackpadEngine? {
+        didSet {
+            guard touchpad !== oldValue else { return }
+            // Nothing held goes from one way of touching to the other.
+            releaseHeldInput()
+            oldValue?.releaseAll()
+            touchpadView?.removeFromSuperview()
+            touchpadView = touchpad.map { engine in
+                let pad = PictureTouchpad(frame: bounds)
+                pad.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                pad.deadBand = deadBand
+                pad.onTouch = { [weak self] in self?.claimKeyboardFocus() }
+                pad.attach(engine)
+                insertSubview(pad, belowSubview: keyboard)
+                return pad
+            }
+            for recognizer in touchRecognizers { recognizer.isEnabled = touchpad == nil }
+            // Its fingers are the pad's too until they turn out to pinch (`pinched`).
+            pinch.cancelsTouchesInView = touchpad == nil
+        }
+    }
+    private var touchpadView: PictureTouchpad?
     /// Hidden until the first exact keyframe (Strict Lossless on a stock host).
     var hidesPicture = false {
         didSet {
@@ -541,6 +567,20 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         relayout()
     }
 
+    /// A zoomed picture follows the touchpad's pointer: just far enough that it stays clear of the edges.
+    private func keepPointerInView() {
+        guard case .fit = presentation, zoom > 1, grid.width > 0, grid.height > 0 else { return }
+        let frame = pictureFrame, p = pointer, margin: CGFloat = 40
+        let at = CGPoint(x: frame.minX + CGFloat(p.x) / CGFloat(grid.width) * frame.width,
+                         y: frame.minY + CGFloat(p.y) / CGFloat(grid.height) * frame.height)
+        let dx = max(margin - at.x, 0) + min(bounds.width - margin - at.x, 0)
+        let dy = max(margin - at.y, 0) + min(bounds.height - margin - at.y, 0)
+        guard dx != 0 || dy != 0 else { return }
+        pan.x += dx
+        pan.y += dy
+        relayout()
+    }
+
     // MARK: - Cursor (metadata)
 
     private var localCursorActive: Bool {
@@ -553,6 +593,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let at = CACurrentMediaTime()
         localCursorAt = at
         cursorMoved()
+        if touchpad != nil { keepPointerInView() }
         if keyboardInset > 0 { updateKeyboardLift() }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.localCursorHold) { [weak self] in
             MainActor.assumeIsolated {
@@ -627,6 +668,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private let onePan = UIPanGestureRecognizer()
     private let twoFingerPan = UIPanGestureRecognizer()
     private let hold = UILongPressGestureRecognizer()
+    /// What fingers do to the Mac's screen, all but the pinch (it zooms this view): off while they work the touchpad.
+    private var touchRecognizers: [UIGestureRecognizer] = []
     private var twoFingerMode: TwoFingerMode = .undecided
     private enum TwoFingerMode { case undecided, scroll, zoom, moveCover }
     /// Each pan's translation as last consumed (they can't share one: the pinch's pan and a pointer's scroll overlap).
@@ -699,6 +742,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             g.name = "\(swipe)"
             addGestureRecognizer(g)
         }
+
+        touchRecognizers = (gestureRecognizers ?? []).filter { $0 !== pinch }
 
         // A trackpad's or mouse's scrolling (no touches: scroll events only).
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
@@ -954,9 +999,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             pinchAnchor = g.location(in: self)
         case .changed:
             // A zoom only while the fingers' pan hasn't gone anywhere much: two fingers scrolling spread a little too.
-            let travel = twoFingerPan.translation(in: self)
-            if twoFingerMode == .undecided, abs(g.scale - 1) > 0.15, hypot(travel.x, travel.y) < 16 {
+            let moved = twoFingerPan.translation(in: self)
+            let travel = touchpadView?.travel ?? hypot(moved.x, moved.y)
+            if twoFingerMode == .undecided, abs(g.scale - 1) > 0.15, travel < 16 {
                 twoFingerMode = .zoom
+                touchpadView?.yieldTouches()
             }
             guard twoFingerMode == .zoom else { return }
             // Zoom about the pinch's centre: the picture point under it stays put.
@@ -1168,6 +1215,55 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             send(InputKind.buttonUp, (p.x, p.y), a: pressed.clicks, b: pressed.button)
         }
         pointerButtons.removeAll()
+    }
+}
+
+/// The picture as one large trackpad (`CanvasView.touchpad`): the deck's own, with nothing drawn. It leaves a mouse's
+/// or trackpad's touches to the canvas, and touches nothing in the fold.
+final class PictureTouchpad: TrackpadUIView {
+    var deadBand: CGRect?
+    var onTouch: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        layer.cornerRadius = 0
+        // The canvas is the element, as ever.
+        isAccessibilityElement = false
+        accessibilityIdentifier = nil
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        super.point(inside: point, with: event) && deadBand?.contains(point) != true
+    }
+
+    /// The fingers (and Pencils) among `touches`; the rest go on to the canvas through `forward`.
+    private func fingers(_ touches: Set<UITouch>, _ forward: (UIResponder, Set<UITouch>) -> Void) -> Set<UITouch> {
+        let pointers = touches.filter { $0.type == .indirectPointer }
+        if !pointers.isEmpty, let next { forward(next, pointers) }
+        return touches.subtracting(pointers)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let fingers = fingers(touches) { $0.touchesBegan($1, with: event) }
+        guard !fingers.isEmpty else { return }
+        onTouch?()
+        super.touchesBegan(fingers, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let fingers = fingers(touches) { $0.touchesMoved($1, with: event) }
+        if !fingers.isEmpty { super.touchesMoved(fingers, with: event) }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let fingers = fingers(touches) { $0.touchesEnded($1, with: event) }
+        if !fingers.isEmpty { super.touchesEnded(fingers, with: event) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let fingers = fingers(touches) { $0.touchesCancelled($1, with: event) }
+        if !fingers.isEmpty { super.touchesCancelled(fingers, with: event) }
     }
 }
 

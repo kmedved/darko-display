@@ -120,7 +120,8 @@ enum Fixtures {
 
     /// A model with no identity, no Bonjour and no network (a dial's controller is wired but never started), over a
     /// fresh throwaway directory, pin file and defaults suite.
-    static func rig(_ name: String = #function, idleDirectLinks: Bool = false) -> Rig {
+    static func rig(_ name: String = #function, idleDirectLinks: Bool = false,
+                    microphone: (any RemoteMicCapturing)? = nil) -> Rig {
         let name = name.filter { $0.isLetter || $0.isNumber }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("darko-tests-\(name)", isDirectory: true)
@@ -137,7 +138,8 @@ enum Fixtures {
         let services = SessionModel.Services(loadsIdentity: false, browsesNearby: false,
                                              keepsIdleDirectLinks: idleDirectLinks, startsControllers: false,
                                              defaults: defaults, knownHosts: knownHosts, monitorsNetwork: false,
-                                             vault: vault, livePictureInPicture: false, pipHub: PiPHub())
+                                             vault: vault, livePictureInPicture: false, pipHub: PiPHub(),
+                                             microphone: microphone)
         return Rig(model: SessionModel(directory: directory, services: services), knownHosts: knownHosts, vault: vault,
                    defaults: defaults)
     }

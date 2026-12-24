@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- "Darko Microphone" (DarkoMicrophone.c), an AudioServerPlugIn: coreaudiod's DriverHelper loads it from
+	     /Library/Audio/Plug-Ins/HAL (scripts/darko-mic-driver, or Darko Host's menu, puts it there). -->
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Darko Microphone</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<!-- It runs in DriverHelper's sandbox and asks for nothing more: no network, no mach services, no IOKit. -->
+	<key>AudioServerPlugIn_SandboxSafe</key>
+	<true/>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>2DD3D1EB-01F5-4D75-80CC-6577FE432F8D</key>
+		<string>DarkoMicrophoneCreate</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<!-- kAudioServerPlugInTypeUUID -->
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>2DD3D1EB-01F5-4D75-80CC-6577FE432F8D</string>
+		</array>
+	</dict>
+</dict>
+</plist>

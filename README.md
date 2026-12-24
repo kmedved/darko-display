@@ -121,6 +121,21 @@ Two nearby links run Glass Act's QUIC unchanged (`Packages/DarkoDirect`, `NWPack
 - **Path priority:** USB → LAN → P2P Wi-Fi → Tailscale / MagicDNS, with the ICE relay pre-warmed in parallel and used only when all of them fail (`ConnectionPathSelector`). A nearby link proves nothing until its pinned QUIC handshake completes, so an already-connected relay stays warm as its standby until then.
 - **Same-key takeover:** when a device redials on a new path (a cable pulled, Wi-Fi to cellular), the Host lets its own key replace its established session at once instead of refusing it until the dead path's 30 s idle timeout (a small `vendor/glassact` change, `QUICSessionTakeoverTests`).
 
+### Remote Mac mic
+
+Your iPhone or iPad as the Mac's microphone (`DarkoFeatures.remoteMic`, `DARKO_EXT` `0x90`–`0x94`). Touch and hold the trackpad deck's mic, or choose **Use as Mac Mic** in the session controls or the Connection sheet. While it is on, an orange **Stop Mic** button always shows.
+
+- **How it gets there:** the device encodes its microphone as AAC-ELD (48 kHz mono, 32 kbps, 10 ms packets) and sends it over the session. Darko Host decodes it and hands it to **Darko Microphone**, a virtual input any Mac app can record from.
+- **The driver** (`Drivers/DarkoMicrophone`) is a small sandboxed `AudioServerPlugIn` with no networking. Darko Host carries it; nothing is installed until you choose **Remote Mic › Install Darko Microphone Driver…** in the Host's menu, or run `scripts/darko-mic-driver install`. Both need an administrator and restart Core Audio, and say what is using audio first. A signed driver takes sound only from a Darko Host signed by the same team.
+- **It ends for good** on a Stop, the app leaving the front, App Lock, the Mac locking or disconnecting, a call or another app taking the microphone, headphones coming or going, or dictation starting on the device. It never starts again by itself.
+- **The Mac's default microphone** switches to Darko Microphone for the session, never while another microphone is recording, and goes back after. The previous one is written down first, so a crash gives it back at the next launch. If you pick another microphone meanwhile, your choice stands.
+- **"Your Mac is listening"** shows when a Mac app records from Darko Microphone. The Host's **Remote Mic** mode is Off, Ask (the default) or Always. Always starts the mic by itself only if the device's own **Allow Mac to Start iPhone Mic** is on too (off by default), and Darko is open and unlocked.
+- **View-only keys and agents** never get it.
+
+**With Afterword** (Mac dictation): turn the mic on, then hold Afterword's own push-to-talk key (Right Option by default) as usual. Afterword uses the Mac's default microphone when no USB one is plugged in (a MacBook, a Mac mini). It prefers a USB microphone over a virtual one, so on a Mac that has one plugged in it keeps using that.
+
+**Whole-Screen Touchpad** (View menu, Connection sheet, Settings; off by default) makes the picture one large trackpad: one finger moves the pointer, two scroll, a tap clicks, a two-finger tap right-clicks, and tap-then-hold drags.
+
 ### Signaling Worker hardening
 
 - **Fleet enrollment, fail closed:** only Host keys listed in the Worker's `ALLOWED_HOST_FPS` secret may open a room (and so cause TURN credentials to be minted). With the secret missing, empty or invalid, every Host is refused. See [Server/SignalingWorker/README.md](Server/SignalingWorker/README.md#deploy).
@@ -134,7 +149,7 @@ Justfile               gen, build and test recipes (`just` lists them)
 Config/                xcconfigs (project, per app, signing, version, Sparkle), entitlements, the Mac apps' Info.plists
 Apps/
   MacHost/             Darko Host's extension: fidelity, audio, relay host, Auto-Unlock service, per-window Aa, menu bar
-                       mirror, Privacy Curtain, Direct Wireless, status menu
+                       mirror, Privacy Curtain, Direct Wireless, remote mic, status menu
   MacViewer/           Darko Viewer's extension: fidelity, audio, relay settings, Direct Wireless, All Screens,
                        Auto-Unlock, Privacy Curtain, iCloud host list
   iOS/                 Darko Display (SwiftUI): GlassActDerived/, DuoDerived/, Darko/
@@ -147,6 +162,7 @@ Packages/
   DarkoEngine/         DarkoHostEngine (macOS), DarkoViewerEngine: session glue on Glass Act's engines      MIT
   DarkoRelay/          zero-VPN path: signaling client, ICE packet transport, path selector (+ DarkoICE)    MIT
   DarkoDirect/         nearby links: NWPacketTransport, USB / Direct Wireless discovery, AWDL listener       MIT
+Drivers/DarkoMicrophone/  "Darko Microphone", the remote mic's virtual input (AudioServerPlugIn, C)          MIT
 Go/DarkoICE/           Pion ICE behind a C API → DarkoICE.xcframework (scripts/build-ice.sh); cmd/turnd     MIT
 Server/SignalingWorker/  Cloudflare Worker + Durable Object: signaling and TURN credentials (TypeScript)     MIT
 Tests/
@@ -154,6 +170,7 @@ Tests/
   DarkoDisplayUITests/ launch smoke tests (iPhone Duo simulator)
 scripts/
   build-ice.sh         Go/DarkoICE → Packages/DarkoRelay/Binaries/DarkoICE.xcframework (--if-needed skips when current)
+  darko-mic-driver     installs, removes or checks the Darko Microphone driver
   test-ios.sh          DarkoDisplayTests on three simulators at once
   xcode/bundle-notices.sh   build phase: licenses, notices and GLASSACT_COMMIT into every app bundle
 Licenses/              Duo Desktop's license, DarkoICE's third-party notices, darko-display's acknowledgements

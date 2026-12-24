@@ -1,8 +1,8 @@
 // DarkoEngine — one Host session's darko-display half: 3-mode fidelity on the engine queue, the Mac's sound on the darko
 // stream, the input freshness lease, Auto-Unlock, All Screens snapshots on the bulk stream, stopping an agent, opening
-// an app and typing composed text, and the bridges to the Host app's per-window Aa, menu mirror and Privacy Curtain,
-// whose Apache-2.0 halves stay behind closures here. The Host app's bridge forwards Glass Act's `HostSessionExtension`
-// seam here (Apps/Host/HostExtensionPoint.swift).
+// an app, typing composed text and the Viewer as the Mac's microphone, and the bridges to the Host app's per-window Aa,
+// menu mirror and Privacy Curtain, whose Apache-2.0 halves stay behind closures here. The Host app's bridge forwards
+// Glass Act's `HostSessionExtension` seam here (Apps/Host/HostExtensionPoint.swift).
 
 #if os(macOS)
 public import Foundation
@@ -27,8 +27,8 @@ import os
 ///   lease, in order;
 /// - the **lease queue**: the `INPUT_LEASE` heartbeat, so a slow encode tick never holds it up;
 /// - the **main actor**: session start and end, the capture target, the screen lock, the sound, and the answers of
-///   Auto-Unlock, All Screens, per-window Aa, the menu bar, the curtain and the session controls (agents, apps,
-///   composed text).
+///   Auto-Unlock, All Screens, per-window Aa, the menu bar, the curtain, the session controls (agents, apps, composed
+///   text) and the remote mic (its sound goes on from the engine queue).
 ///
 /// What they share is under `shared`'s lock, the lease under `leaseLock`; neither is ever taken while holding the other.
 /// Leases are issued and sent under `leaseLock`, so they go in the order they were issued.
@@ -61,6 +61,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var lockPollSeconds = 0.5
         /// With composed text in force, whether a password field has the keyboard is looked at this often.
         var secureInputPollSeconds = 0.5
+        /// While the Viewer is the Mac's microphone, whether its sound still comes, and it still may, is looked at this
+        /// often.
+        var remoteMicPollSeconds = 0.1
         /// One `OVERVIEW_THUMB` chunk per this interval on the bulk stream.
         var overviewChunkIntervalSeconds = DarkoStreamBulkPacer.defaultInterval
     }
@@ -81,6 +84,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     typealias LinkRTTLookup = @Sendable () -> (rttUS: UInt64, jitterUS: UInt64)?
     /// A display's current mode (default: CoreGraphics, `cgDisplayMode`). Any thread.
     typealias DisplayModeLookup = @Sendable (_ display: CGDirectDisplayID) -> DisplayMode?
+
+    /// Where a remote mic session's packets go, numbered from `seq` on (the engine queue).
+    public typealias RemoteMicSink = @Sendable (_ sessionID: UInt32, _ seq: UInt32, _ packets: [Data]) -> Void
 
     /// Whether a password field has the Mac's keyboard (default: `IsSecureEventInputEnabled`, any process's).
     typealias SecureInputLookup = @MainActor @Sendable () -> Bool
@@ -224,8 +230,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var dropLineLimiter = InputDropLineLimiter()
         var requestScaleChange: (@MainActor @Sendable (Int?) -> Void)?
         var onLog: (@Sendable (String) -> Void)?
+        /// The remote mic session on, as its sound needs it.
+        var remoteMic: RemoteMicLive?
 
         mutating func resetConnection() {
+            remoteMic = nil
             stream = nil
             sender = nil
             pacer = nil
@@ -246,6 +255,15 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             lastAudioState = nil
             menuEpoch &+= 1
         }
+    }
+    private struct RemoteMicLive {
+        var connection: UInt64
+        var sessionID: UInt32
+        var sink: RemoteMicSink
+        /// When its sound last came (`clock`), or it began.
+        var heardUS: UInt64
+        /// Maximum quiet gap before the session expires permanently.
+        var leaseUS: UInt64
     }
     private let shared = OSAllocatedUnfairLock(uncheckedState: Shared())
 
@@ -350,6 +368,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var appLaunchSerial: UInt64 = 0
     private var lastSecureInputSent: Bool?
     private var secureInputPoll: Task<Void, Never>?
+    /// The remote mic: the session on, what the Host app last said of the Mac's side, and what the Viewer was told.
+    private var remoteMic: DarkoRemoteMicStart?
+    private var remoteMicWatch: Task<Void, Never>?
+    private var remoteMicCaps: DarkoRemoteMicCaps?
+    private var lastRemoteMicCapsSent: DarkoRemoteMicCaps?
     /// A `CURTAIN_STATE` went since the last `EXT_HELLO` (from `onFeaturesNegotiated`, say).
     private var curtainSentSinceHello = false
 
@@ -424,6 +447,15 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// inputs. False: nothing typed (no Accessibility). Asked only once every refusal of `HUMAN_TEXT_SEND` passed. Set
     /// at launch.
     @MainActor public var onHumanText: (@Sendable (_ text: String, _ pressReturn: Bool) -> Bool)?
+
+    /// The Host app's microphone: one start in, once the session's own refusals passed (feature, peer, lock, codec);
+    /// `active` when the Mac's apps hear it from now on, or why not, and a note for the person.
+    @MainActor public var onRemoteMicStart: (@MainActor (DarkoRemoteMicStart)
+                                                 -> (status: DarkoRemoteMicStatus, note: String))?
+    /// That session's sound. Set at launch.
+    @MainActor public var onRemoteMicAudio: RemoteMicSink?
+    /// That session is over, whoever ended it: silence, and the Mac's own microphone again, before this returns.
+    @MainActor public var onRemoteMicStop: (@MainActor () -> Void)?
 
     // MARK: Init
 
@@ -788,9 +820,18 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             // Its stamp is judged at its arrival, on main.
             let receivedUS = arrival(arrivedUS)
             onMain { $0.humanTextRequested(send, connection: connection, receivedUS: receivedUS) }
+        case .remoteMicStart(let start):
+            let receivedUS = arrival(arrivedUS)
+            onMain { $0.remoteMicStartRequested(start, connection: connection, receivedUS: receivedUS) }
+        case .remoteMicAudio(let audio):
+            remoteMicHeard(audio, atUS: arrival(arrivedUS), connection: connection)
+        case .remoteMicStop(let stop):
+            // Nothing behind it on this ordered stream is heard, however long main takes.
+            shared.withLockUnchecked { s in if s.remoteMic?.sessionID == stop.sessionID { s.remoteMic = nil } }
+            onMain { $0.remoteMicStopRequested(stop, connection: connection) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
              .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .agentStatus, .appList,
-             .appLaunchResult, .humanTextResult, .secureInputState, .unknown:
+             .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState, .unknown:
             break   // Host → Viewer messages, or a newer Viewer's
         }
     }
@@ -994,6 +1035,38 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             l.linkRTT = nil
         }
         engine = nil
+    }
+
+    /// `REMOTE_MIC_AUDIO` (engine queue), which arrived `atUS`: on to the Host app without a stop at main. Dropped
+    /// without `.remoteMic` and `.inputLease` in force, without a fresh lease stamp, or without a matching live session.
+    /// Expiration is checked atomically before accepting the packet so a late packet can never silently revive a
+    /// session whose lease already elapsed before the watchdog polled.
+    private func remoteMicHeard(_ audio: DarkoRemoteMicAudio, atUS: UInt64, connection: UInt64) {
+        guard shared.withLockUnchecked({ $0.activeFeatures.contains([.remoteMic, .inputLease]) }),
+              leaseGate(for: connection)?.isLeaseFresh(generation: audio.leaseGeneration, token: audio.leaseToken,
+                                                       nowUS: atUS) == true else { return }
+        enum Action { case deliver(RemoteMicSink), expired, ignore }
+        let action = shared.withLockUnchecked { s -> Action in
+            guard var live = s.remoteMic, live.connection == connection, live.sessionID == audio.sessionID else {
+                return .ignore
+            }
+            if atUS > live.heardUS, atUS - live.heardUS > live.leaseUS {
+                s.remoteMic = nil
+                return .expired
+            }
+            live.heardUS = max(live.heardUS, atUS)
+            s.remoteMic = live
+            return .deliver(live.sink)
+        }
+        switch action {
+        case .deliver(let sink):
+            sink(audio.sessionID, audio.seq, audio.packets.map { Data($0) })
+        case .expired:
+            let sessionID = audio.sessionID
+            onMain { $0.expireRemoteMicIfCurrent(connection: connection, sessionID: sessionID) }
+        case .ignore:
+            break
+        }
     }
 
     // MARK: - Input freshness lease (engine queue; the heartbeat on the lease queue)
@@ -1405,6 +1478,8 @@ extension DarkoHostSession {
     /// That session ended (main): no more sound, nothing more sent, the engine released.
     public func sessionEnded() {
         guard sessionActive else { return }
+        endRemoteMic(.off)
+        lastRemoteMicCapsSent = nil
         sessionActive = false
         let (sender, pacer) = shared.withLockUnchecked { s -> (AudioStreamSender?, DarkoStreamBulkPacer?) in
             let ended = (s.sender, s.pacer)
@@ -1501,6 +1576,8 @@ extension DarkoHostSession {
         unlockService?.lockChanged(locked: locked)
         reevaluateAudio()
         publishLockState()
+        if locked { endRemoteMic(.locked) }
+        publishRemoteMicCaps()
     }
 
     private func makePipeline() -> AudioPipeline {
@@ -1516,7 +1593,9 @@ extension DarkoHostSession {
     /// curtain's state unless that handler sent one.
     private func viewerSaidHello(connection: UInt64) {
         guard sessionActive, shared.withLockUnchecked({ $0.connection }) == connection else { return }
-        refreshInputViewOnly()
+        if !activeFeatures.contains([.remoteMic, .inputLease]) { endRemoteMic(.disabledOnHost) }
+        lastRemoteMicCapsSent = nil
+        refreshInputViewOnly()   // (the remote mic's caps go with it)
         publishAudioState()
         lastLockState = nil
         publishLockState()
@@ -1782,6 +1861,10 @@ extension DarkoHostSession {
         return relayed || stream?.pathInfo.route == .relayed
     }
 
+    /// The Host app's approvals changed (main): a peer made View Only loses what only a person who may control the Mac
+    /// has, at once.
+    public func peerAccessChanged() { refreshInputViewOnly() }
+
     /// Main's View Only verdict for the session's peer, handed to the engine queue's input filter (main): its INPUT is
     /// refused before the lease gate tracks a button or key. On a change to View Only, whatever this session still
     /// held is let go of at once (the Host app can switch a key mid-press). Agents are not refused here: their input
@@ -1796,6 +1879,7 @@ extension DarkoHostSession {
             l.viewOnlyRefreshQueued = false
             return became
         }
+        checkRemoteMicPeer()
         guard became else { return }
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -2317,6 +2401,130 @@ extension DarkoHostSession {
     private func stopSecureInputPoll() {
         secureInputPoll?.cancel()
         secureInputPoll = nil
+    }
+
+    // MARK: - The Viewer as the Mac's microphone (main; its sound on the engine queue)
+
+    /// The Mac's side of the remote mic (the driver, an app listening, the owner's mode), at each change: sent with
+    /// `.remoteMic` in force, and again after each `EXT_HELLO`. `active` and `canUse` are the session's own. A session
+    /// on ends with the driver, or with the mode off.
+    public func sendRemoteMicCaps(_ caps: DarkoRemoteMicCaps) {
+        remoteMicCaps = caps
+        if caps.mode == .off {
+            endRemoteMic(.disabledOnHost)
+        } else if !caps.driverInstalled {
+            endRemoteMic(.driverMissing)
+        }
+        publishRemoteMicCaps()
+    }
+
+    /// The Host app's microphone stopped working mid-session.
+    public func remoteMicFailed(note: String) { endRemoteMic(.failed, note: note) }
+
+    private func publishRemoteMicCaps() {
+        guard let connection = liveConnection(with: [.remoteMic, .inputLease]), let host = remoteMicCaps else { return }
+        var caps = host
+        caps.flags.subtract([.active, .canUse])
+        caps.activeSessionID = remoteMic?.sessionID ?? 0
+        if remoteMic != nil { caps.flags.insert(.active) }
+        if isRestrictedPeer(peer) {
+            // Nor what the Mac's apps are doing.
+            caps = DarkoRemoteMicCaps(flags: caps.flags.subtracting(.listeningNow), mode: caps.mode,
+                                      reason: "This device may only watch this Mac.")
+        } else if caps.mode != .off, !screenLocked, onRemoteMicStart != nil {
+            caps.flags.insert(.canUse)
+        }
+        guard caps != lastRemoteMicCapsSent else { return }
+        lastRemoteMicCapsSent = caps
+        sendExtension(.remoteMicCaps(caps), connection: connection)
+    }
+
+    /// One `REMOTE_MIC_START` (main), which arrived at `receivedUS` (the lease's clock). Requires `.inputLease` and a
+    /// fresh lease stamp before switching the Mac's microphone; takes the place of a session already on only once valid.
+    private func remoteMicStartRequested(_ start: DarkoRemoteMicStart, connection: UInt64, receivedUS: UInt64) {
+        guard isCurrent(connection) else { return }
+        let leaseMs = min(max(start.leaseTTLMs, DarkoRemoteMicStart.leaseRange.lowerBound),
+                          DarkoRemoteMicStart.leaseRange.upperBound)
+        var (status, note) = (DarkoRemoteMicStatus.failed, "")
+        if let refusal = controlRefusal([.remoteMic, .inputLease], connection: connection,
+                                        handled: onRemoteMicStart != nil && onRemoteMicAudio != nil) {
+            status = refusal.status(.disabledOnHost, .notAllowed, .locked)
+        } else if leaseGate(for: connection)?.isLeaseFresh(generation: start.leaseGeneration, token: start.leaseToken,
+                                                           nowUS: receivedUS) != true {
+            status = .leaseExpired
+        } else if start.sessionID != 0, start.codec == DarkoRemoteMicStart.aacELDMono48k, start.framesPerPacket == 480,
+                  let handler = onRemoteMicStart, let sink = onRemoteMicAudio {
+            endRemoteMic(.off)
+            (status, note) = handler(start)
+            if status == .active {
+                remoteMic = start
+                let leaseUS = UInt64(leaseMs) * 1000
+                let live = RemoteMicLive(connection: connection, sessionID: start.sessionID, sink: sink,
+                                         heardUS: clock(), leaseUS: leaseUS)
+                shared.withLockUnchecked { $0.remoteMic = live }
+                watchRemoteMic(connection: connection)
+            }
+        }
+        say("darko: remote mic \(status == .active ? "on" : "refused (\(status))")")
+        sendExtension(.remoteMicState(DarkoRemoteMicState(seq: start.seq, sessionID: start.sessionID, status: status,
+                                                          leaseGrantedMs: status == .active ? leaseMs : 0, note: note)),
+                      connection: connection)
+        publishRemoteMicCaps()
+    }
+
+    private func remoteMicStopRequested(_ stop: DarkoRemoteMicStop, connection: UInt64) {
+        guard isCurrent(connection), stop.sessionID == remoteMic?.sessionID else { return }
+        say("darko: remote mic: the viewer stopped it (\(stop.reason))")
+        endRemoteMic(.off)
+    }
+
+    /// The peer may have been made View Only (main): no microphone, and no word of who listens.
+    private func checkRemoteMicPeer() {
+        if remoteMic != nil, isRestrictedPeer(peer) { endRemoteMic(.notAllowed) }
+        publishRemoteMicCaps()
+    }
+
+    private func expireRemoteMicIfCurrent(connection: UInt64, sessionID: UInt32) {
+        guard isCurrent(connection), remoteMic?.sessionID == sessionID else { return }
+        endRemoteMic(.leaseExpired)
+    }
+
+    /// The session ends once its sound hasn't come for its granted lease, or its peer no longer may.
+    private func watchRemoteMic(connection: UInt64) {
+        let every = max(options.remoteMicPollSeconds, 0.01)
+        remoteMicWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(every))
+                guard !Task.isCancelled, let self else { return }
+                self.checkRemoteMicPeer()
+                let now = self.clock()
+                let expiredID = self.shared.withLockUnchecked { s -> UInt32? in
+                    guard let live = s.remoteMic, live.connection == connection,
+                          now > live.heardUS, now - live.heardUS > live.leaseUS else { return nil }
+                    s.remoteMic = nil
+                    return live.sessionID
+                }
+                if let expiredID { self.expireRemoteMicIfCurrent(connection: connection, sessionID: expiredID) }
+            }
+        }
+    }
+
+    /// The one way a session ends (main): nothing more of its sound, the Mac's own microphone again, then the Viewer is
+    /// told.
+    private func endRemoteMic(_ status: DarkoRemoteMicStatus, note: String = "") {
+        guard let ended = remoteMic else { return }
+        remoteMic = nil
+        remoteMicWatch?.cancel()
+        remoteMicWatch = nil
+        let connection = shared.withLockUnchecked { s -> UInt64 in
+            s.remoteMic = nil
+            return s.connection
+        }
+        onRemoteMicStop?()
+        say("darko: remote mic off (\(status))")
+        sendExtension(.remoteMicState(DarkoRemoteMicState(seq: ended.seq, sessionID: ended.sessionID, status: status,
+                                                          note: note)), connection: connection)
+        publishRemoteMicCaps()
     }
 }
 

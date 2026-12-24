@@ -5,6 +5,7 @@ import DarkoCore
 import DuoDerived
 import Foundation
 import Observation
+import UIKit
 
 @MainActor @Observable
 final class SessionPresentationModel {
@@ -103,6 +104,10 @@ final class SessionPresentationModel {
 
     /// The deck's mic, and Compose in the controls: the Host takes composed text.
     var offersCompose: Bool { model.offers(.humanText) }
+
+    /// The trackpad that fingers on the picture work, when the whole screen is one (nil: they touch the Mac's screen). Not
+    /// on the cover, where they move the picture itself.
+    var wholeScreenTouchpad: TrackpadEngine? { model.wholeScreenTouchpad && !layout.isCover ? trackpad : nil }
 
     /// The 2× button has a fitted picture to magnify (Follow Pointer already is; the cover shows 1:1).
     var canZoom: Bool { if case .fit = presentation { true } else { false } }
@@ -242,10 +247,19 @@ final class SessionPresentationModel {
         if !on { canvas?.becomeFirstResponder() }
     }
 
-    /// The deck's mic: Compose & Send opens for the keyboard's dictation, or starts Apple's (`deckMicDictates`).
+    /// The deck's mic: Compose & Send opens for the keyboard's dictation, or starts Apple's (`deckMicDictates`). While
+    /// this device is the Mac's microphone, a tap stops that.
     func deckMicTapped() {
+        guard !model.remoteMic.isOn else { return model.remoteMic.stop() }
         setComposing(true)
         if model.deckMicDictates { model.dictation.start() }
+    }
+
+    /// The deck's mic held: this device is the Mac's microphone from now on (or not any more).
+    func deckMicHeld() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        guard !model.remoteMic.isOn else { return model.remoteMic.stop() }
+        model.remoteMic.start()
     }
 
     // MARK: Windows and zoom

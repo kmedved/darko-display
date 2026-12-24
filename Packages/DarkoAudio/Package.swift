@@ -43,10 +43,14 @@ let package = Package(
         // AAC-ELD through AudioToolbox: the Host's encoder and the Viewer's decoder. Knows nothing of
         // the wire.
         .target(name: "DarkoAudioCodec", swiftSettings: strictLibrary),
-        .target(name: "DarkoAudioHost", dependencies: ["DarkoAudioWire", "DarkoAudioCodec"], swiftSettings: strictLibrary),
+        // The Mac's virtual microphone's ring and feed format (C, header-only: Drivers/DarkoMicrophone has the headers).
+        .target(name: "DarkoMicRingBuffer"),
+        .target(name: "DarkoAudioHost", dependencies: ["DarkoAudioWire", "DarkoAudioCodec", "DarkoMicRingBuffer"],
+                swiftSettings: strictLibrary),
         .target(name: "DarkoAudioPlayout", dependencies: ["DarkoAudioWire", "DarkoAudioCodec"], swiftSettings: strictLibrary),
         .testTarget(name: "DarkoAudioTests",
                     dependencies: ["DarkoAudioWire", "DarkoAudioCodec", "DarkoAudioHost", "DarkoAudioPlayout",
+                                   "DarkoMicRingBuffer",
                                    .product(name: "DarkoCore", package: "DarkoKit")],
                     swiftSettings: strict),
     ],

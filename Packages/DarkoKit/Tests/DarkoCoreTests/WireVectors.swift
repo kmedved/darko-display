@@ -17,7 +17,7 @@ let madeUpWord = utf8("pretend-word-42")
 enum WireVectors {
     /// Every message with its exact body.
     static let golden: [(DarkoExtMessage, [UInt8])] = [
-        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x0F, 0x00, 0x00, 0x01, 0x01]),
+        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x1F, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: [.fidelity, .audio], codecs: [DarkoWire.Codec.aacELD])),
          [0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: .fidelity, codecs: [])),
@@ -168,7 +168,7 @@ enum WireVectors {
         (.humanTextResult(DarkoHumanTextResult(seq: 0x0102, status: .secureField)), [0x87, 0x02, 0x01, 0x02]),
         (.secureInputState(DarkoSecureInputState(secure: true)), [0x88, 0x01]),
         (.secureInputState(DarkoSecureInputState(secure: false)), [0x88, 0x00]),
-    ]
+    ] + remoteMicGolden
 
     /// An older Viewer's `MENUBAR_INVOKE`, which ends at the title.
     static let legacyInvoke: [UInt8] = [0x62, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03, 0x08, 0x07, 0x00, 0x00, 0x02, 0x03,
@@ -191,6 +191,7 @@ enum WireVectors {
         ([0x80, 0xFF, 0, 0], .agentStatus(DarkoAgentStatus(flags: .known))),
         ([0x86, 1, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x61],
          .humanTextSend(DarkoHumanTextSend(seq: 1, text: "a", pressReturn: false)!)),
+        ([0x90, 0xFF, 1, 1, 0, 0, 0, 0, 0], .remoteMicCaps(DarkoRemoteMicCaps(flags: .known, mode: .ask))),
     ]
 
     private static let unlock = [0x21, 1, 0, 2, 0, 15, 0] + madeUpWord + bytes(0, 241)
@@ -216,7 +217,7 @@ enum WireVectors {
         [0x86, 1, 0, 1] + bytes(0, 8) + [0x00, 0x10] + bytes(0x61, 4096),
         [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0x07, 0x1B], // control characters read; the Host answers `invalidText`
         [0x86, 1, 0, 0] + bytes(0, 8) + [0, 0], // so does nothing to type
-    ]
+    ] + remoteMicEdges
 
     /// Bodies a decoder refuses for a value (every short body is refused too: `everyShorterBodyIsMalformed`).
     static let malformed: [[UInt8]] = [
@@ -299,5 +300,5 @@ enum WireVectors {
         [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0xC3, 0x28], // not UTF-8
         [0x87, 1, 0, 9], // status 9
         [0x88, 2], // secure 2
-    ]
+    ] + remoteMicMalformed
 }

@@ -120,7 +120,7 @@ struct SourceMenu: View {
 }
 
 struct ViewMenu: View {
-    let model: SessionModel
+    @Bindable var model: SessionModel
 
     var body: some View {
         Menu {
@@ -132,6 +132,9 @@ struct ViewMenu: View {
             if model.source.isFitted {
                 Text("Follow Pointer shows the Mac’s display at Scale.")
             }
+            Toggle("Whole-Screen Touchpad", systemImage: "rectangle.and.hand.point.up.left",
+                   isOn: $model.wholeScreenTouchpad)
+                .accessibilityIdentifier("darko.touchpadModeToggle")
         } label: {
             Label(model.view == .fit ? "View: Fit" : "View: Follow Pointer",
                   systemImage: model.view == .fit ? "arrow.down.right.and.arrow.up.left" : "scope")

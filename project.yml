@@ -9,8 +9,9 @@
 # bundles); see Config/Project.xcconfig for the rest.
 #
 # Three apps, each compiled from upstream's app sources in vendor/glassact plus our own (each bundles every license and
-# notice through scripts/xcode/bundle-notices.sh; Licenses/ is only a file group):
+# notice through scripts/xcode/bundle-notices.sh; Licenses/ is only a file group), and the Host's audio driver:
 #   DarkoHost     (macOS 14.4)  vendor/glassact/Apps/{Host,Shared} + Apps/MacHost + Apps/MacShared
+#   DarkoMicrophone (macOS 14.4)  Drivers/DarkoMicrophone, carried in Darko Host
 #   DarkoViewer   (macOS 15.5)  vendor/glassact/Apps/{Viewer,Shared} + Apps/MacViewer + Apps/MacShared
 #   DarkoDisplay  (iOS 27.0)    Apps/iOS + two leaf files of vendor/glassact/Apps/iPad
 # Upstream's default extension factories (Host/ViewerExtensions+Default.swift) are excluded: Apps/MacHost and
@@ -74,6 +75,35 @@ fileGroups:
   - Justfile
 
 targets:
+  # "Darko Microphone", the virtual input a Viewer's voice comes out of: an AudioServerPlugIn in C, carried in Darko
+  # Host.app and copied to /Library/Audio/Plug-Ins/HAL only when asked (Darko Host's menu, scripts/darko-mic-driver).
+  # It is signed with the Host's own identity; it takes sound only from a Host of the same team.
+  DarkoMicrophone:
+    type: bundle
+    platform: macOS
+    deploymentTarget: "14.4"
+    sources:
+      - path: Drivers/DarkoMicrophone
+        excludes: [Info.plist]
+    dependencies:
+      - sdk: CoreAudio.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_NAME: DarkoMicrophone
+        PRODUCT_BUNDLE_IDENTIFIER: $(DARKO_BUNDLE_PREFIX).microphone
+        WRAPPER_EXTENSION: driver
+        INFOPLIST_FILE: Drivers/DarkoMicrophone/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: ""
+        ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
+        GCC_C_LANGUAGE_STANDARD: c11
+        GCC_TREAT_WARNINGS_AS_ERRORS: YES
+        WARNING_CFLAGS: ["-Wall", "-Wextra"]
+        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", 'DARKO_MIC_BUNDLE_PREFIX=\"$(DARKO_BUNDLE_PREFIX)\"']
+
   DarkoHost:
     type: application
     platform: macOS
@@ -96,6 +126,13 @@ targets:
       # What both Mac apps share: the fleet command line's parts, the menu items.
       - path: Apps/MacShared
     dependencies:
+      - target: DarkoMicrophone
+        link: false
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/Audio/Plug-Ins/HAL
       - package: glassact
         product: GlassAct
       - package: Sparkle
@@ -227,9 +264,12 @@ targets:
         product: SillMenuUI
       - package: DarkoEngine
         product: DarkoViewerEngine
-      # Also linked through DarkoViewerEngine; explicit so Picture in Picture (Apps/iOS/Darko/PiP) can import it.
+      # Also linked through DarkoViewerEngine; explicit so Picture in Picture (Apps/iOS/Darko/PiP) and the microphone
+      # (Apps/iOS/Darko/RemoteMicEngine.swift) can import them.
       - package: DarkoAudio
         product: DarkoAudioPlayout
+      - package: DarkoAudio
+        product: DarkoAudioCodec
       - package: DarkoRelay
         product: DarkoRelay
       # USB and Direct Wireless: the nearby links' browse, transport and upgrade policy.

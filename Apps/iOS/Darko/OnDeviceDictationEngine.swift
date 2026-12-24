@@ -21,6 +21,9 @@ final class OnDeviceDictationEngine {
     private(set) var problem: String?
     /// The phrase being said, as understood so far; `final`: it won't change again.
     @ObservationIgnored var onText: ((_ text: String, _ final: Bool) -> Void)?
+    /// It is about to start: whatever else has the microphone gives it up, and `microphoneFree` waits until it has.
+    @ObservationIgnored var onStart: (() -> Void)?
+    @ObservationIgnored var microphoneFree: (() async -> Void)?
     /// The microphone is about to open, or has closed.
     @ObservationIgnored var onListening: ((Bool) -> Void)?
 
@@ -29,6 +32,11 @@ final class OnDeviceDictationEngine {
     @ObservationIgnored private var last: Task<Void, Never>?
     /// Stops listening and keeps what was said.
     @ObservationIgnored private var finish: (() async -> Void)?
+    /// The dictation active across any window, so another window's Remote Mic can cancel it and wait for release.
+    private static weak var active: OnDeviceDictationEngine?
+
+    static func cancelActive() { active?.cancel() }
+    static func waitUntilClosed() async { await active?.microphoneClosed() }
 
     private struct Problem: Error { var text: String }
 
@@ -42,11 +50,15 @@ final class OnDeviceDictationEngine {
 
     func start() {
         guard run == nil else { return }
+        if let other = Self.active, other !== self { other.cancel() }
+        Self.active = self
+        onStart?()
         problem = nil
         state = .preparing
         let before = last
         let task = Task { [weak self] in
             await before?.value
+            await self?.microphoneFree?()
             do {
                 try await self?.listen()
             } catch {
@@ -66,6 +78,9 @@ final class OnDeviceDictationEngine {
         run.cancel()
         ended()
     }
+
+    /// Waits until a dictation that was stopped has let go of the microphone.
+    func microphoneClosed() async { await last?.value }
 
     private func ended() {
         run = nil
