@@ -134,6 +134,22 @@ struct CoverWindowTests {
         #expect(CoverWindow.keepVisible(CGPoint(x: 0, y: 0), tapY: 100, keyboardTop: 400) == .zero)
     }
 
+    /// A shared window sized for the touchable area (372 pt beside the strip) sits in it, not under the strip; with the
+    /// keyboard up its foot still comes above the keyboard, and it stays beside the strip. Anything wider is a screen.
+    @Test func aWindowSizedForTheTouchableAreaSitsInIt() {
+        let beside = CGRect(x: 0, y: 20, width: 372, height: 624)
+        let window = beside.size
+        let place = CGPoint(x: 0, y: -20)
+        #expect(CoverWindow.dialogSpot(mac: window, display: display, touchable: beside) == place)
+        #expect(CoverWindow.verticalClamp(CGPoint(x: 9, y: 99), mac: window, display: display, touchable: beside) == place)
+        #expect(CoverWindow.verticalClamp(CGPoint(x: 0, y: 10_000), mac: window, display: display, touchable: beside,
+                                          keyboardTop: 400) == CGPoint(x: 0, y: 224))
+        let smaller = CoverWindow.dialogSpot(mac: CGSize(width: 300, height: 400), display: display, touchable: beside)
+        #expect(smaller == CGPoint(x: -36, y: -132), "centred in it")
+        let wide = CGSize(width: 460, height: 400)
+        #expect(CoverWindow.dialogSpot(mac: wide, display: display, touchable: beside).x == -3, "centred on the display")
+    }
+
     @Test func stripPlacement() {
         let free = CoverStripLayout.place(display: display, stripOnRight: true, keyboardTop: nil)
         #expect(free.arrangement == .twoGroups)

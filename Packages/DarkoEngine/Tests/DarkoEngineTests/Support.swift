@@ -400,6 +400,11 @@ final class TestDarkoStream: DarkoStreamTransport, Sendable {
             $0.type == DarkoStreamType.menuTree.rawValue ? DarkoMenuBarTree.decode(body: $0.body) : nil
         }
     }
+    var bulkAppLists: [DarkoAppList] {
+        Self.frames(bulkSent).compactMap {
+            $0.type == DarkoStreamType.appList.rawValue ? DarkoAppList.decode(body: $0.body) : nil
+        }
+    }
 }
 
 private extension OverviewThumbChunk {
@@ -572,6 +577,13 @@ final class Gate {
     }
 }
 
+/// What a handler reads as it stands then (main).
+@MainActor
+final class Flag {
+    var value: Bool
+    init(_ value: Bool) { self.value = value }
+}
+
 // MARK: - The rig
 
 struct TestInput: Equatable, Sendable {
@@ -592,6 +604,7 @@ final class Rig {
         var o = DarkoHostSession.Options.forTests
         o.inputLeaseAutoHeartbeat = false
         o.lockPollSeconds = 0.05
+        o.secureInputPollSeconds = 0.05
         o.overviewChunkIntervalSeconds = 0.02
         return o
     }
@@ -626,17 +639,22 @@ final class Rig {
     private(set) var curtainStates: [DarkoCurtainState] = []
     private(set) var unlockResults: [DarkoUnlockResult] = []
     private(set) var pauses: [ViewerInputPauseReason] = []
+    private(set) var appLists: [DarkoAppList] = []
+    private(set) var launchResults: [DarkoAppLaunchResult] = []
+    private(set) var textResults: [DarkoHumanTextResult] = []
     /// The Host's gate each time the Viewer's reopened.
     private(set) var resumedOn: [HostInputLeaseGate?] = []
 
     /// `arrivalsOnClock`: the Host judges each arrival as stamped, on the lease clock (the pair's control reads arrive
     /// on it). `sendControl`: the lease queue's direct send. `displayMode`: the Host's display modes (none known).
+    /// `isSecureInput`: whether a password field has the Mac's keyboard (never).
     init(_ label: String, options: DarkoHostSession.Options = Rig.options, viewerFeatures: DarkoFeatures = .all,
          audio: Bool = false, peer: DarkoPeer = DarkoPeer(),
          capturer: any OverviewCapturing = FakeCapturer(displays: [], imageBytes: 0), path: PacketPathInfo = .directUDP,
          linkRTT: DarkoHostSession.LinkRTTLookup? = nil, arrivalsOnClock: Bool = false,
          sendControl: (@Sendable (Data) -> Void)? = nil,
          displayMode: @escaping DarkoHostSession.DisplayModeLookup = { _ in nil },
+         isSecureInput: @escaping DarkoHostSession.SecureInputLookup = { false },
          makeAudioSource: DarkoHostSession.AudioSourceMaker? = nil) {
         let queue = DispatchQueue(label: "test.engine.\(label)")
         let clock = clock, viewerLog = viewerLog, hostLog = hostLog, bulkTimes = bulkTimes
@@ -655,7 +673,7 @@ final class Rig {
         let host = DarkoHostSession(encodeQueue: queue, options: options, makeAudioSource: makeAudioSource,
                                     clock: { clock.nowUS }, arrivalsOnClock: arrivalsOnClock,
                                     overviewCapturer: capturer, screenRecordingAllowed: { true },
-                                    displayMode: displayMode)
+                                    displayMode: displayMode, isSecureInput: isSecureInput)
         host.onLog = { hostLog.append($0) }
         host.sessionBegan(darkoStream: stream, peer: peer)
         configure = { [weak host] engine in
@@ -678,6 +696,9 @@ final class Rig {
         viewer.onOverviewThumb = { [weak self] in self?.thumbs.append($0) }
         viewer.onCurtainState = { [weak self] in self?.curtainStates.append($0) }
         viewer.onUnlockResult = { [weak self] in self?.unlockResults.append($0) }
+        viewer.onAppList = { [weak self] in self?.appLists.append($0) }
+        viewer.onAppLaunchResult = { [weak self] in self?.launchResults.append($0) }
+        viewer.onHumanTextResult = { [weak self] in self?.textResults.append($0) }
         viewer.onInputLeasePaused = { [weak self] in self?.pauses.append($0) }
         viewer.onInputLeaseResumed = { [weak self] in self?.resumedOn.append(self?.host.inputLeaseStatus) }
         onQueue { [configure] pair in

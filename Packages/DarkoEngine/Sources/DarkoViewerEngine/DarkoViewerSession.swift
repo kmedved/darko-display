@@ -1,6 +1,6 @@
 // DarkoEngine — the Viewer side of darko-display's extensions: the fidelity mode, the Mac's sound, Auto-Unlock, All
-// Screens, per-window Aa, the input freshness lease, the Mac's menu bar, the Privacy Curtain and Picture in Picture's
-// sound, for DarkoViewer (Mac) and DarkoDisplay (iOS).
+// Screens, per-window Aa, the input freshness lease, the Mac's menu bar, the Privacy Curtain, stopping an agent,
+// opening an app, typing composed text and Picture in Picture's sound, for DarkoViewer (Mac) and DarkoDisplay (iOS).
 
 import Foundation
 public import Observation
@@ -81,6 +81,10 @@ public final class DarkoViewerSession {
     public private(set) var windowAaState: DarkoWindowAaState?
     /// The Host's last `CURTAIN_STATE` (nil before any this connection).
     public private(set) var curtainState: DarkoCurtainState?
+    /// The Host's last `AGENT_STATUS` (nil before any this connection).
+    public private(set) var agentStatus: DarkoAgentStatus?
+    /// A password field has the Mac's keyboard (`SECURE_INPUT_STATE`): composed text is refused.
+    public private(set) var hostSecureInputActive = false
     /// Picture in Picture as the app last set it (`setPictureInPicture`): showing, and paused there.
     public private(set) var pictureInPictureActive = false
     public private(set) var pictureInPicturePaused = false
@@ -145,6 +149,10 @@ public final class DarkoViewerSession {
     @ObservationIgnored public var onMenuBarResult: ((DarkoMenuBarResult) -> Void)?
     /// Main actor: every `CURTAIN_STATE` (also kept as `curtainState`).
     @ObservationIgnored public var onCurtainState: ((DarkoCurtainState) -> Void)?
+    /// Main actor: every `APP_LIST` (inline or from the bulk stream), `APP_LAUNCH_RESULT` and `HUMAN_TEXT_RESULT`.
+    @ObservationIgnored public var onAppList: ((DarkoAppList) -> Void)?
+    @ObservationIgnored public var onAppLaunchResult: ((DarkoAppLaunchResult) -> Void)?
+    @ObservationIgnored public var onHumanTextResult: ((DarkoHumanTextResult) -> Void)?
     /// Main actor: the lease gate closed (or closed for a new reason). Clear gesture and modifier state now; held
     /// keys and buttons are released through the controller (`releaseHeldInput`).
     @ObservationIgnored public var onInputLeasePaused: ((ViewerInputPauseReason) -> Void)?
@@ -234,6 +242,7 @@ public final class DarkoViewerSession {
     /// and those Hybrid restores: the app's own when it dialed in Hybrid, else `.balanced`.
     @ObservationIgnored private var appQuality = QualityPrefs.balanced
     @ObservationIgnored private var hybridQuality = QualityPrefs.balanced
+    @ObservationIgnored private var agentControlSeq: UInt16 = 0
     /// The input lease's Viewer side (main actor).
     @ObservationIgnored private let lease = ViewerInputLeaseState()
     /// The last presented surface's number (never 0 once one is).
@@ -441,6 +450,8 @@ public final class DarkoViewerSession {
                 self?.onMain { $0.thumbnailArrived(thumbnail, generation: generation) }
             }, deliverMenu: { [weak self] tree in
                 self?.onMain { $0.menuTreeArrived(tree, generation: generation) }
+            }, deliverApps: { [weak self] list in
+                self?.onMain { $0.hostMessage(.appList(list), generation: generation) }
             })
         }
         isAway = away
@@ -507,7 +518,7 @@ public final class DarkoViewerSession {
         }
         pump.withLockUnchecked { $0.begin(generation: generation, playback: nil) }
         let bulkPump = bulkPump
-        bulkQueue.async { bulkPump.begin(generation: generation, deliver: nil, deliverMenu: nil) }
+        bulkQueue.async { bulkPump.begin(generation: generation, deliver: nil, deliverMenu: nil, deliverApps: nil) }
         playback?.sessionEnded()
         engine = nil
         engineQueue = nil
@@ -527,6 +538,8 @@ public final class DarkoViewerSession {
         windowAaCaps = nil
         windowAaState = nil
         curtainState = nil
+        agentStatus = nil
+        hostSecureInputActive = false
         needsReconnectForStockFallback = false
         keyframeAppliedSinceHello = false
         keyframeWaitTimedOut = false
@@ -737,18 +750,22 @@ public final class DarkoViewerSession {
     @discardableResult
     public func sendMenuBarInvoke(_ invoke: DarkoMenuBarInvoke) -> Bool {
         guard activeFeatures.contains(.menuBar) else { return false }
-        var stamped = invoke
-        if activeFeatures.contains(.inputLease) {
-            drainLeases()
-            guard let fresh = lease.freshLease(nowUS: leaseClock()) else {
-                inputLeaseCounters.menuInvokesRefused += 1
-                return false
-            }
-            stamped.leaseGeneration = UInt32(fresh.generation)
-            stamped.leaseToken = fresh.token
+        guard let stamp = stampForChoice() else {
+            inputLeaseCounters.menuInvokesRefused += 1
+            return false
         }
+        var stamped = invoke
+        (stamped.leaseGeneration, stamped.leaseToken) = stamp
         sendToHost(.menuBarInvoke(stamped))
         return true
+    }
+
+    /// The input lease's stamp for something the person chose just now, as a click's: (0, 0) without `.inputLease` in
+    /// force, nil while its gate is closed.
+    private func stampForChoice() -> (generation: UInt32, token: UInt32)? {
+        guard activeFeatures.contains(.inputLease) else { return (0, 0) }
+        drainLeases()
+        return lease.freshLease(nowUS: leaseClock()).map { (UInt32($0.generation), $0.token) }
     }
 
     /// Asks for the Privacy Curtain on or off (`CURTAIN_SET`; with `.privacyCurtain` in force, false otherwise). The
@@ -758,6 +775,46 @@ public final class DarkoViewerSession {
     public func sendCurtainSet(_ set: DarkoCurtainSet) -> Bool {
         guard activeFeatures.contains(.privacyCurtain) else { return false }
         sendToHost(.curtainSet(set))
+        return true
+    }
+
+    /// Stops the agent driving the Mac, or lets it go on (`AGENT_CONTROL`; with `.agentControl` in force, false
+    /// otherwise). The answer comes as `agentStatus`.
+    @discardableResult
+    public func sendAgentControl(_ action: DarkoAgentAction) -> Bool {
+        guard activeFeatures.contains(.agentControl) else { return false }
+        agentControlSeq &+= 1
+        sendToHost(.agentControl(DarkoAgentControl(seq: agentControlSeq, action: action)))
+        return true
+    }
+
+    /// Asks for the Mac's installed apps (`APP_LIST_REQUEST`; with `.appLaunch` in force, false otherwise). The answer
+    /// comes as `onAppList` with this token.
+    @discardableResult
+    public func sendAppListRequest(token: UInt16) -> Bool {
+        guard activeFeatures.contains(.appLaunch) else { return false }
+        sendToHost(.appListRequest(DarkoAppListRequest(token: token)))
+        return true
+    }
+
+    /// Opens one of those apps (`APP_LAUNCH`; with `.appLaunch` in force, false otherwise). The answer comes as
+    /// `onAppLaunchResult` with the launch's token, a few seconds later while its window opens.
+    @discardableResult
+    public func sendAppLaunch(_ launch: DarkoAppLaunch) -> Bool {
+        guard activeFeatures.contains(.appLaunch) else { return false }
+        sendToHost(.appLaunch(launch))
+        return true
+    }
+
+    /// Types composed text on the Mac (`HUMAN_TEXT_SEND`; with `.humanText` in force, false otherwise). Call it where
+    /// the person tapped Send: it is stamped with the input lease then, as `sendMenuBarInvoke` is, and not sent
+    /// (false) while the lease gate is closed. The answer comes as `onHumanTextResult` with its `seq`.
+    @discardableResult
+    public func sendHumanText(_ send: DarkoHumanTextSend) -> Bool {
+        guard activeFeatures.contains(.humanText), let stamp = stampForChoice() else { return false }
+        var stamped = send
+        (stamped.leaseGeneration, stamped.leaseToken) = stamp
+        sendToHost(.humanTextSend(stamped))
         return true
     }
 
@@ -1250,8 +1307,19 @@ public final class DarkoViewerSession {
         case .curtainState(let state):
             curtainState = state
             onCurtainState?(state)
+        case .agentStatus(let status):
+            agentStatus = status
+        case .appList(let list):
+            onAppList?(list)
+        case .appLaunchResult(let result):
+            onAppLaunchResult?(result)
+        case .humanTextResult(let result):
+            onHumanTextResult?(result)
+        case .secureInputState(let state):
+            hostSecureInputActive = state.secure
         case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
-             .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .unknown:
+             .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .agentControl, .appListRequest,
+             .appLaunch, .humanTextSend, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
     }
@@ -1375,21 +1443,24 @@ private struct StreamPump {
     }
 }
 
-/// The bulk stream's deframer, the snapshots' assembler and the large menu trees, apart from the audio's. Confined to
-/// the session's bulk queue.
+/// The bulk stream's deframer, the snapshots' assembler and the large menu trees and app lists, apart from the audio's.
+/// Confined to the session's bulk queue.
 private final class BulkPump: @unchecked Sendable {
     typealias Deliver = @Sendable (OverviewThumbAssembler.Thumbnail) -> Void
     typealias DeliverMenu = @Sendable (DarkoMenuBarTree) -> Void
+    typealias DeliverApps = @Sendable (DarkoAppList) -> Void
     private var generation: UInt64 = 0
     private var deframer = DarkoStreamDeframer()
     private var assembler = OverviewThumbAssembler()
     private var deliver: Deliver?
     private var deliverMenu: DeliverMenu?
+    private var deliverApps: DeliverApps?
 
-    func begin(generation: UInt64, deliver: Deliver?, deliverMenu: DeliverMenu?) {
+    func begin(generation: UInt64, deliver: Deliver?, deliverMenu: DeliverMenu?, deliverApps: DeliverApps?) {
         self.generation = generation
         self.deliver = deliver
         self.deliverMenu = deliverMenu
+        self.deliverApps = deliverApps
         reset(generation: generation)
     }
 
@@ -1404,12 +1475,14 @@ private final class BulkPump: @unchecked Sendable {
     }
 
     func feed(_ data: Data, generation: UInt64) {
-        guard generation == self.generation, let deliver, let deliverMenu else { return }
+        guard generation == self.generation, let deliver, let deliverMenu, let deliverApps else { return }
         deframer.append(data)
         while let (type, body) = deframer.next() {
             switch DarkoStreamType(rawValue: type) {
             case .menuTree:
                 if let tree = DarkoMenuBarTree.decode(body: body) { deliverMenu(tree) }
+            case .appList:
+                if let list = DarkoAppList.decode(body: body) { deliverApps(list) }
             case .overviewThumb:
                 if let chunk = OverviewThumbChunk.decode(body: body), let thumbnail = assembler.receive(chunk) {
                     deliver(thumbnail)

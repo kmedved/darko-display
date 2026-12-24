@@ -99,14 +99,19 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// A screen switch's slide waiting for the new screen's first picture: direction and when it was asked for.
     private var pendingSlide: (dx: Int, dy: Int, at: CFTimeInterval)?
 
+    /// The fitted picture was magnified here, or is whole again.
+    var onZoomChanged: ((Bool) -> Void)?
     /// Local zoom (1 = fit) and the zoomed picture's offset from centred, in view points (`.fit` only).
-    private var zoom: CGFloat = 1
+    private var zoom: CGFloat = 1 {
+        didSet { if (zoom > 1) != (oldValue > 1) { onZoomChanged?(zoom > 1) } }
+    }
     private var pan = CGPoint.zero
     /// How much of the view's bottom the on-screen keyboard covers, and how far the picture is lifted so the pointer
     /// stays above it.
     private var keyboardInset: CGFloat = 0
     private var keyboardLift: CGFloat = 0
     private static let maxZoom: CGFloat = 6
+    private static let buttonZoom: CGFloat = 2
 
     /// The pointer as this device last put it (canvas px): drawn at once, ahead of the host's report a round trip
     /// later.
@@ -521,6 +526,18 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     func resetZoom() {
         zoom = 1
         pan = .zero
+        relayout()
+    }
+
+    /// The 2× button: the fitted picture at 2× on the pointer (its middle before any), or whole again.
+    func toggleZoom() {
+        guard case .fit = presentation, grid.width > 0 else { return }
+        guard zoom == 1 else { return resetZoom() }
+        let known = localCursorActive || controller.cursorVisible
+        let at = known ? pointer : (x: grid.width / 2, y: grid.height / 2)
+        zoom = Self.buttonZoom
+        pan = PictureFit.pan(centring: CGFloat(at.x), CGFloat(at.y), canvasWidth: grid.width, canvasHeight: grid.height,
+                             in: bounds.size, screenScale: screenScale, zoom: zoom)
         relayout()
     }
 

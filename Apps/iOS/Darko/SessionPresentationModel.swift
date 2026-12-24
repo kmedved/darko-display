@@ -29,6 +29,10 @@ final class SessionPresentationModel {
     var deckWanted = true
     /// The picture is behind the lock: the display link pauses.
     var pictureLocked = false
+    /// Compose & Send is up.
+    private(set) var composing = false
+    /// The fitted picture is magnified on this device (a pinch, or the 2× button).
+    private(set) var zoomed = false
     /// The Connection sheet is up.
     var showingInfo = false
     /// The floating capsule's auto-hide (iPad, the Duo flat).
@@ -37,7 +41,8 @@ final class SessionPresentationModel {
     /// Something is presented over the session, or wants the controls (the Connection popover, All Screens, the
     /// window picker, the keyboard, the app lock): the capsule stays up.
     var controlsCovered: Bool {
-        showingInfo || typing || model.multiScreen.showsOverview || model.windowChoices != nil || model.locked
+        showingInfo || typing || composing || model.multiScreen.showsOverview || model.windowChoices != nil
+            || model.locked
     }
 
     /// The capsule may hide by itself: a session on screen with nothing presented over it.
@@ -93,6 +98,15 @@ final class SessionPresentationModel {
         }
     }
 
+    /// The window switcher's bar shows: a window is shared (the cover has its own chrome, a sideways phone no room).
+    var showsSwitcher: Bool { model.sharesWindow && !layout.isCover && layout != .phoneLandscape }
+
+    /// The deck's mic, and Compose in the controls: the Host takes composed text.
+    var offersCompose: Bool { model.offers(.humanText) }
+
+    /// The 2× button has a fitted picture to magnify (Follow Pointer already is; the cover shows 1:1).
+    var canZoom: Bool { if case .fit = presentation { true } else { false } }
+
     /// The cover's Mac screen size and the dialog spot need the canvas; nil before a picture.
     private var coverMacSize: CGSize? {
         guard let grid = model.grid else { return nil }
@@ -113,6 +127,7 @@ final class SessionPresentationModel {
         if new.isCover {
             settleWork?.cancel()
             typing = false
+            setComposing(false)
         }
         if t.resendsGeometryAfterSettle {
             // Once the layout has settled, the pane's size goes to the Mac (Fit to Screen).
@@ -168,6 +183,7 @@ final class SessionPresentationModel {
         let first = coverGeometry.display == .zero
         let old = coverGeometry.keyboardTop
         coverGeometry = g
+        model.coverPaneMeasured(g.touchable.size)
         if first { return coverHome() }
         // The keyboard came up (or grew): the password field rests on it, or the place last tapped stays above it.
         if let top = g.keyboardTop, old.map({ top < $0 }) ?? true, coverMode == .vertical, let mac = coverMacSize {
@@ -213,9 +229,37 @@ final class SessionPresentationModel {
     // MARK: Keyboard
 
     func setTyping(_ on: Bool) {
+        if on { setComposing(false) }
         typing = on
         canvas?.setSoftwareKeyboard(on)
     }
+
+    /// Compose & Send up (it takes the keyboard) or away (the canvas takes the hardware keys back; the draft stays).
+    func setComposing(_ on: Bool) {
+        guard on != composing else { return }
+        if on, typing { setTyping(false) }
+        composing = on
+        if !on { canvas?.becomeFirstResponder() }
+    }
+
+    /// The deck's mic: Compose & Send opens for the keyboard's dictation, or starts Apple's (`deckMicDictates`).
+    func deckMicTapped() {
+        setComposing(true)
+        if model.deckMicDictates { model.dictation.start() }
+    }
+
+    // MARK: Windows and zoom
+
+    /// The switcher's next (1) or previous (-1) window: nothing held here goes with it.
+    func switchWindow(_ step: Int) {
+        guard model.switcher.neighbor(step) != nil else { return }
+        releaseHeldInput()
+        model.switchWindow(step)
+    }
+
+    func toggleZoom() { canvas?.toggleZoom() }
+
+    func zoomChanged(_ on: Bool) { if zoomed != on { zoomed = on } }
 
     /// The keyboard went down by itself (the KeyBar's Hide Keyboard, a hardware keyboard attached): the Keyboard
     /// toggles follow.

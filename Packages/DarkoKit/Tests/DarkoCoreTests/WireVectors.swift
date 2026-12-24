@@ -17,7 +17,7 @@ let madeUpWord = utf8("pretend-word-42")
 enum WireVectors {
     /// Every message with its exact body.
     static let golden: [(DarkoExtMessage, [UInt8])] = [
-        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x01, 0x00, 0x00, 0x01, 0x01]),
+        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x0F, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: [.fidelity, .audio], codecs: [DarkoWire.Codec.aacELD])),
          [0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: .fidelity, codecs: [])),
@@ -142,6 +142,32 @@ enum WireVectors {
                                          flags: [.cursorHidden, .locksOnLift], epoch: 0x0304, screens: 2)),
          [0x71, 0x02, 0x01, 0x01, 0x05, 0x11, 0x04, 0x03, 0x02]),
         (.curtainState(DarkoCurtainState(active: false, status: .takenBack)), [0x71, 0, 0, 0, 6, 0, 0, 0, 0]),
+
+        (.agentStatus(DarkoAgentStatus(flags: [.active, .allowControl, .canStop], label: "claude")),
+         [0x80, 0x0D] + str8("claude") + [0x00]),
+        (.agentStatus(DarkoAgentStatus(flags: [.active, .paused], label: "claude", reason: "paused from the viewer")),
+         [0x80, 0x03] + str8("claude") + str8("paused from the viewer")),
+        (.agentControl(DarkoAgentControl(seq: 0x0102, action: .pause)), [0x81, 0x02, 0x01, 0x00]),
+        (.agentControl(DarkoAgentControl(seq: 3, action: .resume)), [0x81, 0x03, 0x00, 0x01]),
+        (.appListRequest(DarkoAppListRequest(token: 0x0102)), [0x82, 0x02, 0x01]),
+        (.appList(DarkoAppList(token: 0x0102, apps: [
+            DarkoAppEntry(bundleID: "com.apple.Notes", name: "Notes")!, DarkoAppEntry(bundleID: "a.b", name: "")!])),
+         [0x83, 0x02, 0x01, 0x00, 0x02, 0x00] + str8("com.apple.Notes") + str8("Notes") + str8("a.b") + [0x00]),
+        (.appList(DarkoAppList(token: 9, status: .locked)), [0x83, 0x09, 0x00, 0x01, 0x00, 0x00]),
+        (.appLaunch(DarkoAppLaunch(token: 0x0102, shareWindow: true, bundleID: "com.apple.Notes")!),
+         [0x84, 0x02, 0x01, 0x01] + str8("com.apple.Notes")),
+        (.appLaunchResult(DarkoAppLaunchResult(token: 0x0102, status: .ok, windowID: 0x0304_0506, appName: "Notes",
+                                               windowTitle: "Ideas")),
+         [0x85, 0x02, 0x01, 0x00, 0x06, 0x05, 0x04, 0x03] + str8("Notes") + str8("Ideas")),
+        (.appLaunchResult(DarkoAppLaunchResult(token: 1, status: .busy)), [0x85, 1, 0, 7, 0, 0, 0, 0, 0, 0]),
+        (.humanTextSend(DarkoHumanTextSend(seq: 0x0102, text: "Hé\n", pressReturn: false, leaseGeneration: 0x0A0B,
+                                           leaseToken: 0x1122_3344)!),
+         [0x86, 0x02, 0x01, 0x00, 0x0B, 0x0A, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x04, 0x00, 0x48, 0xC3, 0xA9, 0x0A]),
+        (.humanTextSend(DarkoHumanTextSend(seq: 5, text: "", pressReturn: true)!),
+         [0x86, 0x05, 0x00, 0x01] + bytes(0, 8) + [0x00, 0x00]),
+        (.humanTextResult(DarkoHumanTextResult(seq: 0x0102, status: .secureField)), [0x87, 0x02, 0x01, 0x02]),
+        (.secureInputState(DarkoSecureInputState(secure: true)), [0x88, 0x01]),
+        (.secureInputState(DarkoSecureInputState(secure: false)), [0x88, 0x00]),
     ]
 
     /// An older Viewer's `MENUBAR_INVOKE`, which ends at the title.
@@ -162,6 +188,9 @@ enum WireVectors {
         ([0x60, 1, 0, 0xFF, 0, 0, 0, 0, 0, 0], .menuBarRequest(.topLevel(token: 1, flags: .known))),
         ([0x71, 1, 0, 1, 1, 0xFF, 1, 0, 1],
          .curtainState(DarkoCurtainState(seq: 1, active: true, status: .active, flags: .known, epoch: 1, screens: 1))),
+        ([0x80, 0xFF, 0, 0], .agentStatus(DarkoAgentStatus(flags: .known))),
+        ([0x86, 1, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x61],
+         .humanTextSend(DarkoHumanTextSend(seq: 1, text: "a", pressReturn: false)!)),
     ]
 
     private static let unlock = [0x21, 1, 0, 2, 0, 15, 0] + madeUpWord + bytes(0, 241)
@@ -180,6 +209,13 @@ enum WireVectors {
         [0x50, 1, 0, 9, 0, 0, 0, 0xD0, 0x07, 0xE8, 0x03], // 2000, 1000
         [0x60, 1, 0, 0, 1, 0, 0, 0, 1, 2, 0, 255] + bytes(0x61, 255),
         [0x62, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0] + str8("x"), // only path[0] is the Apple menu's
+        [0x80, 1, 64] + bytes(0x61, 64) + [160] + bytes(0x62, 160),
+        [0x83, 1, 0, 0, 1, 0, 128] + bytes(0x61, 128) + [64] + bytes(0x62, 64),
+        [0x84, 1, 0, 0, 128] + bytes(0x61, 128),
+        [0x85, 1, 0, 0, 1, 0, 0, 0, 64] + bytes(0x61, 64) + [128] + bytes(0x62, 128),
+        [0x86, 1, 0, 1] + bytes(0, 8) + [0x00, 0x10] + bytes(0x61, 4096),
+        [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0x07, 0x1B], // control characters read; the Host answers `invalidText`
+        [0x86, 1, 0, 0] + bytes(0, 8) + [0, 0], // so does nothing to type
     ]
 
     /// Bodies a decoder refuses for a value (every short body is refused too: `everyShorterBodyIsMalformed`).
@@ -243,5 +279,25 @@ enum WireVectors {
         [0x70, 1, 0, 0xFF, 1], // enabled 255
         [0x71, 1, 0, 1, 10, 0, 1, 0, 1], // status 10
         [0x71, 1, 0, 2, 1, 0, 1, 0, 1], // active 2
+
+        [0x80, 1, 65] + bytes(0x61, 65) + [0], // label over 64 bytes
+        [0x80, 1, 0, 161] + bytes(0x61, 161), // reason over 160 bytes
+        [0x80, 1, 1, 0xFF, 0], // not UTF-8
+        [0x81, 1, 0, 2], // action 2
+        [0x83, 1, 0, 5, 0, 0], // status 5
+        [0x83, 1, 0, 0, 2, 0] + str8("a.b") + str8("App"), // two apps promised, one there
+        [0x83, 1, 0, 0, 1, 0, 0] + str8("App"), // no bundle ID
+        [0x83, 1, 0, 0, 1, 0, 129] + bytes(0x61, 129) + [0], // bundle ID over 128 bytes
+        [0x83, 1, 0, 0, 1, 0] + str8("a.b") + [65] + bytes(0x61, 65), // name over 64 bytes
+        [0x84, 1, 0, 2] + str8("a.b"), // shareWindow 2
+        [0x84, 1, 0, 1, 0], // no bundle ID
+        [0x84, 1, 0, 1, 129] + bytes(0x61, 129), // bundle ID over 128 bytes
+        [0x84, 1, 0, 1, 1, 0xFF], // not UTF-8
+        [0x85, 1, 0, 8, 0, 0, 0, 0, 0, 0], // status 8
+        [0x85, 1, 0, 0, 0, 0, 0, 0, 0, 129] + bytes(0x61, 129), // title over 128 bytes
+        [0x86, 1, 0, 0] + bytes(0, 8) + [0x01, 0x10] + bytes(0x61, 4097), // over 4096 bytes
+        [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0xC3, 0x28], // not UTF-8
+        [0x87, 1, 0, 9], // status 9
+        [0x88, 2], // secure 2
     ]
 }

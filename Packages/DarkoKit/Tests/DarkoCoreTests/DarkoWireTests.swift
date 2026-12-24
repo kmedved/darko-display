@@ -42,7 +42,7 @@ struct DarkoWireTests {
     }
 
     @Test func unknownSubOpsAreKept() {
-        for sub: UInt8 in [0x00, 0x23, 0x2F, 0x33, 0x43, 0x7E, 0x7F, 0x80, 0xFF] {
+        for sub: UInt8 in [0x00, 0x23, 0x2F, 0x33, 0x43, 0x7E, 0x7F, 0x89, 0xFF] {
             let decoded = DarkoExtMessage.decode([sub, 1, 2, 3])
             #expect(decoded == .unknown(sub: sub, body: [1, 2, 3]))
             #expect(decoded?.body == [sub, 1, 2, 3])
@@ -100,7 +100,13 @@ struct DarkoWireTests {
         #expect(DarkoMenuOutcome.allCases.map(\.rawValue) == Array(0 ... 12))
         #expect(DarkoCurtainStatus.allCases.map(\.rawValue) == Array(0 ... 9))
         #expect([DarkoFeatures.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease, .menuBar,
-                 .privacyCurtain, .leaseAcrossRescale].map(\.rawValue) == (0 ... 8).map { 1 << $0 })
+                 .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch, .humanText].map(\.rawValue)
+                == (0 ... 11).map { 1 << $0 })
+        #expect(DarkoAgentAction.allCases.map(\.rawValue) == Array(0 ... 1))
+        #expect(DarkoAppListStatus.allCases.map(\.rawValue) == Array(0 ... 4))
+        #expect(DarkoAppLaunchStatus.allCases.map(\.rawValue) == Array(0 ... 7))
+        #expect(DarkoHumanTextStatus.allCases.map(\.rawValue) == Array(0 ... 8))
+        #expect([DarkoAgentFlags.active, .paused, .allowControl, .canStop].map(\.rawValue) == (0 ... 3).map { 1 << $0 })
         #expect([DarkoCurtainFlags.cursorHidden, .cursorHideUnavailable, .localKeysUnobserved, .locksOnLocalInput,
                  .locksOnLift, .dryRun, .recoveredByWatchdog].map(\.rawValue) == (0 ... 6).map { 1 << $0 })
         #expect([DarkoMenuTreeFlags.stale, .truncatedByBytes].map(\.rawValue) == [1, 2])

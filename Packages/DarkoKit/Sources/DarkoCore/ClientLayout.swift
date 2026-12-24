@@ -70,6 +70,8 @@ public enum ClientLayout: Equatable, Sendable {
 
     public var isCover: Bool { self == .duoCover }
 
+    public var isLaptop: Bool { kind == .duoLaptop }
+
     /// The Duo open on its inner screen (any posture but the cover).
     public var isDuoInner: Bool {
         switch self {

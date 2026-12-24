@@ -1,45 +1,127 @@
-// darko-display (MIT). The Single Window picker: the host's windows from WINDOW_LIST (`SingleWindowFlow` decides when
-// it shows). Cancelling goes back to the display (mid-session) or ends the connection (at connect).
+// darko-display (MIT). The Single Window picker (`SingleWindowFlow` decides when it first shows): the windows used this
+// session, the Mac's other open windows from WINDOW_LIST, and its installed apps, all searched at once
+// (`WindowPickerState`). Choosing an app opens it on the Mac and shares its window. Cancelling keeps a window that is
+// still shared, goes back to the display (mid-session) or ends the connection (at connect).
+import DarkoCore
 import GlassActWire
 import ImageIO
 import SwiftUI
 
 struct WindowPickerSheet: View {
-    let model: SessionModel
+    @Bindable var model: SessionModel
     let windows: [WireWindow]
 
     private let columns = [GridItem(.adaptive(minimum: 160, maximum: 240), spacing: 14)]
 
+    private var offersApps: Bool { model.offers(.appLaunch) }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                if windows.isEmpty {
-                    ContentUnavailableView("No Windows", systemImage: "macwindow",
-                                           description: Text("Open a window on the Mac, then try again."))
-                        .padding(.top, 40)
-                } else {
-                    LazyVGrid(columns: columns, spacing: 14) {
-                        ForEach(windows, id: \.windowID) { window in
-                            Button { model.pickWindow(window.windowID) } label: {
-                                WindowCard(window: window)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(window.appName): \(window.title)")
-                        }
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if let problem = model.launchProblem {
+                        Label(problem, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .accessibilityIdentifier("darko.launchProblem")
                     }
-                    .padding(16)
+                    if model.phase == .inSession {
+                        Button("Show Full Display", systemImage: "display") { model.showFullDisplay() }
+                            .buttonStyle(.glass)
+                            .controlSize(.large)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("darko.showFullDisplay")
+                    }
+                    cards("Recent", model.picker.recents)
+                    cards("Open Windows", model.picker.others)
+                    apps
+                    if isEmpty { empty }
                 }
+                .padding(16)
             }
+            // One app at a time: its window takes the picker's place.
+            .disabled(model.launchingApp != nil)
             .navigationTitle("Choose a Window")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $model.picker.query, prompt: offersApps ? "Windows and Apps" : "Windows")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { model.cancelWindowPicker() }
+                }
+                if model.windowsLoading {
+                    ToolbarItem(placement: .topBarTrailing) { ProgressView() }
                 }
             }
         }
         .interactiveDismissDisabled()
         .accessibilityIdentifier("darko.windowPicker")
+    }
+
+    private var isEmpty: Bool {
+        model.picker.recents.isEmpty && model.picker.others.isEmpty && (!offersApps || model.picker.launchable.isEmpty)
+    }
+
+    @ViewBuilder private var empty: some View {
+        if model.windowsLoading {
+            ProgressView("Asking the Mac…").frame(maxWidth: .infinity).padding(.top, 40)
+        } else if !model.picker.query.isEmpty {
+            ContentUnavailableView.search(text: model.picker.query)
+        } else {
+            ContentUnavailableView("No Windows", systemImage: "macwindow",
+                                   description: Text("Open a window on the Mac, then try again."))
+                .padding(.top, 40)
+        }
+    }
+
+    @ViewBuilder private func cards(_ title: String, _ shown: [WindowPickerState.Window]) -> some View {
+        let shown = shown.compactMap { item in windows.first { $0.windowID == item.id } }
+        if !shown.isEmpty {
+            Section {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(shown, id: \.windowID) { window in
+                        Button { model.pickWindow(window.windowID) } label: { WindowCard(window: window) }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(window.appName): \(window.title)")
+                            .accessibilityAddTraits(window.windowID == model.switcher.currentID ? .isSelected : [])
+                    }
+                }
+            } header: {
+                header(title)
+            }
+        }
+    }
+
+    @ViewBuilder private var apps: some View {
+        let shown = offersApps ? model.picker.launchable : []
+        if !shown.isEmpty {
+            Section {
+                LazyVStack(spacing: 0) {
+                    ForEach(shown) { app in
+                        Button { model.launch(app) } label: {
+                            HStack {
+                                Label(app.name, systemImage: "app.dashed")
+                                Spacer()
+                                if model.launchingApp == app {
+                                    Text("Opening…").foregroundStyle(.secondary)
+                                    ProgressView()
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens it on the Mac and shows its window.")
+                        .accessibilityIdentifier("darko.launch.\(app.bundleID)")
+                        Divider()
+                    }
+                }
+            } header: {
+                header("Launch App")
+            }
+        }
+    }
+
+    private func header(_ title: String) -> some View {
+        Text(title).font(.headline).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
     }
 }
 

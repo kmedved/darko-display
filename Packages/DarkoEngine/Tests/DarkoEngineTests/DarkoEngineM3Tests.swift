@@ -14,11 +14,11 @@ import DarkoCore
 extension DarkoEngineTests {
     // MARK: Negotiation
 
-    /// Both bits in `.all` (0x1FF): with every bit on both sides the menu bar and the curtain are in force and the
+    /// Both bits in `.all` (0xFFF): with every bit on both sides the menu bar and the curtain are in force and the
     /// Host's `CURTAIN_STATE` follows its `EXT_HELLO`; with either bit missing on either side, or an M2 peer (0x3F) on
     /// either side, that feature is off: nothing of it is sent, and the Viewer's calls refuse.
     @Test func m3_extHello_menuBarAndCurtainBits() async throws {
-        #expect(DarkoFeatures.all.rawValue == 0x1FF)
+        #expect(DarkoFeatures.all.rawValue == 0xFFF)
         #expect(DarkoFeatures.menuBar.rawValue == 0x40 && DarkoFeatures.privacyCurtain.rawValue == 0x80)
         let m2 = DarkoFeatures(rawValue: 0x3F)
         let m3: DarkoFeatures = [.menuBar, .privacyCurtain]
@@ -976,13 +976,6 @@ extension DarkoEngineTests {
         #expect(viewer.keyframeWaitTimedOut, "its own grace still shows it, best effort")
         viewer.detach()
     }
-}
-
-/// What a handler reads as it stands then (main).
-@MainActor
-private final class Flag {
-    var value: Bool
-    init(_ value: Bool) { self.value = value }
 }
 
 /// A Host app's menu handlers that answer at once, and what they were asked (main).

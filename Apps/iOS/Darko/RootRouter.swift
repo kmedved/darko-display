@@ -75,6 +75,7 @@ struct RootRouter: View {
                     presentation.releaseHeldInput()
                     // What was presented over the session goes with the lock, and doesn't come back by itself.
                     presentation.showingInfo = false
+                    presentation.setComposing(false)
                     if model.multiScreen.showsOverview { model.multiScreen.closeOverview() }
                 }
                 model.setLocked(locked)

@@ -2,11 +2,15 @@
 //
 //   .pad, .duoFlatLandscape       the picture full screen, the controls capsule floating over its top
 //   .phonePortrait, .duoFlatPortrait   controls, the picture, then (when shown) the input deck: click column |
-//                                 trackpad, and the modifier band
+//                                 trackpad (the other way round left-handed), and the modifier band
 //   .phoneLandscape               the picture, the controls in a column on the right
 //   .duoLaptop(fold)              the picture strictly above the fold, controls + deck + band strictly below it
 //   .duoBook(fold)                the picture across both pages (its touch skips the fold), a capsule per page
 //   .duoCover                     DuoDerived's `CoverSessionView` around the picture at one Mac point per point
+//
+// While a window is shared the switcher's bar goes under the picture (over its foot in the first row above, under the
+// fold in the laptop pose); Stop Agent goes over its top; Compose & Send over the foot of the whole, above the
+// keyboard.
 //
 // Nothing in a fold takes a touch, every target is at least 44 pt, and every interactive part carries a frame probe
 // (`darkoProbe`), which the app-hosted layout tests read.
@@ -40,9 +44,10 @@ struct SessionContainer: View {
                     .ignoresSafeArea(.keyboard)
             }
         }
-        .overlay(alignment: .bottom) { banners.padding(.bottom, 24).padding(.horizontal, 16) }
+        .overlay(alignment: .bottom) { foot }
         .animation(.smooth, value: model.darko.inputLeasePaused)
         .animation(.smooth, value: model.autoUnlock?.notice)
+        .animation(.smooth, value: presentation.composing)
         // Never over the app lock: it goes as the lock comes up (`RootRouter` closes the overview too).
         .sheet(isPresented: Binding(get: { model.multiScreen.showsOverview && !appLocked },
                                     set: { if !$0, !appLocked { model.multiScreen.closeOverview() } })) {
@@ -51,6 +56,12 @@ struct SessionContainer: View {
         // `initial`: a session that starts (or a fold that lands) on a Mac already locked opens on its password field.
         .onChange(of: model.macScreenLocked, initial: true) { presentation.macLockChanged() }
         .onChange(of: appLocked) { _, locked in if locked { showingCoverHosts = false } }
+        // Another window, or the display: whole again.
+        .onChange(of: model.source) { presentation.canvas?.resetZoom() }
+        .onDisappear {
+            presentation.setComposing(false)
+            presentation.zoomChanged(false)
+        }
         .background(Color.black.ignoresSafeArea())
         // Behind the app lock the Session menu has nothing to do here.
         .focusedSceneValue(\.sessionActions, appLocked ? nil : SessionActions(
@@ -62,6 +73,28 @@ struct SessionContainer: View {
         // replaced the banners' own (`darko.unlockNotice`, `darko.windowAaClamp`, `darko.inputPaused`).
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("darko.session")
+    }
+
+    /// The banners, and Compose & Send under them (above the keyboard: this is inside its safe area). In the laptop
+    /// pose Compose & Send has its place under the fold (`laptop`), in the book pose the right page.
+    private var foot: some View {
+        let fold: CGRect? = if case let .duoBook(fold) = presentation.layout { fold } else { nil }
+        return VStack(spacing: 10) {
+            banners.padding(.horizontal, 16)
+            if presentation.composing, !presentation.layout.isLaptop {
+                ComposeBar(presentation: presentation)
+                    .padding(.horizontal, KeyLook.gap)
+                    .padding(.leading, fold?.maxX ?? 0)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .padding(.bottom, presentation.composing ? KeyLook.gap : 24 + floatingSwitcherHeight)
+    }
+
+    /// What the switcher takes of the picture's foot where it floats over it.
+    private var floatingSwitcherHeight: CGFloat {
+        presentation.showsSwitcher && !presentation.showsDeck && presentation.layout != .phonePortrait
+            ? SessionControls.barHeight : 0
     }
 
     /// What the session says over the picture without stopping it: the input lease's pause (never takes a touch),
@@ -86,7 +119,8 @@ struct SessionContainer: View {
 
     /// The picture pane in each layout (what `PictureSlot` gets): the whole display, less the controls bar, the
     /// input deck and its band, the side column, the safe area and the fold, as the layouts below place them. The
-    /// connect screen's estimate is the same (`RootRouter.estimatedPane`), so a new dial asks for this size.
+    /// connect screen's estimate is the same (`RootRouter.estimatedPane`), so a new dial asks for this size. (A shared
+    /// window's switcher takes a row more: no display is asked for then.)
     static func pictureSlotSize(layout: ClientLayout, size: CGSize, insets: EdgeInsets, showsDeck: Bool) -> CGSize {
         switch layout {
         case .pad, .duoFlatLandscape, .duoBook, .duoCover:
@@ -106,13 +140,15 @@ struct SessionContainer: View {
     /// The phone's column of controls, sideways.
     private static let sideColumnWidth = SessionControls.barHeight + 12
 
-    /// Controls, picture, deck, band, top to bottom: the deck's and the picture's heights.
-    static func stackedHeights(size: CGSize, insets: EdgeInsets, showsDeck: Bool)
+    /// Controls, picture, the window switcher, deck, band, top to bottom: the deck's and the picture's heights.
+    static func stackedHeights(size: CGSize, insets: EdgeInsets, showsDeck: Bool, showsSwitcher: Bool = false)
         -> (band: CGFloat, deck: CGFloat, picture: CGFloat) {
         let gap = KeyLook.gap
         let width = size.width - 2 * gap
         let bandHeight = showsDeck ? ModifierBand.height(width: width) : 0
-        let available = size.height - insets.top - insets.bottom - SessionControls.barHeight - bandHeight - 4 * gap
+        let switcherHeight = showsSwitcher ? SessionControls.barHeight + gap : 0
+        let available = size.height - insets.top - insets.bottom - SessionControls.barHeight - switcherHeight
+            - bandHeight - 4 * gap
         let deckHeight = showsDeck ? max(ClickColumn.minHeight(), min(240, available * 0.4)) : 0
         return (bandHeight, deckHeight, max(0, available - deckHeight))
     }
@@ -177,7 +213,16 @@ struct SessionContainer: View {
                     .padding(.top, top)
                     .padding(.horizontal, side)
                     .transition(.opacity)
+                if presentation.showsSwitcher, !presentation.composing {
+                    WindowSwitcherBar(presentation: presentation)
+                        .padding(.horizontal, side)
+                        .padding(.bottom, max(insets.bottom, 10))
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .transition(.opacity)
+                }
             }
+            AgentPill(model: model)
+                .padding(.top, top + SessionControls.barHeight + 10)
         }
         .frame(width: size.width, height: size.height)
         .background(WindowTouchObserver { autoHide.touchBegan(at: $0) })
@@ -188,10 +233,11 @@ struct SessionContainer: View {
         .persistentSystemOverlays(.hidden)
     }
 
-    /// Controls, picture, deck, band: top to bottom.
+    /// Controls, picture, window switcher, deck, band: top to bottom.
     private func stacked(size: CGSize, insets: EdgeInsets) -> some View {
         let gap = KeyLook.gap
-        let heights = Self.stackedHeights(size: size, insets: insets, showsDeck: presentation.showsDeck)
+        let heights = Self.stackedHeights(size: size, insets: insets, showsDeck: presentation.showsDeck,
+                                          showsSwitcher: presentation.showsSwitcher)
         return VStack(spacing: gap) {
             SessionControls(model: model, presentation: presentation)
                 .frame(height: SessionControls.barHeight)
@@ -199,6 +245,8 @@ struct SessionContainer: View {
                 .padding(.horizontal, gap)
             PictureSlot(presentation: presentation, size: CGSize(width: size.width, height: heights.picture),
                         canvasOverride: canvasOverride)
+                .overlay(alignment: .top) { AgentPill(model: model).padding(.top, gap) }
+            switcherRow(width: size.width - 2 * gap)
             if presentation.showsDeck {
                 deckAndBand(width: size.width - 2 * gap, deckHeight: heights.deck, bandHeight: heights.band)
             }
@@ -206,6 +254,21 @@ struct SessionContainer: View {
         .padding(.top, insets.top + gap)
         .padding(.bottom, insets.bottom + gap)
         .frame(width: size.width, height: size.height, alignment: .top)
+    }
+
+    /// The window switcher in a row of its own: empty while Compose & Send lies over it (`foot`), so the picture stays
+    /// put.
+    @ViewBuilder private func switcherRow(width: CGFloat) -> some View {
+        if presentation.showsSwitcher {
+            Group {
+                if presentation.composing, !presentation.layout.isLaptop {
+                    Color.clear
+                } else {
+                    WindowSwitcherBar(presentation: presentation)
+                }
+            }
+            .frame(width: width, height: SessionControls.barHeight)
+        }
     }
 
     /// The input deck, and the modifier band under it.
@@ -224,6 +287,7 @@ struct SessionContainer: View {
                         size: Self.pictureSlotSize(layout: .phoneLandscape, size: size, insets: insets,
                                                    showsDeck: false),
                         canvasOverride: canvasOverride)
+                .overlay(alignment: .top) { AgentPill(model: model).padding(.top, max(insets.top, 8)) }
                 .padding(.leading, insets.leading)
             SessionControls(model: model, presentation: presentation, axis: .vertical)
                 .frame(width: Self.sideColumnWidth)
@@ -241,18 +305,27 @@ struct SessionContainer: View {
         let bottom = max(0, size.height - fold.maxY)
         let width = size.width - 2 * gap
         let bandHeight = ModifierBand.height(width: width)
-        let deckHeight = max(0, bottom - SessionControls.barHeight - bandHeight - 4 * gap)
+        let rows = 1 + (presentation.showsSwitcher ? 1 : 0) + (presentation.composing ? 1 : 0)
+        let deckHeight = max(0, bottom - CGFloat(rows) * (SessionControls.barHeight + gap) - bandHeight - 3 * gap)
         return VStack(spacing: 0) {
             PictureSlot(presentation: presentation, size: CGSize(width: size.width, height: top),
                         canvasOverride: canvasOverride)
+                .overlay(alignment: .top) { AgentPill(model: model).padding(.top, 10) }
             // The fold: nothing here takes a touch.
             Color.black
                 .frame(width: size.width, height: max(0, fold.maxY - top))
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             VStack(spacing: gap) {
+                // First under the fold: the keyboard covers the rows below it.
+                if presentation.composing {
+                    ComposeBar(presentation: presentation)
+                        .frame(width: width, height: SessionControls.barHeight, alignment: .top)
+                        .zIndex(1)
+                }
                 SessionControls(model: model, presentation: presentation)
                     .frame(height: SessionControls.barHeight)
+                switcherRow(width: width)
                 deckAndBand(width: width, deckHeight: deckHeight, bandHeight: bandHeight)
             }
             .padding(.vertical, gap)
@@ -270,10 +343,17 @@ struct SessionContainer: View {
         let right = max(0, size.width - fold.maxX)
         return ZStack(alignment: .top) {
             PictureSlot(presentation: presentation, size: size, deadBand: fold, canvasOverride: canvasOverride)
-            HStack(spacing: 0) {
-                SessionControls(model: model, presentation: presentation, part: .picture)
-                    .padding(.horizontal, 12)
-                    .frame(width: left)
+            HStack(alignment: .top, spacing: 0) {
+                VStack(spacing: 10) {
+                    SessionControls(model: model, presentation: presentation, part: .picture)
+                    AgentPill(model: model)
+                    if presentation.showsSwitcher {
+                        Spacer()
+                        WindowSwitcherBar(presentation: presentation)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(width: left)
                 Color.clear
                     .frame(width: fold.width)
                     .allowsHitTesting(false)
@@ -281,7 +361,7 @@ struct SessionContainer: View {
                     .padding(.horizontal, 12)
                     .frame(width: right)
             }
-            .padding(.top, 10)
+            .padding(.vertical, 10)
         }
         .frame(width: size.width, height: size.height)
         .statusBarHidden()
@@ -298,6 +378,7 @@ struct SessionContainer: View {
                                 geometryChanged: { presentation.coverGeometryChanged($0) }) { g in
             PictureSlot(presentation: presentation, size: g.display, canvasOverride: canvasOverride)
         }
+        .overlay(alignment: .top) { AgentPill(model: model) }
         .overlay(alignment: .topLeading) {
             // Where the strip is (the same `CoverStripLayout.place` the chrome uses), once the chrome has measured.
             let g = presentation.coverGeometry
@@ -446,6 +527,10 @@ struct CanvasRepresentable: UIViewRepresentable {
         // The on-screen keyboard's keys go through the session's keyboard, so the band's latched ⌘ ⌥ ⌃ ⇧ apply.
         let keys = presentation.keyboard
         view.onSoftwareKey = { [weak keys] code, down, flags in keys?.softwareKey(code: code, down: down, flags: flags) }
+        // Off this turn: SwiftUI may be updating the view that shows it.
+        view.onZoomChanged = { [weak presentation] on in
+            DispatchQueue.main.async { MainActor.assumeIsolated { presentation?.zoomChanged(on) } }
+        }
         view.onDisplayRefresh = { [weak model] hz in model?.noteDisplayRefresh(hz) }
         context.coordinator.generation = generation
         presentation.canvas = view
@@ -503,23 +588,46 @@ struct CanvasRepresentable: UIViewRepresentable {
 
 // MARK: - The input deck
 
-/// Click column | trackpad (DuoDerived's engines; the app's views).
+/// Click column | trackpad (DuoDerived's engines; the app's views), or the other way round for the left hand. The mic
+/// is in the trackpad's outer top corner.
 struct InputDeck: View {
     let presentation: SessionPresentationModel
 
     var body: some View {
+        let hand = DeckHandedness(leftHanded: presentation.model.leftHandedDeck)
         GeometryReader { geo in
             let gap = KeyLook.gap
             let column = max(KeyLook.minTouch, min(80, geo.size.width * 0.18))
             HStack(spacing: gap) {
-                ClickColumn(pad: presentation.trackpad)
-                    .frame(width: column, height: geo.size.height)
-                    .darkoProbe("darko.clickColumn")
+                if hand.clicksFirst { clicks(width: column, height: geo.size.height) }
                 TrackpadView(engine: presentation.trackpad)
                     .frame(width: max(0, geo.size.width - column - gap), height: geo.size.height)
                     .darkoProbe("darko.trackpad")
+                    .overlay(alignment: hand.clicksFirst ? .topTrailing : .topLeading) {
+                        if presentation.offersCompose { mic }
+                    }
+                if !hand.clicksFirst { clicks(width: column, height: geo.size.height) }
             }
         }
+    }
+
+    private func clicks(width: CGFloat, height: CGFloat) -> some View {
+        ClickColumn(pad: presentation.trackpad)
+            .frame(width: width, height: height)
+            .darkoProbe("darko.clickColumn")
+    }
+
+    private var mic: some View {
+        Button("Dictate to the Mac", systemImage: "mic") { presentation.deckMicTapped() }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .font(.system(size: KeyLook.glyphSize))
+            .foregroundStyle(.secondary)
+            .frame(width: KeyLook.minTouch, height: KeyLook.minTouch)
+            .contentShape(.rect)
+            .accessibilityHint("Opens Compose and Send.")
+            .accessibilityIdentifier("darko.deckMic")
+            .darkoProbe("darko.deckMic")
     }
 }
 

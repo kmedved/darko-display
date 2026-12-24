@@ -1,7 +1,8 @@
 // DarkoEngine — one Host session's darko-display half: 3-mode fidelity on the engine queue, the Mac's sound on the darko
-// stream, the input freshness lease, Auto-Unlock, All Screens snapshots on the bulk stream, and the bridges to the Host
-// app's per-window Aa, menu mirror and Privacy Curtain, whose Apache-2.0 halves stay behind closures here. The Host
-// app's bridge forwards Glass Act's `HostSessionExtension` seam here (Apps/Host/HostExtensionPoint.swift).
+// stream, the input freshness lease, Auto-Unlock, All Screens snapshots on the bulk stream, stopping an agent, opening
+// an app and typing composed text, and the bridges to the Host app's per-window Aa, menu mirror and Privacy Curtain,
+// whose Apache-2.0 halves stay behind closures here. The Host app's bridge forwards Glass Act's `HostSessionExtension`
+// seam here (Apps/Host/HostExtensionPoint.swift).
 
 #if os(macOS)
 public import Foundation
@@ -12,6 +13,8 @@ import GlassActWire
 public import DarkoCore
 import DarkoAudioWire
 import DarkoAudioHost
+import ApplicationServices
+import Carbon
 import os
 
 /// The Host side of one session at a time, across every engine the Host builds for it. The features in force are the
@@ -24,7 +27,8 @@ import os
 ///   lease, in order;
 /// - the **lease queue**: the `INPUT_LEASE` heartbeat, so a slow encode tick never holds it up;
 /// - the **main actor**: session start and end, the capture target, the screen lock, the sound, and the answers of
-///   Auto-Unlock, All Screens, per-window Aa, the menu bar and the curtain.
+///   Auto-Unlock, All Screens, per-window Aa, the menu bar, the curtain and the session controls (agents, apps,
+///   composed text).
 ///
 /// What they share is under `shared`'s lock, the lease under `leaseLock`; neither is ever taken while holding the other.
 /// Leases are issued and sent under `leaseLock`, so they go in the order they were issued.
@@ -55,6 +59,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var relayedCeiling: CompressedParams? = .default
         /// While the screen is locked, `LOCK_STATE` readiness is looked at this often.
         var lockPollSeconds = 0.5
+        /// With composed text in force, whether a password field has the keyboard is looked at this often.
+        var secureInputPollSeconds = 0.5
         /// One `OVERVIEW_THUMB` chunk per this interval on the bulk stream.
         var overviewChunkIntervalSeconds = DarkoStreamBulkPacer.defaultInterval
     }
@@ -75,6 +81,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     typealias LinkRTTLookup = @Sendable () -> (rttUS: UInt64, jitterUS: UInt64)?
     /// A display's current mode (default: CoreGraphics, `cgDisplayMode`). Any thread.
     typealias DisplayModeLookup = @Sendable (_ display: CGDirectDisplayID) -> DisplayMode?
+
+    /// Whether a password field has the Mac's keyboard (default: `IsSecureEventInputEnabled`, any process's).
+    typealias SecureInputLookup = @MainActor @Sendable () -> Bool
 
     /// A display's mode: its pixels and its points (a HiDPI mode and its 1× twin differ in points alone).
     struct DisplayMode: Equatable, Sendable {
@@ -146,6 +155,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private let windowOwner: WindowOwnerLookup
     private let captureIsReduced: CaptureReductionLookup?
     private let displayMode: DisplayModeLookup
+    private let isSecureInput: SecureInputLookup
     private let clock: @Sendable () -> UInt64
     /// `HostEngine`'s arrival stamps are on `clock` (`arrival(_:)`).
     private let arrivalsOnClock: Bool
@@ -333,6 +343,13 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// Presses handed to `onMenuBarInvoke` and not yet answered, by token: what `canCommitMenuInvoke` rechecks.
     private var pendingMenuInvokes: [UInt16: PendingMenuInvoke] = [:]
     private var menuInvokeSerial: UInt64 = 0
+    private var agentStatus: DarkoAgentStatus?
+    private var lastAgentStatusSent: DarkoAgentStatus?
+    /// The `APP_LAUNCH` under way: a newer one, the lock and the session's end cancel it.
+    private var appLaunchTask: Task<Void, Never>?
+    private var appLaunchSerial: UInt64 = 0
+    private var lastSecureInputSent: Bool?
+    private var secureInputPoll: Task<Void, Never>?
     /// A `CURTAIN_STATE` went since the last `EXT_HELLO` (from `onFeaturesNegotiated`, say).
     private var curtainSentSinceHello = false
 
@@ -390,6 +407,24 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// `disabledOnHost`, inactive.
     @MainActor public var onCurtainSet: (@MainActor (DarkoCurtainSet, DarkoPeer) -> DarkoCurtainState?)?
 
+    /// The Host app's agent switch: one `AGENT_CONTROL` from a person who may control the Mac (a view-only key or an
+    /// agent is refused before it). It reports what came of it through `sendAgentStatus`.
+    @MainActor public var onAgentControl: (@MainActor (DarkoAgentAction) -> Void)?
+
+    /// The Mac's installed apps, for `APP_LIST` (nil: they couldn't be read). Asked only once the session's own
+    /// refusals passed (feature, peer, lock).
+    @MainActor public var onAppListRequest: (@MainActor () async -> [DarkoAppEntry]?)?
+
+    /// The Host app's launcher: one `APP_LAUNCH` in, its result out (sent with the launch's token), after the
+    /// session's own refusals. Cancelled when a newer launch comes, the Mac locks or the session ends: it shares no
+    /// window from then on.
+    @MainActor public var onAppLaunch: (@MainActor (DarkoAppLaunch) async -> DarkoAppLaunchResult)?
+
+    /// Types composed text, then Return if asked (`HostControls.postHumanText`), on the engine queue, between two
+    /// inputs. False: nothing typed (no Accessibility). Asked only once every refusal of `HUMAN_TEXT_SEND` passed. Set
+    /// at launch.
+    @MainActor public var onHumanText: (@Sendable (_ text: String, _ pressReturn: Bool) -> Bool)?
+
     // MARK: Init
 
     /// The Host app's session. `encodeQueue`: its engine queue. `captureIsReduced`: its `HostControls.captureIsReduced`.
@@ -413,13 +448,15 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
          clock: (@Sendable () -> UInt64)? = nil, arrivalsOnClock: Bool = false,
          overviewCapturer: any OverviewCapturing = ScreenCaptureOverviewCapturer(),
          screenRecordingAllowed: @escaping @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() },
-         displayMode: @escaping DisplayModeLookup = DarkoHostSession.cgDisplayMode) {
+         displayMode: @escaping DisplayModeLookup = DarkoHostSession.cgDisplayMode,
+         isSecureInput: @escaping SecureInputLookup = { IsSecureEventInputEnabled() }) {
         self.encodeQueue = encodeQueue
         self.options = options
         self.makeAudioSource = makeAudioSource
         self.windowOwner = windowOwner
         self.captureIsReduced = captureIsReduced
         self.displayMode = displayMode
+        self.isSecureInput = isSecureInput
         self.clock = clock ?? { ContinuousMonotonicClock.nowUS }
         self.arrivalsOnClock = clock == nil || arrivalsOnClock
         arrivalsFromUptime = clock == nil
@@ -741,8 +778,19 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             onMain { $0.menuBarInvoked(invoke, connection: connection, receivedUS: receivedUS) }
         case .curtainSet(let set):
             onMain { $0.curtainSetRequested(set, connection: connection) }
+        case .agentControl(let control):
+            onMain { $0.agentControlRequested(control, connection: connection) }
+        case .appListRequest(let request):
+            onMain { $0.appListRequested(request, connection: connection) }
+        case .appLaunch(let launch):
+            onMain { $0.appLaunchRequested(launch, connection: connection) }
+        case .humanTextSend(let send):
+            // Its stamp is judged at its arrival, on main.
+            let receivedUS = arrival(arrivedUS)
+            onMain { $0.humanTextRequested(send, connection: connection, receivedUS: receivedUS) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
-             .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .unknown:
+             .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .agentStatus, .appList,
+             .appLaunchResult, .humanTextResult, .secureInputState, .unknown:
             break   // Host → Viewer messages, or a newer Viewer's
         }
     }
@@ -1377,6 +1425,9 @@ extension DarkoHostSession {
         ownerRetry?.cancel()
         ownerRetry = nil
         stopLockPoll()
+        stopSecureInputPoll()
+        appLaunchTask?.cancel()
+        appLaunchTask = nil
         lastLockState = nil
         lastWindowAaCapsSent = nil
         menuShown = nil
@@ -1443,7 +1494,10 @@ extension DarkoHostSession {
         screenLocked = locked
         // No menu tree or press answer begun before this goes now, and none already on its way is written.
         shared.withLockUnchecked { $0.menuEpoch &+= 1 }
-        if locked { fallbackLockEpoch = fallbackLockEpoch == .max ? 1 : fallbackLockEpoch + 1 }
+        if locked {
+            fallbackLockEpoch = fallbackLockEpoch == .max ? 1 : fallbackLockEpoch + 1
+            appLaunchTask?.cancel()
+        }
         unlockService?.lockChanged(locked: locked)
         reevaluateAudio()
         publishLockState()
@@ -1468,6 +1522,10 @@ extension DarkoHostSession {
         publishLockState()
         lastWindowAaCapsSent = nil
         publishWindowAaCaps()
+        lastAgentStatusSent = nil
+        publishAgentStatus()
+        lastSecureInputSent = nil
+        publishSecureInput()
         curtainSentSinceHello = false
         onFeaturesNegotiated?(activeFeatures, peer)
         guard isCurrent(connection) else { return }
@@ -2067,6 +2125,198 @@ extension DarkoHostSession {
     private func sendCurtainStateMessage(_ state: DarkoCurtainState, connection: UInt64) {
         curtainSentSinceHello = true
         sendExtension(.curtainState(state), connection: connection)
+    }
+
+    // MARK: - Session controls: refusals (main)
+
+    private enum ControlRefusal {
+        case notOffered, notAllowed, locked
+
+        /// As the answer's own status.
+        func status<S>(_ notOffered: S, _ notAllowed: S, _ locked: S) -> S {
+            switch self {
+            case .notOffered: notOffered
+            case .notAllowed: notAllowed
+            case .locked: locked
+            }
+        }
+    }
+
+    /// The session's own refusal of a request on `connection`, before any handler, in this order: `feature` not in
+    /// force (or no handler), a view-only key or an agent, the Mac locked.
+    private func controlRefusal(_ feature: DarkoFeatures, connection: UInt64, handled: Bool) -> ControlRefusal? {
+        guard liveConnection(with: feature) == connection, handled else { return .notOffered }
+        if isRestrictedPeer(peer) { return .notAllowed }
+        return screenLocked ? .locked : nil
+    }
+
+    // MARK: - Agents (main)
+
+    /// The Host's agent policy (its `agentAccess`), at each change: sent with `.agentControl` in force, and again after
+    /// each `EXT_HELLO`. `canStop` is the session's own: a person who may control the Mac.
+    public func sendAgentStatus(_ status: DarkoAgentStatus) {
+        agentStatus = status
+        publishAgentStatus()
+    }
+
+    private func publishAgentStatus() {
+        guard let connection = liveConnection(with: .agentControl), var status = agentStatus else { return }
+        if isRestrictedPeer(peer) || onAgentControl == nil {
+            status.flags.remove(.canStop)
+        } else {
+            status.flags.insert(.canStop)
+        }
+        guard status != lastAgentStatusSent else { return }
+        lastAgentStatusSent = status
+        sendExtension(.agentStatus(status), connection: connection)
+    }
+
+    /// One `AGENT_CONTROL` (main), the Mac locked or not: an agent can always be stopped. Refused or not, the status
+    /// goes again as its answer.
+    private func agentControlRequested(_ control: DarkoAgentControl, connection: UInt64) {
+        guard isCurrent(connection), liveConnection(with: .agentControl) == connection else { return }
+        if !isRestrictedPeer(peer), let handler = onAgentControl {
+            say("darko: agent \(control.action) from the viewer")
+            handler(control.action)
+        }
+        lastAgentStatusSent = nil
+        publishAgentStatus()
+    }
+
+    // MARK: - Apps (main)
+
+    /// One `APP_LIST_REQUEST` (main). A list read across a lock never goes: its answer says so.
+    private func appListRequested(_ request: DarkoAppListRequest, connection: UInt64) {
+        guard isCurrent(connection) else { return }
+        let handler = onAppListRequest
+        func refusal() -> DarkoAppListStatus? {
+            controlRefusal(.appLaunch, connection: connection, handled: handler != nil)?
+                .status(.notOffered, .notAllowed, .locked)
+        }
+        if let refusal = refusal() {
+            return sendAppList(DarkoAppList(token: request.token, status: refusal), connection)
+        }
+        guard let handler else { return }
+        Task { @MainActor [weak self] in
+            let apps = await handler()
+            guard let self, self.isCurrent(connection) else { return }
+            let status = refusal() ?? (apps == nil ? .failed : .ok)
+            let list = DarkoAppList(token: request.token, status: status, apps: status == .ok ? apps ?? [] : [])
+            if status == .ok, let apps, list.apps.count < apps.count {
+                self.say("darko: \(apps.count - list.apps.count) of \(apps.count) apps left out of the list (60 KiB)")
+            }
+            self.sendAppList(list, connection)
+        }
+    }
+
+    /// One list to the Viewer of `connection` (the current one): inline while it fits in 8 KiB, else whole on the bulk
+    /// stream at once, as a menu tree goes (`sendMenuBarTree`).
+    private func sendAppList(_ list: DarkoAppList, _ connection: UInt64) {
+        switch list.route() {
+        case .control?: sendExtension(.appList(list), connection: connection)
+        case .bulk(let tlv)?: shared.withLockUnchecked { $0.pacer }?.sendNow(tlv)
+        case nil: say("darko: app list \(list.token) over the 64 KiB body cap dropped")
+        }
+    }
+
+    /// One `APP_LAUNCH` (main): the newest one is the one that counts. The one it overtakes answers `busy`; one the
+    /// lock overtakes answers `locked`, naming nothing.
+    private func appLaunchRequested(_ launch: DarkoAppLaunch, connection: UInt64) {
+        guard isCurrent(connection) else { return }
+        let handler = onAppLaunch
+        func refusal() -> DarkoAppLaunchStatus? {
+            controlRefusal(.appLaunch, connection: connection, handled: handler != nil)?
+                .status(.notOffered, .notAllowed, .locked)
+        }
+        if let refusal = refusal() {
+            return sendExtension(.appLaunchResult(DarkoAppLaunchResult(token: launch.token, status: refusal)),
+                                 connection: connection)
+        }
+        guard let handler else { return }
+        appLaunchTask?.cancel()
+        appLaunchSerial &+= 1
+        let serial = appLaunchSerial, epoch = menuEpoch
+        appLaunchTask = Task { @MainActor [weak self] in
+            var result = await handler(launch)
+            guard let self, self.isCurrent(connection) else { return }
+            result.token = launch.token
+            // Locked and unlocked again meanwhile counts as locked: nothing begun before the lock is named after it.
+            let superseded = refusal() ?? (self.menuEpoch != epoch ? .locked : nil)
+                ?? (self.appLaunchSerial != serial ? .busy : nil)
+            if let superseded { result = DarkoAppLaunchResult(token: launch.token, status: superseded) }
+            self.sendExtension(.appLaunchResult(result), connection: connection)
+        }
+    }
+
+    // MARK: - Composed text (main; typed on the engine queue)
+
+    /// One `HUMAN_TEXT_SEND` (main), which arrived at `receivedUS` (the lease's clock). The text is never logged.
+    private func humanTextRequested(_ send: DarkoHumanTextSend, connection: UInt64, receivedUS: UInt64) {
+        guard isCurrent(connection) else { return }
+        let handler = onHumanText
+        if let refusal = humanTextRefusal(send, connection: connection, receivedUS: receivedUS,
+                                          handled: handler != nil) {
+            if refusal == .late { say("darko: composed text refused: its input lease is stale") }
+            return sendExtension(.humanTextResult(DarkoHumanTextResult(seq: send.seq, status: refusal)),
+                                 connection: connection)
+        }
+        guard let handler else { return }
+        let epoch = menuEpoch
+        encodeQueue.async { [weak self] in
+            guard let self, self.engineConnection == connection, let engine = self.engine else { return }
+            // The Mac may have locked in the hop here: then nothing is typed.
+            let status: DarkoHumanTextStatus = if self.shared.withLockUnchecked({ $0.menuEpoch }) != epoch {
+                .locked
+            } else if handler(send.text, send.pressReturn) {
+                .ok
+            } else {
+                AXIsProcessTrusted() ? .failed : .noAccessibility
+            }
+            Self.send(.humanTextResult(DarkoHumanTextResult(seq: send.seq, status: status)), engine: engine)
+        }
+    }
+
+    /// Every check on a composed text, in this order: not in force, a view-only key or an agent, the Mac locked;
+    /// nothing typable; its lease stamp stale at its arrival (`isLeaseFresh`, with the input lease in force); a
+    /// password field has the keyboard.
+    private func humanTextRefusal(_ send: DarkoHumanTextSend, connection: UInt64, receivedUS: UInt64,
+                                  handled: Bool) -> DarkoHumanTextStatus? {
+        if let refusal = controlRefusal(.humanText, connection: connection, handled: handled) {
+            return refusal.status(.notOffered, .notAllowed, .locked)
+        }
+        guard send.isTypable else { return .invalidText }
+        if activeFeatures.contains(.inputLease),
+           leaseGate(for: connection)?.isLeaseFresh(generation: send.leaseGeneration, token: send.leaseToken,
+                                                    nowUS: receivedUS) != true { return .late }
+        return isSecureInput() ? .secureField : nil
+    }
+
+    /// `SECURE_INPUT_STATE` when it changed (main): after `EXT_HELLO`, then looked at every `secureInputPollSeconds`
+    /// while `.humanText` is in force (nothing tells of the change).
+    private func publishSecureInput() {
+        guard let connection = liveConnection(with: .humanText) else { return stopSecureInputPoll() }
+        startSecureInputPoll()
+        let secure = isSecureInput()
+        guard secure != lastSecureInputSent else { return }
+        lastSecureInputSent = secure
+        sendExtension(.secureInputState(DarkoSecureInputState(secure: secure)), connection: connection)
+    }
+
+    private func startSecureInputPoll() {
+        guard secureInputPoll == nil else { return }
+        let every = max(options.secureInputPollSeconds, 0.05)
+        secureInputPoll = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(every))
+                guard !Task.isCancelled, let self else { return }
+                self.publishSecureInput()
+            }
+        }
+    }
+
+    private func stopSecureInputPoll() {
+        secureInputPoll?.cancel()
+        secureInputPoll = nil
     }
 }
 

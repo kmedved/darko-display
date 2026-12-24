@@ -12,6 +12,9 @@
 //                                  and a disabled Close, Edit, a 500-item menu with more on the Mac); each press is
 //                                  `darko.menus`'s accessibility value
 //   --darko-fake-curtain           a Host that offers the Privacy Curtain, lowered; raising it answers at once
+//   --darko-fake-window            two windows (“Preview” shared), an agent driving, and a Host that takes composed
+//                                  text: the window switcher, Stop Agent and Compose & Send
+//   --darko-fake-picker            the same, with the window picker open: Preview used before, Notes, and three apps
 //   --darko-fake-recents A[,B…]    the connect screen's Recent addresses, in place of the saved ones (the connect
 //                                  screen stays up: no session screen); removing one saves what is left
 //
@@ -36,6 +39,8 @@ enum LaunchFakes {
     static let windowMinFlag = "--darko-fake-window-min"
     static let menusFlag = "--darko-fake-menus"
     static let curtainFlag = "--darko-fake-curtain"
+    static let windowFlag = "--darko-fake-window"
+    static let pickerFlag = "--darko-fake-picker"
     static let recentsFlag = "--darko-fake-recents"
 
     /// The fakes' Mac: its key (any 64 hex digits) and the defaults suite its Auto-Unlock switches live in.
@@ -51,7 +56,8 @@ enum LaunchFakes {
     static func canvasOverride(for args: [String]) -> CGSize? {
         if let size = windowMin(args) { return CGSize(width: size.width * 2, height: size.height * 2) }
         if displays(args) != nil || args.contains(lockedStaysFlag) || args.contains(lockedFlag)
-            || args.contains(menusFlag) || args.contains(curtainFlag) {
+            || args.contains(menusFlag) || args.contains(curtainFlag) || args.contains(windowFlag)
+            || args.contains(pickerFlag) {
             return CGSize(width: 3840, height: 2160)
         }
         return nil
@@ -81,6 +87,17 @@ enum LaunchFakes {
         if args.contains(curtainFlag) {
             model.applyFake(curtain: DarkoCurtainState(active: false, status: .off,
                                                        flags: [.locksOnLocalInput, .locksOnLift]))
+        }
+        if args.contains(windowFlag) || args.contains(pickerFlag) {
+            model.applyFake(windows: [(fakeWindowID, fakeWindowApp), (fakeWindowID + 1, "Notes")])
+            model.applyFake(host: .init(features: [.agentControl, .appLaunch, .humanText],
+                                        agentStatus: DarkoAgentStatus(flags: [.active, .allowControl, .canStop],
+                                                                      label: "claude")))
+        }
+        if args.contains(pickerFlag) {
+            model.applyFake(pickerApps: ["Calendar", "Notes", "Safari"].compactMap {
+                DarkoAppEntry(bundleID: "com.apple.\($0)", name: $0)
+            })
         }
         if let addresses = recents(args) { model.applyFake(recents: addresses) }
     }

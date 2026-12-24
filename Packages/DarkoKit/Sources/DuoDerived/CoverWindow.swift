@@ -59,10 +59,18 @@ public enum CoverWindow {
     }
 
     /// The dialog spot: the Mac point at the display's top-left. Horizontally the Mac's centre is on the display's
-    /// centre; vertically the raised centre (400/1080) sits at the touchable area's centre.
+    /// centre; vertically the raised centre (400/1080) sits at the touchable area's centre. A shared window sized for
+    /// the touchable area sits in it.
     public static func dialogSpot(mac: CGSize, display: CGSize, touchable: CGRect) -> CGPoint {
-        clamp(CGPoint(x: (mac.width - display.width) / 2, y: raisedCentre * mac.height - touchable.midY),
+        if let place = place(mac, in: touchable) { return place }
+        return clamp(CGPoint(x: (mac.width - display.width) / 2, y: raisedCentre * mac.height - touchable.midY),
               mac: mac, display: display)
+    }
+
+    /// A picture no larger than the touchable area, centred in it, clear of the strip beside it.
+    private static func place(_ mac: CGSize, in touchable: CGRect) -> CGPoint? {
+        guard mac.width > 0, mac.width <= touchable.width + 1, mac.height <= touchable.height + 1 else { return nil }
+        return CGPoint(x: mac.width / 2 - touchable.midX, y: mac.height / 2 - touchable.midY)
     }
 
     /// Vertical: x fixed at the Mac's centre on the display's centre; y between the Mac screen's top (at the
@@ -70,7 +78,9 @@ public enum CoverWindow {
     /// keyboard up the Mac's bottom stops at the keyboard's top instead.
     public static func verticalClamp(_ o: CGPoint, mac: CGSize, display: CGSize, touchable: CGRect,
                                      keyboardTop: CGFloat? = nil) -> CGPoint {
-        let x = clamp(CGPoint(x: (mac.width - display.width) / 2, y: 0), mac: mac, display: display).x
+        let placed = place(mac, in: touchable)
+        if keyboardTop == nil, let placed { return placed }
+        let x = placed?.x ?? clamp(CGPoint(x: (mac.width - display.width) / 2, y: 0), mac: mac, display: display).x
         let bottom = mac.height - Self.bottom(touchable: touchable, keyboardTop: keyboardTop)
         let y = bottom <= 0 ? bottom / 2 : min(bottom, max(0, o.y))
         return CGPoint(x: x, y: y)

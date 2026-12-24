@@ -31,6 +31,7 @@ final class DarkoHostExtension: HostExtension {
     private let direct = HostDirect()
     private let menuBar = HostMenuBar()
     private let curtain = HostCurtain()
+    private let sessionControls = HostSessionControls()
     private var approvalsWatcher: HostApprovalsWatcher?
     private var statusWriter: StatusFileWriter<HostFleetFiles.Status>?
     private var observers: [any NSObjectProtocol] = []
@@ -90,6 +91,8 @@ final class DarkoHostExtension: HostExtension {
                       log: log)
         curtain.start(controller: controller, darko: darko, lockState: monitor.state,
                       stageDisplayID: { [weak windowAa] in windowAa?.stageBridge.current?.displayID }, log: log)
+        // An agent stopped from the Viewer, the Mac's apps opened, composed text typed.
+        sessionControls.start(controller: controller, darko: darko, peerHasControl: peerHasControl, log: log)
         direct.start(controller: controller)
         bridge.attach(direct: direct, menuBar: menuBar, curtain: curtain)
 

@@ -2,6 +2,7 @@
 // alone. The engine hooks in vendor/glassact carry the bytes this file makes, in a `DARKO_EXT` control TLV (type 0xDA,
 // body `sub u8, payload…`). Each message's layout is on its type, here and in the DarkoWire*.swift files; `static let
 // sub` is its number, and `DarkoExtMessage` dispatches on it. Bytes after the fields a build knows are ignored.
+import Foundation
 
 /// The numbers darko-display claims on the Glass Act wire.
 public enum DarkoWire {
@@ -49,9 +50,16 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable, DarkoWireField {
     /// Without it in force every rebuild starts a new generation: an older Viewer would send old-grid coordinates under
     /// the kept one.
     public static let leaseAcrossRescale = DarkoFeatures(rawValue: 1 << 8)
+    /// `AGENT_STATUS` / `AGENT_CONTROL` (an agent driving the Mac, and stopping it from the Viewer).
+    public static let agentControl = DarkoFeatures(rawValue: 1 << 9)
+    /// `APP_LIST_*` / `APP_LAUNCH*` and the bulk stream's (`0xDB`) `APP_LIST` (opening one of the Mac's apps).
+    public static let appLaunch = DarkoFeatures(rawValue: 1 << 10)
+    /// `HUMAN_TEXT_*` / `SECURE_INPUT_STATE` (Compose & Send).
+    public static let humanText = DarkoFeatures(rawValue: 1 << 11)
     /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
     public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
-                                            .menuBar, .privacyCurtain, .leaseAcrossRescale]
+                                            .menuBar, .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch,
+                                            .humanText]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -200,6 +208,16 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case menuBarResult(DarkoMenuBarResult)
     case curtainSet(DarkoCurtainSet)
     case curtainState(DarkoCurtainState)
+    case agentStatus(DarkoAgentStatus)
+    case agentControl(DarkoAgentControl)
+    case appListRequest(DarkoAppListRequest)
+    /// Inline only when small (`DarkoAppList.route`), as `menuBarTree`.
+    case appList(DarkoAppList)
+    case appLaunch(DarkoAppLaunch)
+    case appLaunchResult(DarkoAppLaunchResult)
+    case humanTextSend(DarkoHumanTextSend)
+    case humanTextResult(DarkoHumanTextResult)
+    case secureInputState(DarkoSecureInputState)
     case unknown(sub: UInt8, body: [UInt8])
 
     private var payload: any DarkoWirePayload {
@@ -229,6 +247,15 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case let .menuBarResult(m): m
         case let .curtainSet(m): m
         case let .curtainState(m): m
+        case let .agentStatus(m): m
+        case let .agentControl(m): m
+        case let .appListRequest(m): m
+        case let .appList(m): m
+        case let .appLaunch(m): m
+        case let .appLaunchResult(m): m
+        case let .humanTextSend(m): m
+        case let .humanTextResult(m): m
+        case let .secureInputState(m): m
         case .unknown: preconditionFailure("an unknown message has only its bytes")
         }
     }
@@ -278,6 +305,15 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case DarkoMenuBarResult.sub: try .menuBarResult(.init(wire: &r))
         case DarkoCurtainSet.sub: try .curtainSet(.init(wire: &r))
         case DarkoCurtainState.sub: try .curtainState(.init(wire: &r))
+        case DarkoAgentStatus.sub: try .agentStatus(.init(wire: &r))
+        case DarkoAgentControl.sub: try .agentControl(.init(wire: &r))
+        case DarkoAppListRequest.sub: try .appListRequest(.init(wire: &r))
+        case DarkoAppList.sub: try .appList(.init(wire: &r))
+        case DarkoAppLaunch.sub: try .appLaunch(.init(wire: &r))
+        case DarkoAppLaunchResult.sub: try .appLaunchResult(.init(wire: &r))
+        case DarkoHumanTextSend.sub: try .humanTextSend(.init(wire: &r))
+        case DarkoHumanTextResult.sub: try .humanTextResult(.init(wire: &r))
+        case DarkoSecureInputState.sub: try .secureInputState(.init(wire: &r))
         default: .unknown(sub: sub, body: Array(r.rest()))
         }
     }
@@ -339,6 +375,24 @@ extension DarkoWirePayload {
         put(into: &w)
         return w.bytes
     }
+
+    /// Where a payload that may be large goes, and its bytes (`DarkoMenuWire.channel`): the `DARKO_EXT` payload when it
+    /// fits inline, else the whole bulk TLV of `type`. Nil only for a payload over the 64 KiB body cap.
+    func route(bulk type: DarkoStreamType) -> DarkoBulkRoute? {
+        let payload = encodePayload()
+        switch DarkoMenuWire.channel(forPayloadCount: payload.count) {
+        case .control: return .control(payload: payload)
+        case .bulk: return DarkoStream.encodeTLV(type: type.rawValue, body: Data(payload)).map { .bulk(tlv: $0) }
+        }
+    }
+}
+
+/// How a `MENUBAR_TREE` or an `APP_LIST` goes out.
+public enum DarkoBulkRoute: Equatable, Sendable {
+    /// `DARKO_EXT` with its sub byte and this payload, on the control stream.
+    case control(payload: [UInt8])
+    /// This whole TLV, on the bulk stream.
+    case bulk(tlv: Data)
 }
 
 // MARK: - Bytes
@@ -409,7 +463,12 @@ public struct DarkoByteReader {
     public mutating func string(maxBytes: Int) throws -> String {
         let count: UInt8 = try self()
         guard count <= maxBytes else { throw DarkoWireMalformed() }
-        let raw = try take(Int(count))
+        return try utf8(Int(count))
+    }
+
+    /// `n` bytes of UTF-8.
+    public mutating func utf8(_ n: Int) throws -> String {
+        let raw = try take(n)
         // `String(validating:)` is macOS 15+; decoding repairs bad sequences, so changed bytes mean invalid.
         let s = String(decoding: raw, as: UTF8.self)
         guard s.utf8.elementsEqual(raw) else { throw DarkoWireMalformed() }

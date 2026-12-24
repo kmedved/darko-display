@@ -17,6 +17,8 @@ INFOPLIST_KEY_CFBundleDisplayName = Darko
 INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities
 INFOPLIST_KEY_NSHumanReadableCopyright = Copyright © 2026 Konstantin Medvedovsky. MIT License. Based on Glass Act, Copyright © 2026 Brian Lopez.
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = Darko finds Macs sharing their screens on your local network, and connects to them.
+INFOPLIST_KEY_NSMicrophoneUsageDescription = Darko listens while you dictate text for your Mac. The sound stays on this device.
+INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = Darko turns what you dictate into text for your Mac, on this device.
 INFOPLIST_KEY_NSFaceIDUsageDescription = Darko uses Face ID to keep your Macs’ screens private until you unlock it.
 // G10: YES, unlike upstream's iPad plist. Glass Act's QUIC implements its own per-packet crypto
 // (rust/quic/src/crypto/{aes,gcm,hkdf,sha256}.rs). Answer App Store Connect's questionnaire as "standard encryption

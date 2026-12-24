@@ -580,6 +580,16 @@ struct SettingsSheet: View {
                          ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon."
                          : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon and macOS 27.")
                 }
+                Section {
+                    Toggle("Left-Handed Trackpad", isOn: $model.leftHandedDeck)
+                        .accessibilityIdentifier("darko.leftHandedToggle")
+                    Toggle("Trackpad Mic Starts Dictation", isOn: $model.deckMicDictates)
+                        .accessibilityIdentifier("darko.deckMicToggle")
+                } header: {
+                    Text("Trackpad")
+                } footer: {
+                    Text("Left-handed puts the click buttons on the right. The mic opens a text field for the Mac, ready for a dictation keyboard; with this on it also starts Apple’s dictation, which stays on this device.")
+                }
                 lockSection
                 pipSection
                 RelaySettingsSection(defaults: model.settingsDefaults)

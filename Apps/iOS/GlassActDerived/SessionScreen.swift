@@ -103,11 +103,23 @@ struct SessionControls: View {
     @ViewBuilder private var pictureControls: some View {
         SourceMenu(model: model).target("source")
         ViewMenu(model: model).target("view")
+        zoom
         AaStepper(model: model, open: $aaOpen).target("aa")
         FidelityMenu(model: model).target("fidelity")
         if model.darko.activeFeatures.contains(.menuBar) || model.menus.hasMenus {
             MacMenusControl(source: model.menus).target("menus")
         }
+    }
+
+    /// The fitted picture at 2×, or whole again: beside the picture's pinch, for a hand that can't.
+    private var zoom: some View {
+        Button { presentation.toggleZoom() } label: {
+            Text(presentation.zoomed ? "Fit" : "2×").font(.callout.weight(.semibold))
+        }
+        .disabled(!presentation.canZoom)
+        .accessibilityLabel(presentation.zoomed ? "Fit the Picture" : "Zoom to 2×")
+        .accessibilityIdentifier("darko.zoomToggle")
+        .target("zoom")
     }
 
     /// The session's own: sound, typing, the clipboard, the connection.
@@ -122,6 +134,13 @@ struct SessionControls: View {
                 presentation.deckWanted.toggle()
             }
             .target("deck")
+        }
+        if presentation.offersCompose {
+            Button("Compose", systemImage: presentation.composing ? "text.bubble.fill" : "text.bubble") {
+                presentation.setComposing(!presentation.composing)
+            }
+            .accessibilityIdentifier("darko.composeButton")
+            .target("compose")
         }
         PasteToMac { text in model.sendClipboard(text) }
             .frame(width: 44, height: 44)
@@ -170,7 +189,7 @@ private extension View {
 
 /// What the connection is doing.
 struct ConnectionInfo: View {
-    let model: SessionModel
+    @Bindable var model: SessionModel
     @State private var settingsFor: HostRecordV1?
     @State private var showingDiagnostics = false
     @Environment(\.appLocked) private var appLocked
@@ -214,6 +233,12 @@ struct ConnectionInfo: View {
             }
             if let code = model.verificationCode {
                 Text("Code \(code)").font(.callout.monospaced()).foregroundStyle(.secondary)
+            }
+            if model.layout != .pad {
+                Toggle("Left-Handed Trackpad", isOn: $model.leftHandedDeck)
+                    .frame(minHeight: KeyLook.minTouch)
+                    .accessibilityIdentifier("darko.leftHanded")
+                    .darkoProbe("darko.leftHanded")
             }
             if let record = model.savedRecord {
                 Button("Mac Settings…", systemImage: "gearshape") { settingsFor = record }

@@ -1,10 +1,10 @@
 // The TLVs of darko-display's two Host-opened streams: `type u8 · length LEB128 (at most 4 bytes) · body` (Glass Act's
 // framing), with a 64 KiB body cap. The darko stream (first byte 0xDA) carries audio. The All Screens snapshots (`0x10
-// OVERVIEW_THUMB`, 8 KiB chunks) and the Mac menus too large to go inline on control (`0x20 MENU_TREE`) ride only the
-// bulk stream (first byte 0xDB, Glass Act's `QUICTransport.darkoBulkPreamble`) at bulk priority, so a 30–40 KB picture
-// stalls neither the control stream an edge-crossing waits on nor the audio. Each stream gets its own
-// `DarkoStreamDeframer`. Pure: audio bodies are handed on as bytes (`AudioStreamMessage.parseBody` lives in
-// DarkoAudio).
+// OVERVIEW_THUMB`, 8 KiB chunks) and the Mac menus and app lists too large to go inline on control (`0x20 MENU_TREE`,
+// `0x21 APP_LIST`) ride only the bulk stream (first byte 0xDB, Glass Act's `QUICTransport.darkoBulkPreamble`) at bulk
+// priority, so a 30–40 KB picture stalls neither the control stream an edge-crossing waits on nor the audio. Each
+// stream gets its own `DarkoStreamDeframer`. Pure: audio bodies are handed on as bytes (`AudioStreamMessage.parseBody`
+// lives in DarkoAudio).
 import Foundation
 
 /// Darko stream TLV types.
@@ -15,6 +15,9 @@ public enum DarkoStreamType: UInt8, Sendable, CaseIterable {
     /// A `MENUBAR_TREE` too large to go inline (bulk stream only): the same payload as `DARKO_EXT 0x61`
     /// (`DarkoMenuBarTree.decode(body:)`), at most 60 KiB, under the 64 KiB body cap.
     case menuTree = 0x20
+    /// An `APP_LIST` too large to go inline, likewise: the same payload as `DARKO_EXT 0x83`
+    /// (`DarkoAppList.decode(body:)`).
+    case appList = 0x21
 }
 
 public enum DarkoStream {

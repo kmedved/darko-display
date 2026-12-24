@@ -317,16 +317,7 @@ public struct DarkoMenuBarTree: DarkoWirePayload, Equatable, Sendable {
 
     /// Where it goes and its bytes: the `DARKO_EXT 0x61` payload when it fits inline, else the whole bulk TLV.
     /// Nil only for a payload over the 64 KiB body cap.
-    public func route() -> DarkoMenuTreeRoute? {
-        let payload = encodePayload()
-        switch DarkoMenuWire.channel(forPayloadCount: payload.count) {
-        case .control:
-            return .control(payload: payload)
-        case .bulk:
-            return DarkoStream.encodeTLV(type: DarkoStreamType.menuTree.rawValue, body: Data(payload))
-                .map { .bulk(tlv: $0) }
-        }
-    }
+    public func route() -> DarkoBulkRoute? { route(bulk: .menuTree) }
 
     /// A bulk TLV `0x20` body (or a `DARKO_EXT 0x61` payload). Nil when malformed.
     public static func decode(body: Data) -> DarkoMenuBarTree? {
@@ -359,14 +350,6 @@ public struct DarkoMenuBarTree: DarkoWirePayload, Equatable, Sendable {
         w(UInt16(items.count))
         for item in items { item.put(into: &w) }
     }
-}
-
-/// How a `MENUBAR_TREE` goes out (`DarkoMenuBarTree.route()`).
-public enum DarkoMenuTreeRoute: Equatable, Sendable {
-    /// `DARKO_EXT` sub `0x61` with this payload, on the control stream.
-    case control(payload: [UInt8])
-    /// This whole TLV (type `0x20`), on the bulk stream.
-    case bulk(tlv: Data)
 }
 
 // MARK: - 0x62 MENUBAR_INVOKE
