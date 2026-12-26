@@ -44,7 +44,7 @@ final class DarkoHostExtension: HostExtension {
         let log: @MainActor (String) -> Void = { [weak controller] line in controller?.onStatus(line) }
         // The connected peer's plain input is admitted (no View Only key, a session loaded): Glass Act's live verdict,
         // which an approval change can turn mid-session (`setViewerViewOnly`). Fails closed without the controller.
-        let peerHasControl: @MainActor () -> Bool = { [weak controller] in
+        let peerHasControl: @Sendable () -> Bool = { [weak controller] in
             guard let controller else { return false }
             return controller.agentAccess.admit(agentInput: false) == nil
         }

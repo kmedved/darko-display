@@ -17,9 +17,9 @@ final class HostSessionControls {
     /// Act's live verdict).
     func start(controller: HostController, darko: DarkoHostSession, peerHasControl: @escaping @MainActor () -> Bool,
                log: @escaping @MainActor (String) -> Void) {
-        darko.onAgentControl = { [weak controller] action in
+        darko.onAgentControl = { [weak controller, pauseReason = Self.pauseReason] action in
             switch action {
-            case .pause: controller?.pauseAgentFromViewer(reason: Self.pauseReason)
+            case .pause: controller?.pauseAgentFromViewer(reason: pauseReason)
             case .resume: controller?.resumeAgentFromViewer()
             }
         }
@@ -34,7 +34,9 @@ final class HostSessionControls {
         let launcher = HostAppLauncher(controls: controller, log: log)
         self.launcher = launcher
         darko.onAppListRequest = { [launcher] in await launcher.apps() }
-        darko.onAppLaunch = { [launcher] launch in await launcher.launch(launch, stillAllowed: peerHasControl) }
+        darko.onAppLaunch = { [launcher] launch, mayShare in
+            await launcher.launch(launch, stillAllowed: peerHasControl, mayShare: mayShare)
+        }
         darko.onHumanText = { [weak controller] text, pressReturn in
             controller?.postHumanText(text, pressReturn: pressReturn) ?? false
         }

@@ -37,7 +37,8 @@ final class HostAppLauncher {
 
     /// One `APP_LAUNCH`, past the session's refusals: opens the app, and with `shareWindow` shares its front window
     /// once it has one. Cancelled (a newer launch, the lock, the session's end), it shares nothing from then on.
-    func launch(_ launch: DarkoAppLaunch, stillAllowed: @MainActor () -> Bool) async -> DarkoAppLaunchResult {
+    func launch(_ launch: DarkoAppLaunch, stillAllowed: @MainActor () -> Bool,
+                mayShare: @MainActor () -> Bool) async -> DarkoAppLaunchResult {
         func answer(_ status: DarkoAppLaunchStatus) -> DarkoAppLaunchResult {
             DarkoAppLaunchResult(token: launch.token, status: status)
         }
@@ -59,8 +60,9 @@ final class HostAppLauncher {
         guard launch.shareWindow else { return answer(.ok) }
         let deadline = ContinuousClock.now + Self.windowWait
         repeat {
-            guard !controls.isScreenLocked, stillAllowed() else { break }
-            if let window = Self.frontWindow(of: app.processIdentifier), await controls.shareWindowByID(window.id) {
+            guard !controls.isScreenLocked, stillAllowed(), mayShare() else { break }
+            if let window = Self.frontWindow(of: app.processIdentifier),
+               await controls.shareWindowByID(window.id, stillAllowed: mayShare) {
                 return DarkoAppLaunchResult(token: launch.token, status: .ok, windowID: window.id,
                                             appName: app.localizedName ?? "", windowTitle: window.title)
             }
