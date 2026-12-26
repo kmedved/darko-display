@@ -21,6 +21,10 @@ import os
 /// intersection of the Viewer's `EXT_HELLO` and `options.features`; messages of a feature not in force are ignored, or
 /// refused where the Viewer waits for an answer.
 ///
+/// The Host app may bring an `INPUT_STAMP` and the INPUT behind it on its own input queue instead of the engine queue
+/// (Glass Act's `HostInputRouter`, by `HostEngine.inputExtensionOrder`; never both at once): that path touches only
+/// what is under the two locks, and its releases are injected from there.
+///
 /// Three queues own the state:
 /// - the **engine queue** (the Host's `encodeQueue`): `configure` for each engine before its `start()`, every
 ///   `DARKO_EXT` and INPUT from the Viewer, the fidelity knobs and `FIDELITY_STATE`, and every injection of the input
@@ -229,6 +233,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var menuLateReported = 0
         var dropLineLimiter = InputDropLineLimiter()
         var requestScaleChange: (@MainActor @Sendable (Int?) -> Void)?
+        /// The Host's `injectSyntheticRelease`, as the live engine's `configure` gave it.
+        var injectRelease: SyntheticReleaseInjector?
         var onLog: (@Sendable (String) -> Void)?
         /// The remote mic session on, as its sound needs it.
         var remoteMic: RemoteMicLive?
@@ -310,7 +316,6 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var pendingState: (state: FidelityState, sinceNS: UInt64)?
     /// The heartbeat's timer (made and cancelled here; it fires on `leaseQueue`).
     private var leaseTimer: (any DispatchSourceTimer)?
-    private var injectRelease: SyntheticReleaseInjector?
 
     // MARK: Main actor
 
@@ -668,7 +673,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             return (s.connection, s.knobs, old, (reason, keeps))
         }
         guard let (connection, knobs, old, rebuild) = live else { return }
-        injectRelease = injectSyntheticRelease
+        shared.withLockUnchecked { $0.injectRelease = injectSyntheticRelease }
         if engineConnection != connection {
             pendingState = nil
             stopInputLease(releasing: false)
@@ -696,6 +701,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         engineConnection = connection
         self.baseRateLimit = baseRateLimit ?? engine.rateLimit
         engine.extraHelloCaps |= DarkoWire.capsBit
+        // Neither a lease's echo nor the microphone's sound changes what an INPUT behind it does (the gate takes an
+        // echo late: `HostInputLeaseGate.noteEcho` never moves back), and both come many times a second.
+        engine.inputExtensionOrder = InputExtensionOrder(qualifier: DarkoInputStamp.sub,
+                                                         unordered: [DarkoInputLeaseAck.sub, DarkoRemoteMicAudio.sub])
         engine.onDarkoExtensionAt = { [weak self, weak engine] sub, body, arrivedUS in
             guard let self, let engine else { return }
             self.received(sub: sub, body: body, arrivedUS: arrivedUS, engine: engine)
@@ -764,7 +773,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         return min(arrived, now)
     }
 
-    /// One `DARKO_EXT` from the Viewer (engine queue), which arrived at `arrivedUS` (`HostEngine.onDarkoExtensionAt`).
+    /// One `DARKO_EXT` from the Viewer, which arrived at `arrivedUS` (`HostEngine.onDarkoExtensionAt`). Engine queue;
+    /// an `INPUT_STAMP` maybe the Host's input queue.
     private func received(sub: UInt8, body: [UInt8], arrivedUS: UInt64, engine: HostEngine) {
         guard let message = DarkoExtMessage.decode(sub: sub, payload: body[...]) else {
             let isUnlock = sub == DarkoUnlockRequest.sub
@@ -1071,9 +1081,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
 
     // MARK: - Input freshness lease (engine queue; the heartbeat on the lease queue)
 
-    /// `HostEngine.onFilterInputAt`: agent input passes untouched; without the lease, everything passes; with it, the
-    /// gate decides at the input's arrival (`arrival(_:)`), and a drop injects the releases it hands back,
-    /// synchronously, before returning false.
+    /// `HostEngine.onFilterInputAt` (engine queue, or the Host's input queue): agent input passes untouched; without
+    /// the lease, everything passes; with it, the gate decides at the input's arrival (`arrival(_:)`), and a drop
+    /// injects the releases it hands back, synchronously, before returning false.
     private func filterInput(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32, arrivedUS: UInt64,
                              engine: HostEngine?) -> Bool {
         guard kind & DarkoInputKind.agentFlag == 0 else { return true }
@@ -1386,8 +1396,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         inject(releases, engine: engine)
     }
 
-    /// The releases, in order, as the Host would inject the Viewer's own (engine queue, synchronously).
+    /// The releases, in order, as the Host would inject the Viewer's own (engine queue, or a dropped INPUT's own
+    /// queue; synchronously, under neither lock).
     private func inject(_ releases: [SyntheticRelease], engine: HostEngine?) {
+        guard !releases.isEmpty else { return }
+        let injectRelease = shared.withLockUnchecked { $0.injectRelease }
         for r in releases {
             if let injectRelease {
                 injectRelease(r.kind, Int32(clamping: r.x), Int32(clamping: r.y), Int32(clamping: r.a),
