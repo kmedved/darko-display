@@ -4,7 +4,10 @@ import CoreGraphics
 import DarkoCore
 import DuoDerived
 import Foundation
+import GlassActCore
+import GlassActSession
 import Observation
+import SillMenuUI
 import UIKit
 
 @MainActor @Observable
@@ -49,9 +52,10 @@ final class SessionPresentationModel {
     /// The capsule may hide by itself: a session on screen with nothing presented over it.
     var controlsMayHide: Bool { model.phase == .inSession && !controlsCovered }
 
-    /// The picture's canvas view while one is up (`CanvasView`), for its keyboard and held input.
-    @ObservationIgnored weak var canvas: CanvasView?
-    @ObservationIgnored private var settleWork: Task<Void, Never>?
+    /// The session's picture lives through changes to its SwiftUI container.
+    @ObservationIgnored private(set) var canvas: CanvasView?
+    @ObservationIgnored private weak var canvasController: ViewerController?
+    @ObservationIgnored private var canvasGeneration = 0
 
     init(model: SessionModel, layout: ClientLayout? = nil) {
         self.model = model
@@ -70,14 +74,86 @@ final class SessionPresentationModel {
         trackpad.onPushPastEdge = { [weak multiScreen] x, y, w, h in
             multiScreen?.pushPastEdge(x: x, y: y, width: w, height: h) ?? false
         }
-        let pad = trackpad
-        multiScreen.onSwitchEnded = { [weak pad] point in pad?.switchEnded(at: point) }
+        multiScreen.onSwitchEnded = { [weak self] point in
+            guard let self, self.trackpad.switching else { return }
+            self.trackpad.switchEnded(at: point)
+            if let point { self.canvas?.placeSwitchedPointer(x: point.x, y: point.y, width: point.width, height: point.height) }
+        }
         multiScreen.onCrossingSlide = { [weak self] dx, dy in self?.canvas?.crossingSlide(dx: dx, dy: dy) }
         // The input lease paused (a stalled link, or the Mac resyncing): nothing held here survives it or is replayed.
         // The session lifts the Mac's side.
         model.darko.onInputLeasePaused = { [weak self] _ in self?.releaseLocalInput() }
         model.onReleaseHeldInput = { [weak self] in self?.releaseLocalInput() }
         controlsAutoHide.mayHide = { [weak self] in self?.controlsMayHide ?? false }
+    }
+
+    func canvas(for controller: ViewerController, grid: TileGrid, generation: Int) -> CanvasView? {
+        guard model.controller === controller, model.gridGeneration == generation else { return nil }
+        stopCanvasIfObsolete()
+        if let canvas {
+            if canvasGeneration != generation {
+                canvasGeneration = generation
+                canvas.reconfigure(grid: grid)
+                trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)
+            }
+            return canvas
+        }
+
+        let view = CanvasView(controller: controller, grid: grid, sink: model.inputGate, touch: touch)
+        canvas = view
+        canvasController = controller
+        canvasGeneration = generation
+        if typing { view.setSoftwareKeyboard(true) }
+        view.onSizeSettled = { [weak self] size in self?.paneSettled(size) }
+        view.onCoverOriginChanged = { [weak self] origin in self?.coverMoved(to: origin) }
+        trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)
+        trackpad.onPointer = { [weak view] x, y in view?.showLocalPointer(x: x, y: y) }
+        view.onHostCursor = { [weak trackpad] x, y in trackpad?.hostPointer(x: x, y: y) }
+        view.seedHostCursor()
+        view.onPointerPlaced = { [weak self] x, y in self?.picturePointerPlaced(x: x, y: y) }
+        view.onSoftwareKeyboardHidden = { [weak self] in self?.softwareKeyboardHidden() }
+        // The band's latched modifiers apply to the software keyboard too.
+        view.onSoftwareKey = { [weak keyboard] code, down, flags in
+            keyboard?.softwareKey(code: code, down: down, flags: flags)
+        }
+        view.onZoomChanged = { [weak self, weak view] on in
+            DispatchQueue.main.async {
+                guard let self, let view, self.canvas === view else { return }
+                self.zoomChanged(on)
+            }
+        }
+        view.onDisplayRefresh = { [weak model] hz in model?.noteDisplayRefresh(hz) }
+        model.inputGate.onAccepted = { [weak view, weak trackpad] kind in
+            view?.inputAccepted(kind, padDragging: trackpad.map { $0.dragging || !$0.heldButtons.isEmpty } ?? false)
+        }
+
+        let pip = model.pip
+        let menus = model.menus.model
+        view.onWindowSceneChanged = { [weak pip, weak menus] scene in
+            pip?.sceneChanged(scene)
+            if let menus { MacMenuHub.shared.session(menus, scene: scene.map(ObjectIdentifier.init)) }
+        }
+        view.startPresenting()
+        pip.attach(canvas: view)
+        return view
+    }
+
+    func stopCanvasIfObsolete() {
+        if model.phase != .inSession || canvasController !== model.controller { stopCanvas() }
+    }
+
+    func stopCanvas() {
+        guard let view = canvas else { return }
+        releaseLocalInput()
+        canvasController?.releaseHeldInput()
+        model.inputGate.onAccepted = nil
+        model.pip.detach(canvas: view)
+        MacMenuHub.shared.session(model.menus.model, scene: nil)
+        view.onWindowSceneChanged = nil
+        view.stopPresenting()
+        view.removeFromSuperview()
+        canvas = nil
+        canvasController = nil
     }
 
     // MARK: Presentation
@@ -126,18 +202,15 @@ final class SessionPresentationModel {
         guard new != layout else { return }
         let t = LayoutTransition.between(layout, new, source: model.source)
         if t.releasesHeldInput { releaseHeldInput() }
+        let wasCover = layout.isCover
         layout = new
         model.layout = new
         model.geometryFrozen = new.isCover
         if new.isCover {
-            settleWork?.cancel()
-            typing = false
             setComposing(false)
         }
-        if t.resendsGeometryAfterSettle {
-            // Once the layout has settled, the pane's size goes to the Mac (Fit to Screen).
-            settleWork?.cancel()
-            settleWork = after(LayoutTransition.settleDelay) { [model] in model.paneSettled(model.pane) }
+        if t.resendsGeometryAfterSettle || wasCover != new.isCover {
+            canvas?.resetPaneMeasurement()
         }
         model.applyLayoutDefaultsIfUnchosen(for: new)
     }
@@ -149,11 +222,13 @@ final class SessionPresentationModel {
     }
 
     /// The picture's touch (or a pointer's hover or click over it) put the Mac's pointer at (x, y), canvas pixels:
-    /// the trackpad deck carries on from there (`adopt`; the Mac's own reports are stale from then), so its next
+    /// the trackpad deck carries on from there (`adopt`), so its next
     /// click lands where the pointer is now, not where the pad last left it. Not while the pad holds a button, drags
     /// or is switching screens: its own pointer leads then. On the cover, the place is kept above the keyboard.
     func picturePointerPlaced(x: Int, y: Int) {
-        lastTapMacY = CGFloat(y) / max(1, model.canvasPxPerMacPt)
+        if let grid = model.grid, grid.height > 0, let mac = coverMacSize {
+            lastTapMacY = CGFloat(y) * mac.height / CGFloat(grid.height)
+        }
         guard !trackpad.dragging, trackpad.heldButtons.isEmpty, !trackpad.switching else { return }
         trackpad.adopt(x: x, y: y)
     }

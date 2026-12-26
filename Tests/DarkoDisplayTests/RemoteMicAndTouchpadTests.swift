@@ -347,6 +347,22 @@ struct WholeScreenTouchpadTests {
         #expect(presentation.wholeScreenTouchpad == nil)
     }
 
+    @Test("A real Host move takes over immediately and a late echo leaves the next tap there")
+    func hostMoveTakesOverBeforeAnEcho() throws {
+        let (view, presentation, sink, _) = try canvas()
+        let pad = presentation.trackpad
+        pad.onPointer = { [weak view] x, y in view?.showLocalPointer(x: x, y: y) }
+        view.onHostCursor = { [weak pad] x, y in pad?.hostPointer(x: x, y: y) }
+        pad.move(dx: 10, dy: 0, dt: 10)
+        #expect(pad.pixel == (520, 500))
+
+        view.hostCursorReported(x: 600, y: 650, visible: true)
+        #expect(pad.pixel == (600, 650))
+        view.hostCursorReported(x: 520, y: 500, visible: true)
+        pad.tap(button: 0, at: .zero, time: 1)
+        #expect(sink.buttonDowns.last?.x == 600 && sink.buttonDowns.last?.y == 650)
+    }
+
     @Test("The toggle is in the Connection sheet, a 44 pt target")
     func toggleShows() async throws {
         let r = Rendered(ConnectionInfo(model: Fixtures.model()), size: CGSize(width: 402, height: 700))

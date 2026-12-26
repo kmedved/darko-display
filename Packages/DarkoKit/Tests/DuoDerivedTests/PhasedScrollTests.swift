@@ -64,7 +64,7 @@ struct PhasedScrollGestureTests {
             touch.beginScroll(at: at)
             sender = touch
         case .trackpad:
-            sender = TrackpadEngine(sink: sink, now: { 1000 })
+            sender = TrackpadEngine(sink: sink)
         }
         sink.clear()
         sender.sendsScrollPhases = true
@@ -248,7 +248,7 @@ struct TrackpadPhasedScrollTests {
     let at = (960, 540)
 
     init() {
-        pad = TrackpadEngine(sink: sink, now: { 1000 })
+        pad = TrackpadEngine(sink: sink)
         pad.sendsScrollPhases = true
     }
 

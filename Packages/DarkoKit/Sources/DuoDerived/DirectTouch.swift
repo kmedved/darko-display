@@ -100,11 +100,11 @@ public final class DirectTouchEngine: ScrollSender {
     }
 
     private func send(_ kind: UInt8, _ p: (Int, Int), a: Int = 0, b: Int = 0) {
+        guard sink.sendInputIfAccepted(kind: kind, x: p.0, y: p.1, a: a, b: b) else { return }
         if kind <= InputKind.buttonUp {
             last = p
             onPointer?(p.0, p.1)
         }
-        sink.sendInput(kind: kind, x: p.0, y: p.1, a: a, b: b)
     }
 
     /// A whole click at `p` (button 0 left, 1 right): the pointer moves there first, so the Mac's hover state sees
