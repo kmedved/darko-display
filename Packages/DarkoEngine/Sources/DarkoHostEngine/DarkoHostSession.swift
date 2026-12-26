@@ -1103,6 +1103,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             let click = isButton ? gate : nil
             // A View Only peer's INPUT never reaches the gate's tracking (no held button or key, however many).
             if l.inputViewOnly { return (gate.refuseViewOnly(), nil, click) }
+            // Once the held-input watchdog has seen this generation overdue, no late fast-path input may
+            // refresh the echo timestamp and cancel the queued expiry.
+            if l.watchdogQueued { return (.drop(.expired, syntheticReleases: []), nil, click) }
             let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: nowUS)
             guard decision == .allow, l.logsFirstAdmission else { return (decision, nil, click) }
             l.logsFirstAdmission = false
@@ -1212,8 +1215,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         guard overdue else { return }
         encodeQueue.async { [weak self] in
             guard let self else { return }
-            self.leaseLock.withLockUnchecked { $0.watchdogQueued = false }
-            if self.engineConnection == connection { self.expireOverdueHeldInput(atUS: nowUS) }
+            let queued = self.leaseLock.withLockUnchecked { l -> Bool in
+                let was = l.watchdogQueued
+                l.watchdogQueued = false
+                return was
+            }
+            if self.engineConnection == connection { self.expireOverdueHeldInput(atUS: nowUS, force: queued) }
         }
     }
 
@@ -1222,8 +1229,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// own up cannot come in time: the generation expires, what this session held is let go of here, and the new
     /// generation's lease goes at once. True when it did.
     @discardableResult
-    private func expireOverdueHeldInput(atUS: UInt64) -> Bool {
-        guard leaseLock.withLockUnchecked({ $0.gate?.isHeldInputOverdue(nowUS: atUS) ?? false }) else { return false }
+    private func expireOverdueHeldInput(atUS: UInt64, force: Bool = false) -> Bool {
+        guard force || leaseLock.withLockUnchecked({ $0.gate?.isHeldInputOverdue(nowUS: atUS) ?? false }) else { return false }
         invalidateOnEncodeQueue(nil, sendLease: true)
         return true
     }
