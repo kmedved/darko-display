@@ -144,6 +144,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private var localCursor: (x: Int, y: Int)?
     private var localCursorAt: CFTimeInterval = 0
     private static let localCursorHold: CFTimeInterval = 1.0
+    /// Tells the Host's own pointer moves from this device's coming back a round trip later.
+    private var ownership = CursorOwnership()
+    /// A mouse or trackpad pointer left the picture: the Mac's, parked where it last was, isn't drawn until something
+    /// moves it.
+    private var pointerParked = false
 
     private var clicks = ClickCounter()
     private var heldKeys: [Int: UInt16] = [:] // HID usage → key code sent down
@@ -182,8 +187,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         contentLayer.addSublayer(cursorLayer)
         touch.setCanvas(width: grid.width, height: grid.height)
         touch.onPointer = { [weak self] x, y in self?.pointerPlaced(x: x, y: y) }
+        noteHostCursor() // (what came before the canvas)
         controller.onCursorUpdate = { [weak self] in
             guard let self else { return }
+            self.noteHostCursor()
             self.onHostCursor?(self.controller.cursorX, self.controller.cursorY)
             self.cursorMoved()
         }
@@ -220,6 +227,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// Picture in Picture.
     func reconfigure(grid newGrid: TileGrid) {
         stopGlide()
+        ownership.rescale(from: (grid.width, grid.height), to: (newGrid.width, newGrid.height))
         grid = newGrid
         presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presents.supersede()
@@ -592,6 +600,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         localCursor = (x, y)
         let at = CACurrentMediaTime()
         localCursorAt = at
+        pointerParked = false
+        let nowUS = MonotonicClock.nowUS
+        ownership.localMoved(nowUS: nowUS)
+        ownership.sent(x: x, y: y, nowUS: nowUS)
         cursorMoved()
         if touchpad != nil { keepPointerInView() }
         if keyboardInset > 0 { updateKeyboardLift() }
@@ -607,6 +619,22 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private func pointerPlaced(x: Int, y: Int) {
         showLocalPointer(x: x, y: y)
         onPointerPlaced?(x, y)
+    }
+
+    /// The Host reported its pointer. One that isn't this device's coming back shows it again.
+    private func noteHostCursor() {
+        ownership.hostReported(x: controller.cursorX, y: controller.cursorY, visible: controller.cursorVisible,
+                               nowUS: MonotonicClock.nowUS, rttUS: controller.transportRTTMedianUS ?? 0)
+        if ownership.owner == .remote { pointerParked = false }
+    }
+
+    /// The device's pointer left the picture: the Mac's isn't left behind in it. (Picture in Picture, a view of the Mac
+    /// alone, keeps it.)
+    private func parkPointer() {
+        localCursor = nil
+        pointerParked = true
+        ownership.left()
+        updateCursorLayer()
     }
 
     private func cursorMoved() {
@@ -632,7 +660,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         cursorLayer.magnificationFilter = controller.cursorScale == screenScale ? .nearest : .linear
         cursorLayer.frame = CGRect(x: x * k - controller.cursorHotspot.x * p, y: y * k - controller.cursorHotspot.y * p,
                                    width: CGFloat(image.width) * p, height: CGFloat(image.height) * p)
-        cursorLayer.isHidden = false
+        cursorLayer.isHidden = pointerParked
         if let feeder {
             // In canvas pixels: the Mac's cursor at its size on the Mac (image pixels → Mac points → canvas pixels).
             let f = canvasPxPerMacPt / max(controller.cursorScale, 1)
@@ -1123,6 +1151,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             guard let pressed = pointerButtons.removeValue(forKey: ObjectIdentifier(touch)),
                   let p = canvasPoint(touch.location(in: self), clamp: true) else { continue }
             send(InputKind.buttonUp, p, a: pressed.clicks, b: pressed.button)
+            if !bounds.contains(touch.location(in: self)) { parkPointer() } // a drag that ended outside
         }
     }
 
@@ -1271,6 +1300,12 @@ extension CanvasView: UIPointerInteractionDelegate {
     /// The host draws the pointer (cursor metadata): hide the device's own over the picture.
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
         .hidden()
+    }
+
+    /// The device's own pointer is back, outside the picture: one pointer, not two.
+    func pointerInteraction(_ interaction: UIPointerInteraction, willExit region: UIPointerRegion,
+                            animator: any UIPointerInteractionAnimating) {
+        parkPointer()
     }
 }
 
