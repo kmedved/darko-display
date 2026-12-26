@@ -102,6 +102,8 @@ public final class TrackpadEngine: ScrollSender {
     public var onPushPastEdge: ((Double, Double, Int, Int) -> Bool)?
     /// A finger went down on the pad (true) or the last one lifted (false).
     public var onFingerDown: ((Bool) -> Void)?
+    /// The surface whose touches and glide this engine is following.
+    public weak var touchOwner: AnyObject?
     /// A switch from an edge crossing is under way: moves are held back.
     public private(set) var switching = false
     /// Button ups that came during the switch: sent once, at the pointer the Host confirmed.
