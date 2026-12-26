@@ -33,6 +33,7 @@ final class DarkoHostExtension: HostExtension {
     private let curtain = HostCurtain()
     private let sessionControls = HostSessionControls()
     private var remoteMic: HostRemoteMic?
+    private var quiet: HostQuiet?
     private var approvalsWatcher: HostApprovalsWatcher?
     private var statusWriter: StatusFileWriter<HostFleetFiles.Status>?
     private var observers: [any NSObjectProtocol] = []
@@ -42,6 +43,9 @@ final class DarkoHostExtension: HostExtension {
 
     func hostDidLaunch(_ controller: HostController) {
         let log: @MainActor (String) -> Void = { [weak controller] line in controller?.onStatus(line) }
+        let quiet = HostQuiet(log: log)
+        quiet.recoverAtLaunch()
+        self.quiet = quiet
         // The connected peer's plain input is admitted (no View Only key, a session loaded): Glass Act's live verdict,
         // which an approval change can turn mid-session (`setViewerViewOnly`). Fails closed without the controller.
         let peerHasControl: @MainActor () -> Bool = { [weak controller] in
@@ -58,8 +62,9 @@ final class DarkoHostExtension: HostExtension {
         // with "Lock This Mac When the Curtain Lifts" locking this Mac first (`HostCurtain.liftNow`), so SIGTERM, SIGINT,
         // SIGHUP and Quit never bare an unlocked Mac. A View Only key sizes no window.
         let windowAa = HostWindowAa(log: log)
-        windowAa.recoverAndArmShutdown(beforeRestore: { [curtain, remoteMic] in
+        windowAa.recoverAndArmShutdown(beforeRestore: { [curtain, remoteMic, quiet] in
             curtain.liftNow()
+            quiet.end()
             remoteMic.end()
         })
         windowAa.mayResize = peerHasControl
@@ -102,6 +107,7 @@ final class DarkoHostExtension: HostExtension {
         // An agent stopped from the Viewer, the Mac's apps opened, composed text typed.
         sessionControls.start(controller: controller, darko: darko, peerHasControl: peerHasControl, log: log)
         remoteMic.start(darko: darko)
+        quiet.start(controller: controller, darko: darko)
         direct.start(controller: controller)
         bridge.attach(direct: direct, menuBar: menuBar, curtain: curtain)
 
@@ -118,12 +124,12 @@ final class DarkoHostExtension: HostExtension {
         // View Only mid-session (an approval switched at this Mac, `setViewerViewOnly`): Glass Act's observer runs
         // after every approvals change (a last-seen note too); while a session is up and its plain input is no
         // longer admitted, the curtain refuses (`notAllowed`; its session's end still lifts by its rule), the menu
-        // mirror lets go of its subscription, per-window Aa puts back what it sized, and the session ends the remote mic
-        // and lets go of held input. Each does nothing when it has nothing of the peer's (a key View Only from the
-        // start), so the observer firing again changes nothing.
+        // mirror lets go of its subscription, per-window Aa puts back what it sized, and the session releases the
+        // remote mic, speakers and held input.
         controller.addApprovalsObserver { [bridge, weak windowAa, menuBar, curtain] in
-            guard bridge.inSession, !peerHasControl() else { return }
+            guard bridge.inSession else { return }
             bridge.darko?.peerAccessChanged()
+            guard !peerHasControl() else { return }
             curtain.peerDemotedToViewOnly()
             menuBar.peerDemotedToViewOnly()
             windowAa?.peerDemotedToViewOnly()
@@ -172,6 +178,7 @@ final class DarkoHostExtension: HostExtension {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.curtain.liftNow()
+                self?.quiet?.end()
                 self?.remoteMic?.end()
                 self?.relay.stop()
                 self?.approvalsWatcher?.stop()
@@ -280,6 +287,7 @@ final class DarkoHostExtension: HostExtension {
         }
 
         items += remoteMic?.menuItems() ?? []
+        if let item = quiet?.menuItem() { items.append(item) }
         items += curtain.menuItems()
         return items
     }

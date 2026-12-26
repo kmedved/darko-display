@@ -447,3 +447,112 @@ struct DefaultInputSwitchLedgerTests {
     }
     #endif
 }
+
+@MainActor
+private final class LedgerOutputs: OutputMuteSystem {
+    var defaultOutput: AudioOutputRoute?
+    var mutes: [String: UInt32] = [:]
+    var onSet: (String, Bool) -> Void = { _, _ in }
+    var delaysMute = false
+
+    func mute(uid: String) -> UInt32? { mutes[uid] }
+    func setMute(uid: String, muted: Bool) -> Bool {
+        onSet(uid, muted)
+        if !delaysMute { mutes[uid] = muted ? 1 : 0 }
+        return true
+    }
+}
+
+@MainActor
+@Suite("Keep This Mac Quiet: outputs and recovery")
+struct OutputMuteLedgerTests {
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent("darko-quiet-\(UUID())")
+    private var file: URL { directory.appendingPathComponent(OutputMuteLedger.fileName) }
+    private var written: Bool { FileManager.default.fileExists(atPath: file.path) }
+    private let speakers = AudioOutputDevice(uid: "built-in", name: "Speakers", kind: .speaker)
+    private let display = AudioOutputDevice(uid: "display", name: "Display", kind: .speaker)
+    private let headphones = AudioOutputDevice(uid: "headphones", name: "Headphones", kind: .headphones)
+
+    private func ledger(_ outputs: LedgerOutputs) -> OutputMuteLedger {
+        OutputMuteLedger(system: outputs, directory: directory)
+    }
+
+    @Test("Only available, unmuted speakers in the aggregate are recorded and muted")
+    func aggregate() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outputs = LedgerOutputs()
+        let virtual = AudioOutputDevice(uid: "virtual", name: "Virtual", kind: .other)
+        let fixed = AudioOutputDevice(uid: "fixed", name: "Fixed", kind: .speaker)
+        outputs.defaultOutput = AudioOutputRoute(uid: "aggregate", name: "Computer Audio + Speakers",
+                                                devices: [virtual, speakers, display, fixed, headphones])
+        outputs.mutes = [speakers.uid: 0, display.uid: 1, virtual.uid: 0, headphones.uid: 0]
+        var recordedBeforeMute = false
+        outputs.onSet = { uid, muted in
+            if muted {
+                let uids = try? JSONDecoder().decode([String].self, from: Data(contentsOf: file))
+                recordedBeforeMute = uids == [uid]
+            }
+        }
+        let ledger = ledger(outputs)
+        #expect(ledger.apply() == .muted(speakers.name) && recordedBeforeMute)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
+        #expect(outputs.mutes == [speakers.uid: 1, display.uid: 1, virtual.uid: 0, headphones.uid: 0])
+        #expect(ledger.restore() && !written)
+        #expect(outputs.mutes == [speakers.uid: 0, display.uid: 1, virtual.uid: 0, headphones.uid: 0])
+    }
+
+    @Test("A local unmute wins through route changes and until a new session")
+    func localUnmute() {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outputs = LedgerOutputs()
+        let builtIn = AudioOutputRoute(uid: speakers.uid, name: speakers.name, devices: [speakers])
+        outputs.defaultOutput = builtIn
+        outputs.mutes = [speakers.uid: 0, display.uid: 0, headphones.uid: 0]
+        let ledger = ledger(outputs)
+        #expect(ledger.apply() == .muted(speakers.name))
+        outputs.mutes[speakers.uid] = 0
+        #expect(ledger.apply() == .overridden(speakers.name) && !written)
+        outputs.defaultOutput = AudioOutputRoute(uid: display.uid, name: display.name, devices: [display])
+        #expect(ledger.apply() == .muted(display.name))
+        outputs.defaultOutput = AudioOutputRoute(uid: headphones.uid, name: headphones.name, devices: [headphones])
+        #expect(ledger.apply() == .headphones(headphones.name))
+        #expect(outputs.mutes[display.uid] == 0 && outputs.mutes[headphones.uid] == 0)
+        outputs.defaultOutput = builtIn
+        #expect(ledger.apply() == .overridden(speakers.name) && outputs.mutes[speakers.uid] == 0)
+        ledger.endSession()
+        #expect(ledger.apply() == .muted(speakers.name))
+        ledger.endSession()
+        #expect(outputs.mutes[speakers.uid] == 0 && !written)
+    }
+
+    @Test("Crash recovery retains an unplugged output and restores it when it returns")
+    func unpluggedAtLaunch() {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outputs = LedgerOutputs()
+        outputs.defaultOutput = AudioOutputRoute(uid: display.uid, name: display.name, devices: [display])
+        outputs.mutes[display.uid] = 0
+        #expect(ledger(outputs).apply() == .muted(display.name))
+        outputs.mutes.removeValue(forKey: display.uid)
+        let reopened = ledger(outputs)
+        reopened.recoverAtLaunch()
+        #expect(written)
+        outputs.mutes[display.uid] = 1
+        #expect(reopened.restore() && !written && outputs.mutes[display.uid] == 0)
+    }
+
+    @Test("Sound can stop before Core Audio applies the mute")
+    func soundStopsDuringMute() {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outputs = LedgerOutputs()
+        outputs.defaultOutput = AudioOutputRoute(uid: speakers.uid, name: speakers.name, devices: [speakers])
+        outputs.mutes[speakers.uid] = 0
+        outputs.delaysMute = true
+        let ledger = ledger(outputs)
+        #expect(ledger.apply() == .muted(speakers.name) && written)
+        #expect(ledger.restore() && written)
+        outputs.mutes[speakers.uid] = 1
+        #expect(ledger.restore() && written)
+        outputs.mutes[speakers.uid] = 0
+        #expect(ledger.restore() && !written)
+    }
+}

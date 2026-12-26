@@ -12,6 +12,9 @@ struct AudioSettingsRows: View {
 
     var body: some View {
         Toggle("Play the Mac’s audio", isOn: $settings.audioEnabled)
+        Toggle("Keep This Mac Quiet", isOn: $settings.keepMacQuiet)
+            .disabled(!settings.session.canKeepMacQuiet)
+        if let line = settings.session.quietStatusText { Text(line).foregroundStyle(.secondary) }
         Picker("Audio from", selection: $settings.audioSource) {
             ForEach(AudioRequestSource.allCases, id: \.self) { source in
                 Text(source.title).tag(source)
@@ -131,6 +134,17 @@ extension DarkoViewerExtension {
                 item.isOn = settings.audioEnabled
                 return true
             },
+            ActionMenuItem("Keep This Mac Quiet") {
+                settings.keepMacQuiet.toggle()
+            } refresh: { item in
+                item.isOn = settings.keepMacQuiet
+                return session.canKeepMacQuiet
+            },
+            ActionMenuItem("", refresh: { item in
+                item.title = session.quietStatusText ?? ""
+                item.isHidden = session.quietStatusText == nil
+                return false
+            }),
             ActionMenuItem("Mute Audio") {
                 settings.audioMuted.toggle()
             } refresh: { item in

@@ -58,10 +58,12 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable, DarkoWireField {
     public static let humanText = DarkoFeatures(rawValue: 1 << 11)
     /// `REMOTE_MIC_*` (this device as the Mac's microphone).
     public static let remoteMic = DarkoFeatures(rawValue: 1 << 12)
+    /// The Viewer may ask the Host to mute its speakers while sending sound.
+    public static let quietMac = DarkoFeatures(rawValue: 1 << 13)
     /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
     public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
                                             .menuBar, .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch,
-                                            .humanText, .remoteMic]
+                                            .humanText, .remoteMic, .quietMac]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -225,6 +227,8 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case remoteMicState(DarkoRemoteMicState)
     case remoteMicAudio(DarkoRemoteMicAudio)
     case remoteMicStop(DarkoRemoteMicStop)
+    case quietSet(DarkoQuietSet)
+    case quietState(DarkoQuietState)
     case unknown(sub: UInt8, body: [UInt8])
 
     private var payload: any DarkoWirePayload {
@@ -268,6 +272,8 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case let .remoteMicState(m): m
         case let .remoteMicAudio(m): m
         case let .remoteMicStop(m): m
+        case let .quietSet(m): m
+        case let .quietState(m): m
         case .unknown: preconditionFailure("an unknown message has only its bytes")
         }
     }
@@ -331,6 +337,8 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case DarkoRemoteMicState.sub: try .remoteMicState(.init(wire: &r))
         case DarkoRemoteMicAudio.sub: try .remoteMicAudio(.init(wire: &r))
         case DarkoRemoteMicStop.sub: try .remoteMicStop(.init(wire: &r))
+        case DarkoQuietSet.sub: try .quietSet(.init(wire: &r))
+        case DarkoQuietState.sub: try .quietState(.init(wire: &r))
         default: .unknown(sub: sub, body: Array(r.rest()))
         }
     }

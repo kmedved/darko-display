@@ -20,8 +20,10 @@ struct CoreAudioObject {
     }
 
     /// The property over `value`, which gives its type; nil when the object doesn't have it.
-    func read<T: BitwiseCopyable>(_ selector: AudioObjectPropertySelector, into value: T) -> T? {
-        var address = Self.address(selector), value = value
+    func read<T: BitwiseCopyable>(_ selector: AudioObjectPropertySelector,
+                                  _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                                  into value: T) -> T? {
+        var address = Self.address(selector, scope), value = value
         var size = UInt32(MemoryLayout<T>.size)
         return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr ? value : nil
     }
@@ -47,8 +49,9 @@ struct CoreAudioObject {
         return Array(list.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
     }
 
-    func write<T: BitwiseCopyable>(_ selector: AudioObjectPropertySelector, _ value: T) -> OSStatus {
-        var address = Self.address(selector), value = value
+    func write<T: BitwiseCopyable>(_ selector: AudioObjectPropertySelector, _ value: T,
+                                   scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> OSStatus {
+        var address = Self.address(selector, scope), value = value
         return AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<T>.size), &value)
     }
 

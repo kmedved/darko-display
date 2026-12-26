@@ -359,6 +359,7 @@ final class DarkoViewerSettings {
     private enum Key {
         static let fidelityMode = "darko.viewer.fidelityMode"
         static let audioEnabled = "darko.viewer.audioEnabled"
+        static let keepMacQuiet = "darko.viewer.keepMacQuiet"
         static let audioSource = "darko.viewer.audioSource"
         static let audioMuted = "darko.viewer.audioMuted"
         static let hostSpeaksDarko = "darko.viewer.hostSpeaksDarko"
@@ -372,7 +373,7 @@ final class DarkoViewerSettings {
             .flatMap(AudioRequestSource.init(rawValue:)) ?? .followSharedContent
         session = DarkoViewerSession(fidelityMode: mode,
                                      audioEnabled: defaults.object(forKey: Key.audioEnabled) as? Bool ?? true,
-                                     audioSource: source)
+                                     audioSource: source, keepMacQuiet: defaults.bool(forKey: Key.keepMacQuiet))
         session.audioMuted = defaults.bool(forKey: Key.audioMuted)
     }
 
@@ -397,6 +398,14 @@ final class DarkoViewerSettings {
         set {
             session.audioSource = newValue
             defaults.set(Int(newValue.rawValue), forKey: Key.audioSource)
+        }
+    }
+
+    var keepMacQuiet: Bool {
+        get { session.keepMacQuiet }
+        set {
+            session.keepMacQuiet = newValue
+            defaults.set(newValue, forKey: Key.keepMacQuiet)
         }
     }
 
