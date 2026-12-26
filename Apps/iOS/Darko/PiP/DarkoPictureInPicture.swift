@@ -459,21 +459,25 @@ private struct PiPCompletion: @unchecked Sendable {
 
 extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { if controller === c { willStart() } }
+        let id = ObjectIdentifier(c)
+        MainActor.assumeIsolated { if controller.map(ObjectIdentifier.init) == id { willStart() } }
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { if controller === c { didStart() } }
+        let id = ObjectIdentifier(c)
+        MainActor.assumeIsolated { if controller.map(ObjectIdentifier.init) == id { didStart() } }
     }
 
     nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
                                                 failedToStartPictureInPictureWithError error: any Error) {
+        let id = ObjectIdentifier(c)
         let message = error.localizedDescription
-        MainActor.assumeIsolated { if controller === c { failedToStart(message) } }
+        MainActor.assumeIsolated { if controller.map(ObjectIdentifier.init) == id { failedToStart(message) } }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { if controller === c { didStop() } }
+        let id = ObjectIdentifier(c)
+        MainActor.assumeIsolated { if controller.map(ObjectIdentifier.init) == id { didStop() } }
     }
 
     nonisolated func pictureInPictureController(
@@ -481,9 +485,10 @@ extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
         // Locked at once and erased (when App Lock is due) before AVKit hears back.
+        let id = ObjectIdentifier(c)
         let done = PiPCompletion(call: completionHandler)
         MainActor.assumeIsolated {
-            guard controller === c else { return done.call(false) }
+            guard controller.map(ObjectIdentifier.init) == id else { return done.call(false) }
             restoreUserInterface { done.call($0) }
         }
     }
@@ -491,7 +496,8 @@ extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
 
 extension DarkoPictureInPicture: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
-        MainActor.assumeIsolated { if controller === c { setPlaying(playing) } }
+        let id = ObjectIdentifier(c)
+        MainActor.assumeIsolated { if controller.map(ObjectIdentifier.init) == id { setPlaying(playing) } }
     }
 
     /// A live stream: from zero, without end (a start of −∞ costs a lot of CPU from iOS 16.1).
