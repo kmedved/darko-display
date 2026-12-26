@@ -1566,6 +1566,7 @@ final class SessionModel {
 
     private func darkoChanged(_ generation: Int) {
         guard generation == dialGeneration, controller != nil else { return }
+        darko.setInputLeaseSuspended(contentPaused)
         if darko.hostCapsKnown {
             noteHost(speaksDarko: darko.hostSupportsDarko)
             autoUnlockSessionReady()
@@ -3056,6 +3057,7 @@ final class SessionModel {
         guard wanted != contentPaused, let controller else { return }
         contentPaused = wanted
         if wanted { syncInputGate() }
+        darko.setInputLeaseSuspended(wanted)
         let engine = controller.engine
         controller.queue.async { engine.setContentPaused(wanted) }
         if !wanted { syncInputGate() }

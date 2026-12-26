@@ -199,7 +199,7 @@ extension DarkoEngineTests {
         #expect(DarkoViewerSession.defaultFeatures(macOS: true) == .all)
         let iOS = DarkoViewerSession.defaultFeatures(macOS: false)
         #expect(!iOS.contains(.leaseAcrossRescale))
-        #expect(iOS == DarkoFeatures.all.subtracting(.leaseAcrossRescale), "everything else as before")
+        #expect(iOS == DarkoFeatures.all.subtracting(.leaseAcrossRescale).union(.pausesInputLease))
         #expect(DarkoViewerSession.defaultFeatures == .all, "these tests run on macOS")
     }
 

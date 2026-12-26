@@ -13,6 +13,11 @@
 // `FIDELITY_SET`, `CURTAIN_SET`, `WINDOW_AA_SET`, `CLIPBOARD_SET`) are idempotent choices, not blind spatial gestures,
 // and are not stamped.
 
+public extension DarkoFeatures {
+    /// Both peers agree that PAUSE_HINT closes the input lease until the Viewer resumes the picture.
+    static let pausesInputLease = DarkoFeatures(rawValue: 1 << 13)
+}
+
 /// Glass Act INPUT kinds as the lease sees them: the low 7 bits (0x80 marks agent input). Key events carry the key code
 /// in `x` and CGEventFlags in `a`; button events the click count in `a` and the button in `b`. The gate doesn't track
 /// kinds 4 and 7, the scrolls without phases.
@@ -171,6 +176,7 @@ public struct HostInputLeaseGate: Sendable {
         case windowSwitch
         case reconnect
         case wake
+        case viewerPaused
     }
 
     private struct Issued: Sendable {
