@@ -18,42 +18,38 @@ import Testing
 struct Milestone3PathTests {
     // MARK: The path after a network change
 
-    struct NetworkChange: Sendable {
-        var route: SessionModel.Route?
-        var dialing = false
-        var from: Set<NWInterface.InterfaceType>
-        /// Empty: offline.
-        var to: Set<NWInterface.InterfaceType>
-        var needsNewPath: Bool
-    }
+    @Test("Network recovery follows the route and gateways")
+    func networkChangeNeedsNewPath() {
+        let wifi = NetworkSnapshot.Interface(.wifi, name: "en0")
+        let cellular = NetworkSnapshot.Interface(.cellular, name: "pdp_ip0")
+        let cable = NetworkSnapshot.Interface(.wiredEthernet, name: "en1")
+        let tunnel = NetworkSnapshot.Interface(.other, name: "utun0")
+        let online = NetworkSnapshot(status: .satisfied, availableInterfaces: [wifi, cellular])
+        let offline = NetworkSnapshot(status: .unsatisfied, availableInterfaces: [wifi, cellular])
+        let mobile = NetworkSnapshot(status: .satisfied, availableInterfaces: [cellular, wifi])
 
-    @Test("A path is chosen again only when it may be gone: USB's with its cable, others with the other interfaces",
-          arguments: [
-              NetworkChange(route: .direct(.lan), from: [.wifi], to: [.cellular], needsNewPath: true),
-              NetworkChange(route: nil, dialing: true, from: [.wifi], to: [.cellular], needsNewPath: true),
-              NetworkChange(route: .link(.peerToPeer), from: [.wifi], to: [.cellular], needsNewPath: true),
-              NetworkChange(route: .relay, from: [.wifi], to: [.wifi], needsNewPath: false),
-              // Offline: nothing to dial until a network is back.
-              NetworkChange(route: .relay, from: [.wifi], to: [], needsNewPath: false),
-              // No session and no selection: nothing to move.
-              NetworkChange(route: nil, from: [.wifi], to: [.cellular], needsNewPath: false),
-              NetworkChange(route: nil, from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: false),
-              // USB: its path goes with the cable, whatever Wi-Fi does.
-              NetworkChange(route: .link(.usb), from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: true),
-              NetworkChange(route: .link(.usb), from: [.wifi, .wiredEthernet], to: [.cellular, .wiredEthernet],
-                            needsNewPath: false),
-              // Elsewhere the cable alone changes nothing (DirectLinks moves up to it); the other interfaces do.
-              NetworkChange(route: .direct(.lan), from: [.wifi], to: [.wifi, .wiredEthernet], needsNewPath: false),
-              NetworkChange(route: .direct(.lan), from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: false),
-              NetworkChange(route: .relay, from: [.wifi, .wiredEthernet], to: [.wifi], needsNewPath: false),
-              NetworkChange(route: .direct(.lan), from: [.wifi, .wiredEthernet], to: [.cellular, .wiredEthernet],
-                            needsNewPath: true),
-          ])
-    func networkChangeNeedsNewPath(_ c: NetworkChange) {
-        let to = NetworkSnapshot(status: c.to.isEmpty ? .unsatisfied : .satisfied, interfaces: c.to)
-        #expect(SessionModel.networkChangeNeedsNewPath(route: c.route, dialing: c.dialing,
-                                                       from: NetworkSnapshot(status: .satisfied, interfaces: c.from),
-                                                       to: to) == c.needsNewPath)
+        func changed(_ route: SessionModel.Route?, _ old: NetworkSnapshot, _ new: NetworkSnapshot,
+                     dialing: Bool = false) -> Bool {
+            SessionModel.networkChangeNeedsNewPath(route: route, dialing: dialing, from: old, to: new)
+        }
+
+        #expect(changed(.relay, online, mobile))
+        #expect(changed(.relay, mobile, online))
+        #expect(changed(nil, online, mobile, dialing: true))
+        #expect(changed(.relay, offline, online))
+        #expect(!changed(.relay, online, offline))
+        #expect(!changed(nil, online, mobile))
+        #expect(!changed(.relay, online, .init(status: .satisfied, availableInterfaces: [wifi, cellular, tunnel])))
+        #expect(changed(.relay, online, .init(status: .satisfied, availableInterfaces: [wifi, cellular],
+                                             gateways: [.hostPort(host: "192.168.1.1", port: 0)])))
+        #expect(changed(.direct(.lan), online, .init(status: .satisfied, availableInterfaces: [cellular])))
+        #expect(changed(.link(.peerToPeer), online, .init(status: .satisfied, availableInterfaces: [cellular])))
+        #expect(changed(.direct(.lan), online, .init(status: .satisfied,
+                                                   availableInterfaces: [.init(.wifi, name: "en2"), cellular])))
+        let withCable = NetworkSnapshot(status: .satisfied, availableInterfaces: [wifi, cable, cellular])
+        #expect(changed(.link(.usb), withCable, online))
+        #expect(!changed(.link(.usb), withCable, .init(status: .satisfied, availableInterfaces: [cellular, cable])))
+        #expect(!changed(.direct(.lan), withCable, online))
     }
 
     // MARK: The route in words

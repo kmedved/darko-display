@@ -1,25 +1,37 @@
-// darko-display (MIT). The device's network, as the path race needs it: whether there is a usable one, and which kinds
-// of interface carry it. `NWPathMonitor` reports far more often than that changes (expensive and constrained flips,
-// address churn).
+// darko-display (MIT). The device's usable routes, in Network.framework's preference order.
 import Dispatch
 public import Network
 
 public struct NetworkSnapshot: Equatable, Sendable {
-    public var status: NWPath.Status
-    /// `.other`: VPNs and tunnels (Tailscale's utun), bridges. Never `.loopback`.
-    public var interfaces: Set<NWInterface.InterfaceType>
+    public struct Interface: Equatable, Sendable {
+        public let type: NWInterface.InterfaceType
+        public let name: String
 
-    public init(status: NWPath.Status, interfaces: Set<NWInterface.InterfaceType>) {
+        public init(_ type: NWInterface.InterfaceType, name: String) {
+            self.type = type
+            self.name = name
+        }
+    }
+
+    public var status: NWPath.Status
+    public var availableInterfaces: [Interface]
+    public var gateways: Set<NWEndpoint>
+
+    public init(status: NWPath.Status, availableInterfaces: [Interface], gateways: Set<NWEndpoint> = []) {
         self.status = status
-        self.interfaces = interfaces
+        self.availableInterfaces = availableInterfaces
+        self.gateways = gateways
     }
 
     init(_ path: NWPath) {
-        self.init(status: path.status, interfaces: Set(path.availableInterfaces.map(\.type)).subtracting([.loopback]))
+        self.init(status: path.status,
+                  availableInterfaces: path.availableInterfaces.filter { $0.type != .loopback }.map {
+                      Interface($0.type, name: $0.name)
+                  }, gateways: Set(path.gateways))
     }
 
     /// Wi-Fi or Ethernet: a LAN address may answer.
-    public var hasLocalNetwork: Bool { interfaces.contains(.wifi) || interfaces.contains(.wiredEthernet) }
+    public var hasLocalNetwork: Bool { availableInterfaces.contains { $0.type == .wifi || $0.type == .wiredEthernet } }
 }
 
 public final class PathMonitor: @unchecked Sendable {
@@ -54,11 +66,13 @@ public final class PathMonitor: @unchecked Sendable {
     }
 
     private func update(_ snapshot: NetworkSnapshot) {
-        let isFirst = state.withLock { s -> Bool in
+        let previous = state.withLock { s -> NetworkSnapshot? in
             defer { s.current = snapshot }
-            return s.current == nil
+            return s.current
         }
-        if isFirst {
+        guard previous != snapshot else { return }
+        // Report loss even if the new route comes up before the debounce ends.
+        if previous == nil || snapshot.status != .satisfied {
             report(snapshot)
         } else {
             queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.report(snapshot) }

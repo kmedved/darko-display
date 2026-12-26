@@ -112,6 +112,21 @@ struct LockAndLifecycleTests {
         #expect(!model.resumeOnForeground)
     }
 
+    @Test("A race that finishes behind App Lock redials on unlock")
+    func lockedRaceRestartsOnUnlock() {
+        let model = Fixtures.model()
+        model.setLocked(false)
+        model.host = "192.0.2.10"
+        var dials = 0
+        model.dialHook = { _, _ in dials += 1; return true }
+        model.connect()
+        model.setLocked(true)
+        model.raceFinished(.unanswered(otherKey: nil))
+        #expect(model.resumeOnForeground && dials == 1)
+        model.setLocked(false)
+        #expect(!model.resumeOnForeground && dials == 2)
+    }
+
     @Test("The posture bridge: the fold goes across for the laptop and down for the book")
     func postureBridge() {
         let laptop = RootRouter.postureInput(DuoPosture(hinge: .partiallyOpen, fold: Fixtures.laptopFold),
