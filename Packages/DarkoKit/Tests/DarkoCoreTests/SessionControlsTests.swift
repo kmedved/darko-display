@@ -156,10 +156,14 @@ struct WindowPickerTests {
         #expect(w.pick(2))
         #expect(w.awaited == 2 && w.s.currentID == 2)
         #expect(!w.pictureReady(), "a last picture of window 1")
-        // On to 3 before 2 has come: its canvas and picture don't count.
-        #expect(w.pick(3))
+        // Queue 3 while the Mac is still getting 2 ready.
+        #expect(!w.pick(3))
         w.s.canvasChanged()
-        #expect(!w.pictureReady())
+        #expect(w.pictureReady())
+        #expect(w.s.confirmedID == 2)
+        let queued = w.s.takeQueuedPick()
+        #expect(queued == 3)
+        #expect(w.pick(3))
         #expect(w.awaited == 3)
         w.s.canvasChanged()
         #expect(w.pictureReady())
@@ -170,9 +174,11 @@ struct WindowPickerTests {
     @Test func switcherGoesBackWhenThePickedWindowHasClosed() {
         let w = Switch([1, 2, 3], sharing: 1)
         #expect(w.pick(2))
+        w.s.canvasChanged()
+        #expect(w.pictureReady())
         #expect(w.pick(3))
         #expect(w.listed([1, 2]))
-        #expect(w.s.currentID == 1 && w.awaited == nil && w.s.order == [1, 2])
+        #expect(w.s.currentID == 2 && w.s.confirmedID == 2 && w.awaited == nil && w.s.order == [1, 2])
     }
 
     @Test func switcherAdoptsALaunchedWindowAndStops() {
@@ -257,6 +263,9 @@ struct ComposeTextTests {
         #expect(s.draft == "Dear all, bye")
         s.dictated("Kim", final: false)
         #expect(s.draft == "Dear all, bye Kim")
+        s.endDictation()
+        s.dictated("see you", final: true)
+        #expect(s.draft == "Dear all, bye Kim see you")
         Self.send(s.draft, in: &s)
         #expect(s.draft.isEmpty)
     }

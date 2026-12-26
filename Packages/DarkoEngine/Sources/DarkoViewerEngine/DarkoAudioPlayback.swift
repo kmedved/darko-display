@@ -11,6 +11,8 @@ public protocol DarkoAudioPlayback: AnyObject, Sendable {
     func sessionEnded()
     /// The local mute (the Host keeps sending).
     func setMuted(_ on: Bool)
+    /// The microphone's temporary mute. An output with its own route mute keeps it separate.
+    func setMicrophoneMuted(_ on: Bool, userMuted: Bool)
     /// The Viewer's scene (iOS) or window went to the background (`false`) or came back. Never the path's away.
     func setSceneForeground(_ on: Bool)
     /// This Viewer's Picture in Picture: while it plays (`active`, not `paused`) the sound is heard with the app in
@@ -33,4 +35,10 @@ public protocol DarkoAudioPlayback: AnyObject, Sendable {
     func receive(_ message: AudioStreamMessage, arrivalUS: UInt64?)
 }
 
-extension AudioOutput: DarkoAudioPlayback {}
+extension DarkoAudioPlayback {
+    public func setMicrophoneMuted(_ on: Bool, userMuted: Bool) { setMuted(on || userMuted) }
+}
+
+extension AudioOutput: DarkoAudioPlayback {
+    public func setMicrophoneMuted(_ on: Bool, userMuted _: Bool) { setMicrophoneMuted(on) }
+}

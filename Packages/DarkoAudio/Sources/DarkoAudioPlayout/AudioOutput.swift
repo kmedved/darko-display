@@ -67,7 +67,9 @@ public final class AudioOutput: @unchecked Sendable {
     /// Each kept packet's frames (after its priming), by the model's id.
     private var kept: [Int: (left: [Float], right: [Float])] = [:]
     private var engine: SoundEngine?
-    private var muted = false
+    private var userMuted = false
+    private var microphoneMuted = false
+    private var muted: Bool { userMuted || microphoneMuted }
     private var appForeground = true
     private var sceneForeground = true
     /// This Viewer's picture in Picture in Picture (AVKit's didStart … didStop), and paused there.
@@ -225,12 +227,26 @@ public final class AudioOutput: @unchecked Sendable {
     /// floor and the cover, so unmuting is quick. Any thread.
     public func setMuted(_ on: Bool) {
         queue.async { [self] in
-            guard muted != on else { return }
-            muted = on
-            if !on { activation.clear() }
-            updateSilence()
-            if on { stopEngine(reason: "muted", fade: true) }
+            let wasMuted = muted
+            userMuted = on
+            muteChanged(from: wasMuted)
         }
+    }
+
+    /// Keep the microphone's temporary mute separate from a headphone disconnect.
+    public func setMicrophoneMuted(_ on: Bool) {
+        queue.async { [self] in
+            let wasMuted = muted
+            microphoneMuted = on
+            muteChanged(from: wasMuted)
+        }
+    }
+
+    private func muteChanged(from wasMuted: Bool) {
+        guard wasMuted != muted else { return }
+        if !muted { activation.clear() }
+        updateSilence()
+        if muted { stopEngine(reason: "muted", fade: true) }
     }
 
     /// The Viewer's window (iOS: scene) went to the background (`false`) or came back. iOS observes the
@@ -586,9 +602,9 @@ public final class AudioOutput: @unchecked Sendable {
     private func routeChanged(_ reason: AVAudioSession.RouteChangeReason?) {
         guard let reason else { return }
         if reason == .oldDeviceUnavailable {
-            // Headphones out while the sound plays: muted here at once, as a video app pauses, and said.
-            guard sessionLive, !muted, heard, lastPacketAt != nil, SoundEngine.sinkFromDefaults == .device else { return }
-            muted = true
+            // Headphones out: stay muted even after the microphone gives playback back.
+            guard sessionLive, !userMuted, heard, lastPacketAt != nil, SoundEngine.sinkFromDefaults == .device else { return }
+            userMuted = true
             updateSilence()
             stopEngine(reason: nil, fade: true)
             playoutSay("audio: muted (headphones disconnected)")

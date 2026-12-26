@@ -46,6 +46,14 @@ public final class DarkoViewerSession {
 
     /// Mute here only, at once (the Host keeps sending, so unmuting is quick).
     public var audioMuted = false { didSet { if audioMuted != oldValue { playback?.setMuted(audioMuted) } } }
+    public var isPlaybackMuted: Bool { audioMuted || microphoneMuted }
+    private var microphoneMuted = false
+
+    public func setMicrophoneMuted(_ on: Bool) {
+        guard microphoneMuted != on else { return }
+        microphoneMuted = on
+        playback?.setMicrophoneMuted(on, userMuted: audioMuted)
+    }
 
     /// What this Viewer offers in its `EXT_HELLO` (default: everything this build implements).
     private nonisolated let features: DarkoFeatures
@@ -84,6 +92,7 @@ public final class DarkoViewerSession {
     public private(set) var curtainState: DarkoCurtainState?
     /// The Host's last `AGENT_STATUS` (nil before any this connection).
     public private(set) var agentStatus: DarkoAgentStatus?
+    @ObservationIgnored public var onAgentStatus: ((DarkoAgentStatus) -> Void)?
     /// The Host's last `REMOTE_MIC_CAPS` and `REMOTE_MIC_STATE` (nil before any this connection).
     public private(set) var remoteMicCaps: DarkoRemoteMicCaps?
     public private(set) var remoteMicState: DarkoRemoteMicState?
@@ -464,6 +473,7 @@ public final class DarkoViewerSession {
         isAway = away
         output.sessionStarted(away: away)
         output.setMuted(audioMuted)
+        if microphoneMuted { output.setMicrophoneMuted(true, userMuted: audioMuted) }
         if appLocked { output.setAppLocked(true) }
         if pictureInPictureActive {
             output.setPictureInPicture(active: true, paused: pictureInPicturePaused)
@@ -1349,6 +1359,7 @@ public final class DarkoViewerSession {
             onCurtainState?(state)
         case .agentStatus(let status):
             agentStatus = status
+            onAgentStatus?(status)
         case .appList(let list):
             onAppList?(list)
         case .appLaunchResult(let result):
