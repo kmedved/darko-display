@@ -102,6 +102,7 @@ final class DarkoHostExtension: HostExtension {
         // An agent stopped from the Viewer, the Mac's apps opened, composed text typed.
         sessionControls.start(controller: controller, darko: darko, peerHasControl: peerHasControl, log: log)
         remoteMic.start(darko: darko)
+        HostFileDrop.start(controller: controller, darko: darko)
         direct.start(controller: controller)
         bridge.attach(direct: direct, menuBar: menuBar, curtain: curtain)
 
@@ -279,6 +280,7 @@ final class DarkoHostExtension: HostExtension {
                 isOn: windowAa.prefersStage) { [weak windowAa] in windowAa?.prefersStage.toggle() })
         }
 
+        if let receivedFiles = HostFileDrop.menuItem() { items.append(receivedFiles) }
         items += remoteMic?.menuItems() ?? []
         items += curtain.menuItems()
         return items

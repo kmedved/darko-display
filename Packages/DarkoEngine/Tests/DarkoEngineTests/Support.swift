@@ -655,7 +655,8 @@ final class Rig {
          sendControl: (@Sendable (Data) -> Void)? = nil,
          displayMode: @escaping DarkoHostSession.DisplayModeLookup = { _ in nil },
          isSecureInput: @escaping DarkoHostSession.SecureInputLookup = { false },
-         makeAudioSource: DarkoHostSession.AudioSourceMaker? = nil) {
+         makeAudioSource: DarkoHostSession.AudioSourceMaker? = nil,
+         fileDropFolder: URL = DarkoHostSession.receivedFilesFolder) {
         let queue = DispatchQueue(label: "test.engine.\(label)")
         let clock = clock, viewerLog = viewerLog, hostLog = hostLog, bulkTimes = bulkTimes
         let realInputs = realInputs, syntheticInputs = syntheticInputs
@@ -673,7 +674,7 @@ final class Rig {
         let host = DarkoHostSession(encodeQueue: queue, options: options, makeAudioSource: makeAudioSource,
                                     clock: { clock.nowUS }, arrivalsOnClock: arrivalsOnClock,
                                     overviewCapturer: capturer, screenRecordingAllowed: { true },
-                                    displayMode: displayMode, isSecureInput: isSecureInput)
+                                    displayMode: displayMode, isSecureInput: isSecureInput, fileDropFolder: fileDropFolder)
         host.onLog = { hostLog.append($0) }
         host.sessionBegan(darkoStream: stream, peer: peer)
         configure = { [weak host] engine in

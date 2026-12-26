@@ -196,11 +196,11 @@ extension DarkoEngineTests {
     /// The lease across a rescale is offered by default on macOS only; an iOS Viewer (mappers that take a new grid
     /// asynchronously, input without a `gridEpoch`) is a Viewer without the feature (below).
     @Test func w10c_onlyAMacViewerOffersTheLeaseAcrossARescale() {
-        #expect(DarkoViewerSession.defaultFeatures(macOS: true) == .all)
+        #expect(DarkoViewerSession.defaultFeatures(macOS: true) == DarkoFeatures.all.subtracting(.fileDrop))
         let iOS = DarkoViewerSession.defaultFeatures(macOS: false)
         #expect(!iOS.contains(.leaseAcrossRescale))
         #expect(iOS == DarkoFeatures.all.subtracting(.leaseAcrossRescale), "everything else as before")
-        #expect(DarkoViewerSession.defaultFeatures == .all, "these tests run on macOS")
+        #expect(DarkoViewerSession.defaultFeatures == DarkoViewerSession.defaultFeatures(macOS: true))
     }
 
     /// A Viewer without `.leaseAcrossRescale` has no grid check and would send coordinates mapped in the old picture

@@ -14,6 +14,7 @@ struct SessionControls: View {
 
     let model: SessionModel
     let presentation: SessionPresentationModel
+    @Binding var dropPicker: FileDropPicker?
     var axis: Axis = .horizontal
     var part: Part = .all
     /// The capsule floats over the picture: Hide Controls (before Keyboard and Disconnect) puts it away.
@@ -151,6 +152,11 @@ struct SessionControls: View {
             .accessibilityLabel("Paste to Mac")
             .accessibilityHint("Copies this device’s clipboard to the Mac, ready for ⌘V.")
             .darkoProbe("darko.control.paste")
+        if model.offersFileDrop {
+            FileDropMenu { dropPicker = $0 }
+                .disabled(model.fileDrop.progress != nil)
+                .target("sendToMac")
+        }
         Button("Connection", systemImage: "antenna.radiowaves.left.and.right") {
             presentation.showingInfo.toggle()
         }

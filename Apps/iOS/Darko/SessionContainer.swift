@@ -29,6 +29,8 @@ struct SessionContainer: View {
     var canvasOverride: CGSize?
 
     @State private var showingCoverHosts = false
+    @State private var dropPicker: FileDropPicker?
+    @State private var coverDropPicker: FileDropPicker?
     @Environment(\.appLocked) private var appLocked
     private var model: SessionModel { presentation.model }
 
@@ -45,6 +47,7 @@ struct SessionContainer: View {
             }
         }
         .overlay(alignment: .bottom) { foot }
+        .modifier(FileDropPickers(sender: model.fileDrop, picker: $dropPicker))
         .animation(.smooth, value: model.darko.inputLeasePaused)
         .animation(.smooth, value: model.autoUnlock?.notice)
         .animation(.smooth, value: model.remoteMic.notice)
@@ -56,7 +59,13 @@ struct SessionContainer: View {
         }
         // `initial`: a session that starts (or a fold that lands) on a Mac already locked opens on its password field.
         .onChange(of: model.macScreenLocked, initial: true) { presentation.macLockChanged() }
-        .onChange(of: appLocked) { _, locked in if locked { showingCoverHosts = false } }
+        .onChange(of: appLocked) { _, locked in
+            if locked {
+                showingCoverHosts = false
+                dropPicker = nil
+                coverDropPicker = nil
+            }
+        }
         // Another window, or the display: whole again.
         .onChange(of: model.source) { presentation.canvas?.resetZoom() }
         .onDisappear {
@@ -82,6 +91,11 @@ struct SessionContainer: View {
         let fold: CGRect? = if case let .duoBook(fold) = presentation.layout { fold } else { nil }
         return VStack(spacing: 10) {
             banners.padding(.horizontal, 16)
+            if !appLocked && model.fileDrop.hasBanner {
+                FileDropBanners(sender: model.fileDrop, connected: true, offered: model.offersFileDrop)
+                    .padding(.horizontal, 16)
+                    .padding(.leading, fold?.maxX ?? 0)
+            }
             if presentation.composing, !presentation.layout.isLaptop {
                 ComposeBar(presentation: presentation)
                     .padding(.horizontal, KeyLook.gap)
@@ -213,7 +227,7 @@ struct SessionContainer: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .transition(.opacity)
             } else {
-                SessionControls(model: model, presentation: presentation, onHide: { autoHide.hideNow() })
+                SessionControls(model: model, presentation: presentation, dropPicker: $dropPicker, onHide: { autoHide.hideNow() })
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { autoHide.capsuleFrame = $0 }
                     .padding(.top, top)
                     .padding(.horizontal, side)
@@ -244,7 +258,7 @@ struct SessionContainer: View {
         let heights = Self.stackedHeights(size: size, insets: insets, showsDeck: presentation.showsDeck,
                                           showsSwitcher: presentation.showsSwitcher)
         return VStack(spacing: gap) {
-            SessionControls(model: model, presentation: presentation)
+            SessionControls(model: model, presentation: presentation, dropPicker: $dropPicker)
                 .frame(height: SessionControls.barHeight)
                 // Clear of the screen's edges, as the deck and the band below it.
                 .padding(.horizontal, gap)
@@ -294,7 +308,7 @@ struct SessionContainer: View {
                         canvasOverride: canvasOverride)
                 .overlay(alignment: .top) { PicturePills(model: model).padding(.top, max(insets.top, 8)) }
                 .padding(.leading, insets.leading)
-            SessionControls(model: model, presentation: presentation, axis: .vertical)
+            SessionControls(model: model, presentation: presentation, dropPicker: $dropPicker, axis: .vertical)
                 .frame(width: Self.sideColumnWidth)
                 .padding(.vertical, max(insets.top, 8))
                 .padding(.trailing, max(insets.trailing, 4))
@@ -328,7 +342,7 @@ struct SessionContainer: View {
                         .frame(width: width, height: SessionControls.barHeight, alignment: .top)
                         .zIndex(1)
                 }
-                SessionControls(model: model, presentation: presentation)
+                SessionControls(model: model, presentation: presentation, dropPicker: $dropPicker)
                     .frame(height: SessionControls.barHeight)
                 switcherRow(width: width)
                 deckAndBand(width: width, deckHeight: deckHeight, bandHeight: bandHeight)
@@ -350,7 +364,7 @@ struct SessionContainer: View {
             PictureSlot(presentation: presentation, size: size, deadBand: fold, canvasOverride: canvasOverride)
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 10) {
-                    SessionControls(model: model, presentation: presentation, part: .picture)
+                    SessionControls(model: model, presentation: presentation, dropPicker: $dropPicker, part: .picture)
                     PicturePills(model: model)
                     if presentation.showsSwitcher {
                         Spacer()
@@ -362,7 +376,7 @@ struct SessionContainer: View {
                 Color.clear
                     .frame(width: fold.width)
                     .allowsHitTesting(false)
-                SessionControls(model: model, presentation: presentation, part: .session)
+                SessionControls(model: model, presentation: presentation, dropPicker: $dropPicker, part: .session)
                     .padding(.horizontal, 12)
                     .frame(width: right)
             }
@@ -400,7 +414,10 @@ struct SessionContainer: View {
             }
         }
         .sheet(isPresented: Binding(get: { showingCoverHosts && !appLocked },
-                                    set: { if !$0 { showingCoverHosts = false } })) {
+                                    set: { if !$0 { showingCoverHosts = false } }), onDismiss: {
+            if !appLocked { dropPicker = coverDropPicker }
+            coverDropPicker = nil
+        }) {
             NavigationStack {
                 VStack(spacing: 0) {
                     Button("Disconnect from “\(model.sessionName)”", systemImage: "xmark", role: .destructive) {
@@ -410,6 +427,14 @@ struct SessionContainer: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .buttonStyle(.glass)
                     .padding()
+                    if model.offersFileDrop {
+                        FileDropMenu { picker in
+                            coverDropPicker = picker
+                            showingCoverHosts = false
+                        }
+                        .disabled(model.fileDrop.progress != nil)
+                        .frame(minHeight: KeyLook.minTouch)
+                    }
                     // Another Mac (or this one again) while this session is up: this one ends first, then the
                     // chosen one dials (its progress shows on the cover's own list once this sheet is gone).
                     CoverHostList(model: model, leaveCurrent: {

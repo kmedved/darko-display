@@ -102,6 +102,7 @@ struct DarkoWireTests {
         #expect([DarkoFeatures.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease, .menuBar,
                  .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch, .humanText, .remoteMic].map(\.rawValue)
                 == (0 ... 12).map { 1 << $0 })
+        #expect(DarkoFeatures.fileDrop.rawValue == 1 << 14)
         #expect(DarkoAgentAction.allCases.map(\.rawValue) == Array(0 ... 1))
         #expect(DarkoAppListStatus.allCases.map(\.rawValue) == Array(0 ... 4))
         #expect(DarkoAppLaunchStatus.allCases.map(\.rawValue) == Array(0 ... 7))
