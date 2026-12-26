@@ -42,6 +42,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// The engine queue's side of Picture in Picture: the presenter shared with the pump, the feeder, the last surface.
     private let pipBox: PiPQueueBox
     private var feeder: PiPFrameFeeder?
+    private var teeing = false
     private var pump: DispatchSourceTimer?
     private var pumpFPS = 0
     private var pipSprites = PiPCursorSprites()
@@ -284,6 +285,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// link is silent too: a GPU pass there fails, and the session would composite on the CPU from then on.
     private func pictureChanged() {
         if idle.wake(), UIApplication.shared.applicationState != .background { present() }
+        if teeing, !paused, !hidesPicture, !presents.inFlight, let feeder,
+           feeder.needsStillFrame, !feeder.isRefusing {
+            let box = pipBox
+            controller.queue.async { box.teeStillFrame() }
+        }
     }
 
     private func present() {
@@ -338,6 +344,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// Blit on a timer of the feeder's own, on the engine's queue, with the display link's presenter (its
     /// `drainDirtyTiles` consumes what it reads, so there is one presenter). Stopping hands the last frame back to
+        guard on != teeing else { return }
+        teeing = on
     /// the picture, so it is current when the app comes back.
     func setPiPPump(_ on: Bool, fps: Int) {
         if on, fps > 0 {
@@ -1337,9 +1345,13 @@ final class PiPQueueBox: @unchecked Sendable {
     /// for an older one lands nowhere here.
     var generation: Int
     var feeder: PiPFrameFeeder?
-    var feedAllowed = true
+    var feedAllowed = true {
+        didSet { if feedAllowed, !oldValue { feeder?.requestFrame() } }
+    }
     /// Tee the display link's frames into the feeder (`CanvasView.setPiPTee`).
-    var tee = false
+    var tee = false {
+        didSet { if tee, !oldValue { feeder?.requestFrame() } }
+    }
     var lastSurface: IOSurface?
     /// Display-link presents started on this queue and not landed here yet: with the GPU composite a present's frame
     /// lands in a later queue turn, when its pass completes. The pump presents nothing meanwhile, so it never writes a
@@ -1347,8 +1359,6 @@ final class PiPQueueBox: @unchecked Sendable {
     private(set) var linkPresents = 0
     /// The pump blitted since it started (its last frame goes back to the picture).
     private var pumped = false
-    /// The pump's first tick pushes the current picture even when nothing changed.
-    private var pushedSinceStart = false
 
     init(presenter: SurfacePresenter, generation: Int) {
         self.presenter = presenter
@@ -1383,7 +1393,7 @@ final class PiPQueueBox: @unchecked Sendable {
 
     func pumpStarted() {
         pumped = false
-        pushedSinceStart = false
+        feeder?.requestFrame()
     }
 
     /// `presented`: a frame handed to Picture in Picture (its capture times, and now), on `queue`.
@@ -1415,10 +1425,19 @@ final class PiPQueueBox: @unchecked Sendable {
             if feedAllowed, feeder?.push(frame.surface) == .enqueued, !frame.captureTimestampsUS.isEmpty {
                 presented(frame.captureTimestampsUS, MonotonicClock.nowUS)
             }
-        } else if !pushedSinceStart, feedAllowed, let surface = lastSurface {
-            feeder?.push(surface)
+        } else {
+            feedStillFrame()
         }
-        pushedSinceStart = true
+    }
+
+    func teeStillFrame() {
+        guard tee, linkPresents == 0 else { return }
+        feedStillFrame()
+    }
+
+    private func feedStillFrame() {
+        guard feedAllowed, let surface = lastSurface, let feeder, feeder.needsStillFrame else { return }
+        feeder.push(surface)
     }
 
     /// The pump stopped: its last frame, if it made any.

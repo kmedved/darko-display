@@ -140,22 +140,31 @@ final class DarkoPictureInPicture: NSObject {
 
     // MARK: Canvas
 
-    /// The window's canvas (`CanvasRepresentable`): its layer, feeder and scene.
+    /// The window's canvas: its layer, feeder and scene.
     func attach(canvas: CanvasView) {
+        guard self.canvas !== canvas else { return }
+        if let old = self.canvas { detach(canvas: old) }
         self.canvas = canvas
         attach(feeder: canvas.pipFeeder())
         sceneChanged(canvas.pipScene)
         refresh()
+        applyCadence()
     }
 
-    /// The canvas went away (`dismantleUIView`): nothing to show any more.
+    /// The AVKit controller belongs to this canvas's layer and cannot follow a replacement layer.
     func detach(canvas: CanvasView) {
         guard self.canvas === canvas else { return }
-        end(.sessionEnded)
         canvas.setPiPTee(false)
         canvas.setPiPPump(false, fps: 0)
+        feeder?.setLocked(true)
+        feeder?.flushAndRemoveImage()
+        feeder = nil
         self.canvas = nil
-        refresh()
+        sceneChanged(nil)
+        (controller as? AVPictureInPictureController)?.delegate = nil
+        end(.sessionEnded)
+        if state.active { didStop() }
+        controller = nil
     }
 
     /// The canvas's feeder (tests: one with an injected renderer, no canvas).
@@ -450,21 +459,21 @@ private struct PiPCompletion: @unchecked Sendable {
 
 extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { willStart() }
+        MainActor.assumeIsolated { if controller === c { willStart() } }
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { didStart() }
+        MainActor.assumeIsolated { if controller === c { didStart() } }
     }
 
     nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
                                                 failedToStartPictureInPictureWithError error: any Error) {
         let message = error.localizedDescription
-        MainActor.assumeIsolated { failedToStart(message) }
+        MainActor.assumeIsolated { if controller === c { failedToStart(message) } }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { didStop() }
+        MainActor.assumeIsolated { if controller === c { didStop() } }
     }
 
     nonisolated func pictureInPictureController(
@@ -473,13 +482,16 @@ extension DarkoPictureInPicture: AVPictureInPictureControllerDelegate {
     ) {
         // Locked at once and erased (when App Lock is due) before AVKit hears back.
         let done = PiPCompletion(call: completionHandler)
-        MainActor.assumeIsolated { restoreUserInterface { done.call($0) } }
+        MainActor.assumeIsolated {
+            guard controller === c else { return done.call(false) }
+            restoreUserInterface { done.call($0) }
+        }
     }
 }
 
 extension DarkoPictureInPicture: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
-        MainActor.assumeIsolated { setPlaying(playing) }
+        MainActor.assumeIsolated { if controller === c { setPlaying(playing) } }
     }
 
     /// A live stream: from zero, without end (a start of −∞ costs a lot of CPU from iOS 16.1).
