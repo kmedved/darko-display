@@ -409,6 +409,9 @@ struct DefaultInputSwitchLedgerTests {
         ledger(inputs).restore()
         #expect(inputs.defaultInputUID == "built-in" && !written)
 
+        let missingDefault = FakeInputs(["built-in", Self.darko], default: nil)
+        #expect(ledger(missingDefault).switchToVirtualMic() == .failed && missingDefault.defaultInputUID == nil && !written)
+
         let mini = FakeInputs([Self.darko], default: nil)
         #expect(ledger(mini).switchToVirtualMic() == .switched && !written)
         ledger(mini).restore()
