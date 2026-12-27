@@ -1,10 +1,12 @@
 // darko-display (MIT). My Hosts: the saved Macs (synced through iCloud in team-signed builds, on this device only
 // otherwise), as the connect screen's section and the cover display's list, and the "Key Changed" confirmation.
+import AppIntents
 import DarkoCore
 import DarkoSync
 import DuoDerived
 import Foundation
 import GlassActSession
+import GlassActWire
 import Observation
 import SwiftUI
 
@@ -31,6 +33,12 @@ final class HostDirectoryModel: SavedMacs {
 
     override func keyRetired(_ fingerprint: String) {
         AutoUnlockSetting.turnOff(fingerprint: fingerprint, vault: passwordVault, defaults: passwordDefaults)
+    }
+
+    override func reload() {
+        let previous = hosts.map(MacEntity.init)
+        super.reload()
+        if hosts.map(MacEntity.init) != previous { MacPowerShortcuts.updateAppShortcutParameters() }
     }
 
     /// This build's directory: CloudKit with a team, this device's file without.
@@ -177,6 +185,8 @@ struct HostDirectorySection: View {
                             HostRow(record: record) { model.connect(to: record) }
                                 .contentShape(.contextMenuPreview, .rect(cornerRadius: 22))
                                 .contextMenu {
+                                    Button("Lock", systemImage: "lock") { send(.lock, to: record) }
+                                    Button("Sleep", systemImage: "moon") { send(.sleep, to: record) }
                                     Button("Settings…", systemImage: "gearshape") { settingsFor = record }
                                     Button("Rename…", systemImage: "pencil") {
                                         newName = record.name
@@ -211,6 +221,14 @@ struct HostDirectorySection: View {
             settingsFor = nil
         }
         .accessibilityIdentifier("darko.hostDirectory")
+    }
+
+    private func send(_ command: MacCommand, to record: HostRecordV1) {
+        Task {
+            let result = await MacPower.send(command, to: record, network: model.network)
+            model.notice = .init(kind: result.done ? .info : .problem,
+                                 title: command == .lock ? "Lock Mac" : "Sleep Mac", text: result.message)
+        }
     }
 }
 
