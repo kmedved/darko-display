@@ -41,6 +41,9 @@ public final class DarkoViewerSession {
     /// Hear the Mac (`AUDIO_SET` to the Host).
     public var audioEnabled: Bool { didSet { if audioEnabled != oldValue { audioChanged() } } }
 
+    /// Ask the Host to mute its speakers while sending audio.
+    public var keepMacQuiet: Bool { didSet { if keepMacQuiet != oldValue { sendQuietPreference() } } }
+
     /// What to hear: what's shared, or the whole Mac.
     public var audioSource: AudioRequestSource { didSet { if audioSource != oldValue { audioChanged() } } }
 
@@ -74,6 +77,19 @@ public final class DarkoViewerSession {
     public private(set) var fidelityState: FidelityState?
     /// The Host's last `AUDIO_STATE`.
     public private(set) var audioState: DarkoAudioState?
+    public private(set) var quietState: DarkoQuietState?
+    public var canKeepMacQuiet: Bool { audioEnabled && activeFeatures.contains([.audio, .quietMac]) }
+    public var quietStatusText: String? {
+        switch quietState?.status {
+        case nil, .some(.off), .muted: nil
+        case .waiting: "Waiting for sound from the Mac"
+        case .unsupported: "The Mac’s current output can’t be muted"
+        case .headphones: "Headphones are left on"
+        case .overridden: "Speakers were turned back on at the Mac"
+        case .notAllowed: "You need control of the Mac to mute its speakers"
+        case .failed: "The Mac couldn’t change its speaker mute"
+        }
+    }
     /// The Host's last `LOCK_STATE`.
     public private(set) var lockState: DarkoLockState?
     /// The Host's per-window Aa capabilities (`WINDOW_AA_CAPS`).
@@ -298,12 +314,14 @@ public final class DarkoViewerSession {
     /// offers in its `EXT_HELLO`. `leaseClock`: the input lease's, monotonic µs. Tests pass their own.
     public init(fidelityMode: FidelityMode = .default, audioEnabled: Bool = true,
                 audioSource: AudioRequestSource = .followSharedContent,
+                keepMacQuiet: Bool = false,
                 features: DarkoFeatures = DarkoViewerSession.defaultFeatures,
                 playback: (any DarkoAudioPlayback)? = nil,
                 leaseClock: @escaping @Sendable () -> UInt64 = { MonotonicClock.nowUS }) {
         self.fidelityMode = fidelityMode
         self.audioEnabled = audioEnabled
         self.audioSource = audioSource
+        self.keepMacQuiet = keepMacQuiet
         self.features = features
         self.playback = playback
         self.leaseClock = leaseClock
@@ -541,6 +559,7 @@ public final class DarkoViewerSession {
         activeFeatures = []
         fidelityState = nil
         audioState = nil
+        quietState = nil
         lockState = nil
         windowAaCaps = nil
         windowAaState = nil
@@ -670,6 +689,11 @@ public final class DarkoViewerSession {
             return true
         }
         if send { sendToHost(.audioSet(audio)) }
+    }
+
+    private func sendQuietPreference() {
+        guard activeFeatures.contains(.quietMac) else { return }
+        sendToHost(.quietSet(DarkoQuietSet(enabled: keepMacQuiet)))
     }
 
     private func sendToHost(_ message: DarkoExtMessage) {
@@ -1311,6 +1335,7 @@ public final class DarkoViewerSession {
             hostExtHello = hello
             hostFeatures = hello.features
             activeFeatures = features.intersection(hello.features)
+            if activeFeatures.contains(.quietMac) { sendQuietPreference() } else { quietState = nil }
             if !activeFeatures.contains(.inputLease) {
                 inputLeaseOpen = true
                 inputLeasePaused = false
@@ -1323,6 +1348,9 @@ public final class DarkoViewerSession {
             fidelityState = state
         case .audioState(let state):
             audioState = state
+        case .quietState(let state):
+            guard activeFeatures.contains(.quietMac) else { return }
+            quietState = state
         case .lockState(let state):
             lockState = state
             onLockState?(state)
@@ -1365,7 +1393,7 @@ public final class DarkoViewerSession {
             onRemoteMicState?(state)
         case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
              .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .agentControl, .appListRequest,
-             .appLaunch, .humanTextSend, .remoteMicStart, .remoteMicAudio, .remoteMicStop, .unknown:
+             .appLaunch, .humanTextSend, .remoteMicStart, .remoteMicAudio, .remoteMicStop, .quietSet, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
     }

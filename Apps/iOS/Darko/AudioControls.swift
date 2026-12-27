@@ -14,6 +14,10 @@ struct AudioControls: View {
             Toggle(isOn: Binding(get: { darko.audioEnabled }, set: { model.setAudioEnabled($0) })) {
                 Label("Sound from Mac", systemImage: "speaker.wave.2")
             }
+            Toggle(isOn: Binding(get: { darko.keepMacQuiet }, set: { model.setKeepMacQuiet($0) })) {
+                Label("Keep This Mac Quiet", systemImage: "speaker.slash")
+            }
+            .disabled(!darko.canKeepMacQuiet)
             Toggle(isOn: Binding(get: { darko.audioMuted }, set: { model.setAudioMuted($0) })) {
                 Label("Mute on This Device", systemImage: "speaker.slash")
             }
@@ -28,6 +32,7 @@ struct AudioControls: View {
             Section {
                 Text(Self.statusLine(state: darko.audioState, enabled: darko.audioEnabled,
                                      connected: model.controller != nil, darkoHost: darko.hostSupportsDarko))
+                if let line = darko.quietStatusText { Text(line) }
                 if let line = Self.appLine(model: model) { Text(line) }
             }
         } label: {

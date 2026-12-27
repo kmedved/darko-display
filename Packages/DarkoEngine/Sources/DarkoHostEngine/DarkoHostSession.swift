@@ -380,6 +380,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var lastRemoteMicCapsSent: DarkoRemoteMicCaps?
     /// A `CURTAIN_STATE` went since the last `EXT_HELLO` (from `onFeaturesNegotiated`, say).
     private var curtainSentSinceHello = false
+    private var quietRequested = false
+    /// The Host app may keep the speakers muted now.
+    private var quietHeld = false
+    private var lastQuietStateSent: DarkoQuietState?
 
     /// The `AUDIO_STATE` last sent to the Viewer.
     @MainActor public private(set) var audioState: DarkoAudioState?
@@ -434,6 +438,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// confirmed, say). Return it or send it, not both. Nil, or the feature not in force: every request is answered
     /// `disabledOnHost`, inactive.
     @MainActor public var onCurtainSet: (@MainActor (DarkoCurtainSet, DarkoPeer) -> DarkoCurtainState?)?
+
+    /// Why the Mac's speakers must stay on, or nil when the Host app may mute the current output.
+    @MainActor public var onQuietUpdate: (@MainActor (DarkoQuietStatus?) -> Void)?
+    /// Restore the output and forget the session's local overrides before adopting a new Viewer.
+    @MainActor public var onQuietEnd: (@MainActor () -> Void)?
 
     /// The Host app's agent switch: one `AGENT_CONTROL` from a person who may control the Mac (a view-only key or an
     /// agent is refused before it). It reports what came of it through `sendAgentStatus`.
@@ -820,6 +829,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             onMain { $0.menuBarInvoked(invoke, connection: connection, receivedUS: receivedUS) }
         case .curtainSet(let set):
             onMain { $0.curtainSetRequested(set, connection: connection) }
+        case .quietSet(let set):
+            onMain { $0.quietSetRequested(set, connection: connection) }
         case .agentControl(let control):
             onMain { $0.agentControlRequested(control, connection: connection) }
         case .appListRequest(let request):
@@ -841,7 +852,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             onMain { $0.remoteMicStopRequested(stop, connection: connection) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
              .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .agentStatus, .appList,
-             .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState, .unknown:
+             .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState, .quietState, .unknown:
             break   // Host → Viewer messages, or a newer Viewer's
         }
     }
@@ -1498,6 +1509,10 @@ extension DarkoHostSession {
     /// That session ended (main): no more sound, nothing more sent, the engine released.
     public func sessionEnded() {
         guard sessionActive else { return }
+        onQuietEnd?()
+        quietRequested = false
+        quietHeld = false
+        lastQuietStateSent = nil
         endRemoteMic(.off)
         lastRemoteMicCapsSent = nil
         sessionActive = false
@@ -1613,6 +1628,8 @@ extension DarkoHostSession {
     /// curtain's state unless that handler sent one.
     private func viewerSaidHello(connection: UInt64) {
         guard sessionActive, shared.withLockUnchecked({ $0.connection }) == connection else { return }
+        lastQuietStateSent = nil
+        updateQuiet()
         if !activeFeatures.contains([.remoteMic, .inputLease]) { endRemoteMic(.disabledOnHost) }
         lastRemoteMicCapsSent = nil
         refreshInputViewOnly()   // (the remote mic's caps go with it)
@@ -1632,7 +1649,9 @@ extension DarkoHostSession {
     }
 
     private func audioRequested(connection: UInt64) {
-        guard shared.withLockUnchecked({ $0.connection }) == connection else { return }
+        guard isCurrent(connection) else { return }
+        // Sound off releases the speakers even while a capture target is settling.
+        updateQuiet()
         // The target settling (or the session's first grace) evaluates it: one source, not two in a row.
         guard !targetPending, !awaitingFirstTarget else { return }
         reevaluateAudio()
@@ -1739,6 +1758,7 @@ extension DarkoHostSession {
         guard let connection else { return }
         audioState = state
         sendExtension(.audioState(state), connection: connection)
+        updateQuiet()
     }
 
     /// The capture scale the mode wants (main): Strict brings a halved or scaled capture back to native,
@@ -1883,7 +1903,51 @@ extension DarkoHostSession {
 
     /// The Host app's approvals changed (main): a peer made View Only loses what only a person who may control the Mac
     /// has, at once.
-    public func peerAccessChanged() { refreshInputViewOnly() }
+    public func peerAccessChanged() {
+        updateQuiet()
+        refreshInputViewOnly()
+    }
+
+    // MARK: - Keep This Mac Quiet
+
+    private func quietSetRequested(_ set: DarkoQuietSet, connection: UInt64) {
+        guard liveConnection(with: .quietMac) == connection else { return }
+        quietRequested = set.enabled
+        updateQuiet()
+    }
+
+    private func updateQuiet() {
+        guard sessionActive else { return }
+        let (negotiated, audioOn) = shared.withLockUnchecked { s in
+            (s.activeFeatures.contains(.quietMac), s.activeFeatures.contains(.audio) && s.audioRequest?.enabled == true)
+        }
+        guard negotiated else {
+            quietHeld = false
+            if quietRequested {
+                quietRequested = false
+                onQuietUpdate?(.off)
+            }
+            return
+        }
+        // Another window or display restarts the capture: the speakers don't come on for that moment.
+        let capturing = audioState?.status == .capturing || (quietHeld && audioState?.status == .starting)
+        let inactive: DarkoQuietStatus? = if !quietRequested { .off }
+        else if isRestrictedPeer(peer) { .notAllowed }
+        else if !audioOn || !capturing { .waiting }
+        else { nil }
+        quietHeld = inactive == nil
+        if let onQuietUpdate {
+            onQuietUpdate(inactive)
+        } else {
+            sendQuietState(DarkoQuietState(status: inactive ?? .unsupported))
+        }
+    }
+
+    public func sendQuietState(_ state: DarkoQuietState) {
+        guard let connection = liveConnection(with: .quietMac), lastQuietStateSent != state else { return }
+        lastQuietStateSent = state
+        sendExtension(.quietState(state), connection: connection)
+    }
 
     /// Main's View Only verdict for the session's peer, handed to the engine queue's input filter (main): its INPUT is
     /// refused before the lease gate tracks a button or key. On a change to View Only, whatever this session still

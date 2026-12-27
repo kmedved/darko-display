@@ -23,7 +23,7 @@ extension DarkoEngineTests {
     @Test func m2_extHello_intersectsEveryFeatureBit() async throws {
         let bits: [DarkoFeatures] = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease]
         #expect(bits.reduce(DarkoFeatures()) { $0.union($1) } == DarkoFeatures(rawValue: 0x3F))
-        #expect(DarkoFeatures.all.rawValue == 0x1FFF)
+        #expect(DarkoFeatures.all.rawValue == 0x3FFF)
         for bit in bits {
             for hostLacks in [true, false] {
                 var options = Rig.options
@@ -1081,6 +1081,29 @@ extension DarkoEngineTests {
         #expect(await rig.until { !made.all.isEmpty })
         await rig.idle(0.5)
         #expect(made.all == [.desktop(display: 7)], "one SCStream, for the settled target")
+        rig.end()
+    }
+
+    /// Another display restarts the capture: the Mac's speakers stay muted through it, and come back with the sound off.
+    @Test func quietMac_speakersStayMutedWhileTheCaptureRestarts() async {
+        let made = Log<AudioKey>()
+        let rig = Rig("quiet", audio: true, makeAudioSource: { key, _, queue in
+            made.append(key)
+            return .source(ToneSource(queue: queue), line: "Audio: a tone (test).")
+        })
+        var held: [DarkoQuietStatus?] = []
+        rig.host.onQuietUpdate = { if held.last != .some($0) { held.append($0) } }
+        rig.viewer.keepMacQuiet = true
+        rig.start()
+        rig.host.captureTargetChanged(windowID: 0, sharedDisplayID: 1, virtualDisplayID: nil)
+        #expect(await rig.until { held.last == .some(nil) })
+        held.removeAll()
+        rig.host.captureTargetChanged(windowID: 0, sharedDisplayID: 2, virtualDisplayID: nil)
+        #expect(await rig.until { made.all.last == .desktop(display: 2) && rig.host.audioState?.status == .capturing })
+        await rig.idle(0.3)
+        #expect(held.allSatisfy { $0 == nil }, "never let go of between the two displays")
+        rig.viewer.audioEnabled = false
+        #expect(await rig.until { held.last == .some(.waiting) })
         rig.end()
     }
 

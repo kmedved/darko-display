@@ -17,7 +17,7 @@ let madeUpWord = utf8("pretend-word-42")
 enum WireVectors {
     /// Every message with its exact body.
     static let golden: [(DarkoExtMessage, [UInt8])] = [
-        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x1F, 0x00, 0x00, 0x01, 0x01]),
+        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x3F, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: [.fidelity, .audio], codecs: [DarkoWire.Codec.aacELD])),
          [0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: .fidelity, codecs: [])),
@@ -168,6 +168,17 @@ enum WireVectors {
         (.humanTextResult(DarkoHumanTextResult(seq: 0x0102, status: .secureField)), [0x87, 0x02, 0x01, 0x02]),
         (.secureInputState(DarkoSecureInputState(secure: true)), [0x88, 0x01]),
         (.secureInputState(DarkoSecureInputState(secure: false)), [0x88, 0x00]),
+        (.quietSet(DarkoQuietSet(enabled: false)), [0x98, 0]),
+        (.quietSet(DarkoQuietSet(enabled: true)), [0x98, 1]),
+        (.quietState(DarkoQuietState(status: .off)), [0x99, 0, 0]),
+        (.quietState(DarkoQuietState(status: .muted, deviceName: "Mac mini Speakers")),
+         [0x99, 1] + str8("Mac mini Speakers")),
+        (.quietState(DarkoQuietState(status: .waiting)), [0x99, 2, 0]),
+        (.quietState(DarkoQuietState(status: .unsupported, deviceName: "Écran")), [0x99, 3] + str8("Écran")),
+        (.quietState(DarkoQuietState(status: .headphones)), [0x99, 4, 0]),
+        (.quietState(DarkoQuietState(status: .overridden)), [0x99, 5, 0]),
+        (.quietState(DarkoQuietState(status: .notAllowed)), [0x99, 6, 0]),
+        (.quietState(DarkoQuietState(status: .failed)), [0x99, 7, 0]),
     ] + remoteMicGolden
 
     /// An older Viewer's `MENUBAR_INVOKE`, which ends at the title.
@@ -217,6 +228,7 @@ enum WireVectors {
         [0x86, 1, 0, 1] + bytes(0, 8) + [0x00, 0x10] + bytes(0x61, 4096),
         [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0x07, 0x1B], // control characters read; the Host answers `invalidText`
         [0x86, 1, 0, 0] + bytes(0, 8) + [0, 0], // so does nothing to type
+        [0x99, 1, 64] + bytes(0x61, 64),
     ] + remoteMicEdges
 
     /// Bodies a decoder refuses for a value (every short body is refused too: `everyShorterBodyIsMalformed`).
@@ -300,5 +312,9 @@ enum WireVectors {
         [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0xC3, 0x28], // not UTF-8
         [0x87, 1, 0, 9], // status 9
         [0x88, 2], // secure 2
+        [0x98, 2], // enabled 2
+        [0x99, 8, 0], // status 8
+        [0x99, 1, 65] + bytes(0x61, 65), // name over 64 bytes
+        [0x99, 1, 1, 0xFF], // not UTF-8
     ] + remoteMicMalformed
 }

@@ -453,7 +453,7 @@ final class SessionModel {
         let audioSource = (d["audioSource"] as? Int).flatMap { AudioRequestSource(rawValue: UInt8(clamping: $0)) }
             ?? .followSharedContent
         darko = DarkoViewerSession(fidelityMode: fidelity, audioEnabled: d["audio"] as? Bool ?? true,
-                                   audioSource: audioSource)
+                                   audioSource: audioSource, keepMacQuiet: d["keepMacQuiet"] as? Bool ?? false)
         curtain = PrivacyCurtainControl(session: darko)
         pip = DarkoPictureInPicture(hub: services.pipHub ?? .shared, defaults: services.defaults,
                                     live: services.livePictureInPicture)
@@ -625,7 +625,7 @@ final class SessionModel {
             "host": host, "port": port, "recents": recents, "av1": av1, "aa": aa,
             "view": (viewBeforeWindow ?? view).rawValue,
             "fidelity": Int(darko.fidelityMode.rawValue), "audio": darko.audioEnabled,
-            "audioSource": Int(darko.audioSource.rawValue),
+            "audioSource": Int(darko.audioSource.rawValue), "keepMacQuiet": darko.keepMacQuiet,
         ]
         if sourceChosen, let data = try? JSONEncoder().encode(persistableSource) { d["source"] = data }
         services.defaults.set(d, forKey: Self.defaultsKey)
@@ -998,6 +998,11 @@ final class SessionModel {
 
     func setAudioEnabled(_ on: Bool) {
         darko.audioEnabled = on
+        save()
+    }
+
+    func setKeepMacQuiet(_ on: Bool) {
+        darko.keepMacQuiet = on
         save()
     }
 

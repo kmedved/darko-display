@@ -100,8 +100,8 @@ struct DarkoWireTests {
         #expect(DarkoMenuOutcome.allCases.map(\.rawValue) == Array(0 ... 12))
         #expect(DarkoCurtainStatus.allCases.map(\.rawValue) == Array(0 ... 9))
         #expect([DarkoFeatures.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease, .menuBar,
-                 .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch, .humanText, .remoteMic].map(\.rawValue)
-                == (0 ... 12).map { 1 << $0 })
+                 .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch, .humanText, .remoteMic,
+                 .quietMac].map(\.rawValue) == (0 ... 13).map { 1 << $0 })
         #expect(DarkoAgentAction.allCases.map(\.rawValue) == Array(0 ... 1))
         #expect(DarkoAppListStatus.allCases.map(\.rawValue) == Array(0 ... 4))
         #expect(DarkoAppLaunchStatus.allCases.map(\.rawValue) == Array(0 ... 7))
