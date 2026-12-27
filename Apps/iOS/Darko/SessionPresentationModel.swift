@@ -56,6 +56,9 @@ final class SessionPresentationModel {
     @ObservationIgnored private(set) var canvas: CanvasView?
     @ObservationIgnored private weak var canvasController: ViewerController?
     @ObservationIgnored private var canvasGeneration = 0
+    @ObservationIgnored private var containersMade = 0
+    /// The container the canvas is in, by its order.
+    @ObservationIgnored private var placedIn = 0
 
     init(model: SessionModel, layout: ClientLayout? = nil) {
         self.model = model
@@ -86,6 +89,24 @@ final class SessionPresentationModel {
         model.onReleaseHeldInput = { [weak self] in self?.releaseLocalInput() }
         controlsAutoHide.mayHide = { [weak self] in self?.controlsMayHide ?? false }
     }
+
+    // The window can close with the session still up: the display link would hold the canvas for good.
+    isolated deinit { canvas?.stopPresenting() }
+
+    func nextContainerOrder() -> Int {
+        containersMade += 1
+        return containersMade
+    }
+
+    /// The newest container has the canvas: SwiftUI may still update the layout it is replacing, which must not take
+    /// the picture back and go away with it.
+    func mayPlaceCanvas(order: Int) -> Bool {
+        guard order >= placedIn else { return false }
+        placedIn = order
+        return true
+    }
+
+    func containerGone(order: Int) { if placedIn == order { placedIn = 0 } }
 
     func canvas(for controller: ViewerController, grid: TileGrid, generation: Int) -> CanvasView? {
         guard model.controller === controller, model.gridGeneration == generation else { return nil }

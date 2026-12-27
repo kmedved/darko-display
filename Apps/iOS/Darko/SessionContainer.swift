@@ -505,23 +505,32 @@ struct CanvasRepresentable: UIViewRepresentable {
     let generation: Int
     var deadBand: CGRect?
 
+    @MainActor
     final class Coordinator {
         weak var presentation: SessionPresentationModel?
-        init(_ presentation: SessionPresentationModel) { self.presentation = presentation }
+        /// Later containers count higher (`SessionPresentationModel.mayPlaceCanvas`).
+        let order: Int
+        init(_ presentation: SessionPresentationModel) {
+            self.presentation = presentation
+            order = presentation.nextContainerOrder()
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(presentation) }
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
-        adoptCanvas(in: container)
+        adoptCanvas(in: container, order: context.coordinator.order)
         return container
     }
 
-    func updateUIView(_ container: UIView, context: Context) { adoptCanvas(in: container) }
+    func updateUIView(_ container: UIView, context: Context) {
+        adoptCanvas(in: container, order: context.coordinator.order)
+    }
 
-    private func adoptCanvas(in container: UIView) {
-        guard let view = presentation.canvas(for: controller, grid: grid, generation: generation) else { return }
+    private func adoptCanvas(in container: UIView, order: Int) {
+        guard presentation.mayPlaceCanvas(order: order),
+              let view = presentation.canvas(for: controller, grid: grid, generation: generation) else { return }
         apply(to: view)
         view.move(to: container)
     }
@@ -550,8 +559,9 @@ struct CanvasRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ container: UIView, coordinator: Coordinator) {
-        guard let presentation = coordinator.presentation, presentation.canvas?.superview === container else { return }
-        presentation.stopCanvasIfObsolete()
+        guard let presentation = coordinator.presentation else { return }
+        presentation.containerGone(order: coordinator.order)
+        if presentation.canvas?.superview === container { presentation.stopCanvasIfObsolete() }
     }
 }
 
