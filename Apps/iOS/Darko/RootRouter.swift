@@ -60,9 +60,6 @@ struct RootRouter: View {
             .onOpenURL { url in
                 model.fileDrop.open(url, sendNow: !lock.locked && model.phase == .inSession && model.offersFileDrop)
             }
-            .onChange(of: model.darko.inputLeasePaused) { _, paused in
-                if paused { model.fileDrop.interrupt("The connection paused. Send the file again.") }
-            }
             .overlay(alignment: .bottom) {
                 if !showsSession && !lock.locked && model.fileDrop.hasBanner {
                     VStack(spacing: 6) {

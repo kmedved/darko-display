@@ -869,9 +869,11 @@ public final class DarkoViewerSession {
         return true
     }
 
+    /// Of a file the Host has accepted. A paused lease doesn't stop it: the bytes wait in the ordered stream, and a
+    /// connection that is really gone ends the session.
     @discardableResult
     public func sendFileChunk(_ chunk: DarkoFileChunk) -> Bool {
-        guard activeFeatures.contains([.fileDrop, .inputLease]), stampForChoice() != nil else { return false }
+        guard activeFeatures.contains([.fileDrop, .inputLease]) else { return false }
         sendToHost(.fileChunk(chunk))
         return true
     }

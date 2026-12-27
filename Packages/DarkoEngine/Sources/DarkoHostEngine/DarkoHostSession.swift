@@ -388,6 +388,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private let fileDropStore: HostFileDropStore
     @MainActor private var incomingFile: IncomingFile?
     @MainActor private var savedFiles: [UInt32: (url: URL, kind: DarkoFileOffer.Kind)] = [:]
+    /// Sent again after each `EXT_HELLO`: one sent while an engine is being rebuilt goes nowhere, and the Viewer waits
+    /// for it.
+    @MainActor private var lastFileState: DarkoFileState?
 
     /// The remote mic: the session on, what the Host app last said of the Mac's side, and what the Viewer was told.
     private var remoteMic: DarkoRemoteMicStart?
@@ -1546,6 +1549,7 @@ extension DarkoHostSession {
         guard sessionActive else { return }
         endFileDrop(.cancelled, reply: false)
         savedFiles.removeAll()
+        lastFileState = nil
         endRemoteMic(.off)
         lastRemoteMicCapsSent = nil
         sessionActive = false
@@ -1666,6 +1670,7 @@ extension DarkoHostSession {
         guard sessionActive, shared.withLockUnchecked({ $0.connection }) == connection else { return }
         if !activeFeatures.contains([.remoteMic, .inputLease]) { endRemoteMic(.disabledOnHost) }
         if !activeFeatures.contains([.fileDrop, .inputLease]) { endFileDrop(.notOffered) }
+        if let lastFileState { sendFileState(lastFileState, connection: connection) }
         lastRemoteMicCapsSent = nil
         refreshInputViewOnly()   // (the remote mic's caps go with it)
         publishAudioState()
@@ -2427,7 +2432,12 @@ extension DarkoHostSession {
             }
             return
         }
-        sendExtension(.fileState(DarkoFileState(id: offer.id, status: status)), connection: connection)
+        sendFileState(DarkoFileState(id: offer.id, status: status), connection: connection)
+    }
+
+    private func sendFileState(_ state: DarkoFileState, connection: UInt64) {
+        lastFileState = state
+        sendExtension(.fileState(state), connection: connection)
     }
 
     private func fileChunkArrived(_ chunk: DarkoFileChunk, connection: UInt64) {
@@ -2450,7 +2460,7 @@ extension DarkoHostSession {
         guard incomingFile?.key == file.key else { return }
         guard status == .receiving else { return endFileDrop(status) }
         incomingFile?.written = written
-        sendExtension(.fileState(DarkoFileState(id: file.offer.id, status: .receiving, received: written)),
+        sendFileState(DarkoFileState(id: file.offer.id, status: .receiving, received: written),
                       connection: file.connection)
         guard written == file.offer.size else { return }
         fileDropStore.finish(file.offer, key: file.key) { [weak self] status, url in
@@ -2464,8 +2474,8 @@ extension DarkoHostSession {
                 host.savedFiles[file.offer.id] = (url, file.offer.kind)
                 host.incomingFile = nil
                 host.fileDropStore.release(file.key, keep: true)
-                host.sendExtension(.fileState(DarkoFileState(id: file.offer.id, status: .saved, received: written,
-                                                             name: url.lastPathComponent)), connection: file.connection)
+                host.sendFileState(DarkoFileState(id: file.offer.id, status: .saved, received: written,
+                                                  name: url.lastPathComponent), connection: file.connection)
             }
         }
     }
@@ -2475,7 +2485,7 @@ extension DarkoHostSession {
         incomingFile = nil
         fileDropStore.release(file.key)
         if reply {
-            sendExtension(.fileState(DarkoFileState(id: file.offer.id, status: status, received: file.written)),
+            sendFileState(DarkoFileState(id: file.offer.id, status: status, received: file.written),
                           connection: file.connection)
         }
     }

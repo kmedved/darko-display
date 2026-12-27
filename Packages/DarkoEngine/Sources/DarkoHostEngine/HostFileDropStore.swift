@@ -124,10 +124,27 @@ final class HostFileDropStore: @unchecked Sendable {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let destination = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil)
             else { return reply(.failed, nil) }
-            CGImageDestinationAddImageFromSource(destination, source, 0, nil)
+            if let upright = Self.upright(source) {
+                CGImageDestinationAddImage(destination, upright, nil)
+            } else {
+                CGImageDestinationAddImageFromSource(destination, source, 0, nil)
+            }
             guard CGImageDestinationFinalize(destination) else { return reply(.failed, nil) }
             reply(.ok, .png(png as Data))
         }
+    }
+
+    /// A photo stored sideways with a note to turn it: turned, since few apps read that note in a PNG. Nil: as it is.
+    private static func upright(_ source: CGImageSource) -> CGImage? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let orientation = properties[kCGImagePropertyOrientation] as? Int, orientation != 1,
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+        ] as CFDictionary)
     }
 
     private func remove(_ key: UUID) {

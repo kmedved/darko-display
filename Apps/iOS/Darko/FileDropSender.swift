@@ -187,7 +187,7 @@ final class FileDropSender {
                 let end = min(start + DarkoFileChunk.maxBytes, bytes.count)
                 let chunk = DarkoFileChunk(id: transfer.id, offset: offset, bytes: Array(bytes[start ..< end]))!
                 guard self.session.sendFileChunk(chunk) else {
-                    return self.interrupt("The connection paused. Send the file again.")
+                    return self.interrupt("The connection ended. Send the file again.")
                 }
                 offset += UInt64(end - start)
             }
