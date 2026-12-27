@@ -167,6 +167,7 @@ class TrackpadUIView: UIView {
 
     private func startGlide() {
         let link = CADisplayLink(target: self, selector: #selector(glideTick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         glide = link
     }

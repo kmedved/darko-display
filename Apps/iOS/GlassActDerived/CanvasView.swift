@@ -42,11 +42,13 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// The engine queue's side of Picture in Picture: the presenter shared with the pump, the feeder, the last surface.
     private let pipBox: PiPQueueBox
     private var feeder: PiPFrameFeeder?
+    private var teeing = false
     private var pump: DispatchSourceTimer?
     private var pumpFPS = 0
     private var pipSprites = PiPCursorSprites()
     /// The window scene the canvas is in changed (Picture in Picture watches its own scene).
     var onWindowSceneChanged: ((UIWindowScene?) -> Void)?
+    private weak var lastWindowScene: UIWindowScene?
 
     /// How the picture is laid out (the session's presentation model sets it).
     var presentation: PresentationMode = .fit(zoom: 1, pan: .zero) {
@@ -142,8 +144,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// The pointer as this device last put it (canvas px): drawn at once, ahead of the host's report a round trip
     /// later.
     private var localCursor: (x: Int, y: Int)?
-    private var localCursorAt: CFTimeInterval = 0
-    private static let localCursorHold: CFTimeInterval = 1.0
+    private var hostCursor = (x: 0, y: 0)
     /// Tells the Host's own pointer moves from this device's coming back a round trip later.
     private var ownership = CursorOwnership()
     /// A mouse or trackpad pointer left the picture: the Mac's, parked where it last was, isn't drawn until something
@@ -153,7 +154,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private var clicks = ClickCounter()
     private var heldKeys: [Int: UInt16] = [:] // HID usage → key code sent down
     private var lastSettledSize = CGSize.zero
+    private var pendingSize: CGSize?
     private var settleWork: DispatchWorkItem?
+    private enum Focus { case canvas, keyboard }
+    private var focusToRestore: Focus? = .canvas
 
     let keyboard = KeyboardProxy()
 
@@ -187,12 +191,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         contentLayer.addSublayer(cursorLayer)
         touch.setCanvas(width: grid.width, height: grid.height)
         touch.onPointer = { [weak self] x, y in self?.pointerPlaced(x: x, y: y) }
-        noteHostCursor() // (what came before the canvas)
         controller.onCursorUpdate = { [weak self] in
             guard let self else { return }
-            self.noteHostCursor()
-            self.onHostCursor?(self.controller.cursorX, self.controller.cursorY)
-            self.cursorMoved()
+            self.hostCursorReported(x: self.controller.cursorX, y: self.controller.cursorY,
+                                    visible: self.controller.cursorVisible)
         }
         keyboard.onKey = { [weak self] code, down, flags in
             guard let self else { return }
@@ -228,6 +230,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     func reconfigure(grid newGrid: TileGrid) {
         stopGlide()
         ownership.rescale(from: (grid.width, grid.height), to: (newGrid.width, newGrid.height))
+        hostCursor = (hostCursor.x * newGrid.width / grid.width, hostCursor.y * newGrid.height / grid.height)
+        if let localCursor {
+            self.localCursor = (localCursor.x * newGrid.width / grid.width, localCursor.y * newGrid.height / grid.height)
+        }
         grid = newGrid
         presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presents.supersede()
@@ -253,9 +259,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         controller.onPresentPending { [weak self] in self?.pictureChanged() }
     }
 
-    /// The canvas is going (`dismantleUIView`, after Picture in Picture let go of it): no more presents, and one still
+    /// The canvas is going (after Picture in Picture let go of it): no more presents, and one still
     /// running (a GPU pass) lands nowhere — not on the layer, not in Picture in Picture's feeder.
     func stopPresenting() {
+        settleWork?.cancel()
         stopGlide()
         link?.invalidate()
         link = nil
@@ -278,6 +285,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let engine = controller.engine
         if idle.tick(busy: presents.inFlight || presenter.wantsBlit(from: engine)) { engine.armPresentPending() }
         present()
+        if teeing, !paused, !hidesPicture, !presents.inFlight, let feeder,
+           feeder.needsStillFrame, !feeder.isRefusing {
+            let box = pipBox
+            controller.queue.async { box.teeStillFrame() }
+        }
     }
 
     /// The engine changed a still picture: present it now, not at the next tick. Not in the background, where the
@@ -332,6 +344,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// Tee each landed frame's surface into the feeder (offered, the display link running). Set on the engine's queue,
     /// where the frames land: a present sent after this is teed (or not) as it says, and one landing after it too.
     func setPiPTee(_ on: Bool) {
+        guard on != teeing else { return }
+        teeing = on
         let box = pipBox
         controller.queue.async { box.tee = on }
     }
@@ -383,10 +397,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     private var screenScale: CGFloat { window?.screen.scale ?? traitCollection.displayScale }
 
-    /// The pointer the picture follows: this device's while it is fresh, else the host's.
+    /// The pointer the picture follows: whichever side last moved it.
     private var pointer: (x: Int, y: Int) {
-        if localCursorActive, let localCursor { return localCursor }
-        return (controller.cursorX, controller.cursorY)
+        if ownership.owner == .local, let localCursor { return localCursor }
+        return hostCursor
     }
 
     /// The Mac screen in Mac points (the cover's 1:1 picture).
@@ -476,14 +490,27 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         noteSizeMaybeSettled()
     }
 
+    /// Layout policy changed, so even a pane of the previous size needs a fresh measurement.
+    func resetPaneMeasurement() {
+        settleWork?.cancel()
+        pendingSize = nil
+        lastSettledSize = .zero
+        setNeedsLayout()
+    }
+
     /// Settled = unchanged for half a second (a rotation, a hinge or a Stage Manager drag runs through many sizes).
     private func noteSizeMaybeSettled() {
-        guard bounds.width > 0, bounds.size != lastSettledSize else { return }
-        settleWork?.cancel()
         let size = bounds.size
+        guard size != pendingSize else { return }
+        settleWork?.cancel()
+        pendingSize = nil
+        guard !isCover, window != nil, size.width > 0, size.height > 0, size != lastSettledSize else { return }
+        pendingSize = size
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.bounds.size == size, size != self.lastSettledSize else { return }
+                guard let self else { return }
+                self.pendingSize = nil
+                guard !self.isCover, self.window != nil, self.bounds.size == size else { return }
                 self.lastSettledSize = size
                 self.onSizeSettled?(size)
             }
@@ -514,7 +541,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             // The KeyBar's Hide Keyboard resigns the proxy itself: tell the session's Keyboard toggles.
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, !self.keyboard.isFirstResponder else { return }
+                    guard let self, self.window != nil, !self.keyboard.isFirstResponder else { return }
                     self.onSoftwareKeyboardHidden?()
                 }
             }
@@ -567,7 +594,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     func toggleZoom() {
         guard case .fit = presentation, grid.width > 0 else { return }
         guard zoom == 1 else { return resetZoom() }
-        let known = localCursorActive || controller.cursorVisible
+        let known = (ownership.owner == .local && localCursor != nil) || controller.cursorVisible
         let at = known ? pointer : (x: grid.width / 2, y: grid.height / 2)
         zoom = Self.buttonZoom
         pan = PictureFit.pan(centring: CGFloat(at.x), CGFloat(at.y), canvasWidth: grid.width, canvasHeight: grid.height,
@@ -591,15 +618,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Cursor (metadata)
 
-    private var localCursorActive: Bool {
-        localCursor != nil && CACurrentMediaTime() - localCursorAt < Self.localCursorHold
+    func seedHostCursor() {
+        if controller.cursorVisible || controller.cursorX != 0 || controller.cursorY != 0 {
+            hostCursorReported(x: controller.cursorX, y: controller.cursorY, visible: controller.cursorVisible)
+        }
     }
 
     /// This device moved the pointer (the picture's touch, or the trackpad deck): draw it there now.
     func showLocalPointer(x: Int, y: Int) {
         localCursor = (x, y)
-        let at = CACurrentMediaTime()
-        localCursorAt = at
         pointerParked = false
         let nowUS = MonotonicClock.nowUS
         ownership.localMoved(nowUS: nowUS)
@@ -607,12 +634,6 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         cursorMoved()
         if touchpad != nil { keepPointerInView() }
         if keyboardInset > 0 { updateKeyboardLift() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.localCursorHold) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.localCursorAt == at else { return }
-                self.cursorMoved()
-            }
-        }
     }
 
     /// This view's own input moved the pointer: drawn at once, and the trackpad deck told.
@@ -622,10 +643,25 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// The Host reported its pointer. One that isn't this device's coming back shows it again.
-    private func noteHostCursor() {
-        ownership.hostReported(x: controller.cursorX, y: controller.cursorY, visible: controller.cursorVisible,
-                               nowUS: MonotonicClock.nowUS, rttUS: controller.transportRTTMedianUS ?? 0)
-        if ownership.owner == .remote { pointerParked = false }
+    func hostCursorReported(x: Int, y: Int, visible: Bool) {
+        if ownership.hostReported(x: x, y: y, visible: visible, nowUS: MonotonicClock.nowUS,
+                                  rttUS: controller.transportRTTMedianUS ?? 0) {
+            hostCursor = (x, y)
+            pointerParked = false
+            onHostCursor?(x, y)
+        } else if ownership.owner == .local {
+            // This device's own move, now the Mac's too: where the pointer is once this one leaves the picture.
+            hostCursor = (x, y)
+        }
+        cursorMoved()
+    }
+
+    /// The Host placed the pointer on the next screen. Its reply uses that screen's pixel grid.
+    func placeSwitchedPointer(x: Int, y: Int, width: Int, height: Int) {
+        ownership = CursorOwnership()
+        hostCursor = (x * grid.width / width, y * grid.height / height)
+        pointerParked = false
+        cursorMoved()
     }
 
     /// The device's pointer left the picture: the Mac's isn't left behind in it. (Picture in Picture, a view of the Mac
@@ -644,8 +680,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func updateCursorLayer() {
-        let local = localCursorActive ? localCursor : nil
-        guard controller.cursorVisible || local != nil, let image = controller.cursorImage,
+        let local = ownership.owner == .local ? localCursor : nil
+        guard !ownership.hostHidden, controller.cursorVisible || local != nil, let image = controller.cursorImage,
               grid.width > 0, contentLayer.bounds.width > 0 else {
             cursorLayer.isHidden = true
             feeder?.setCursor(.hidden)
@@ -655,7 +691,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         // picture's zoom.
         let k = contentLayer.bounds.width / CGFloat(grid.width)
         let p = 1 / max(controller.cursorScale, 1) // image pixels → view points
-        let x = CGFloat(local?.x ?? controller.cursorX), y = CGFloat(local?.y ?? controller.cursorY)
+        let x = CGFloat(local?.x ?? hostCursor.x), y = CGFloat(local?.y ?? hostCursor.y)
         cursorLayer.contents = image
         cursorLayer.magnificationFilter = controller.cursorScale == screenScale ? .nearest : .linear
         cursorLayer.frame = CGRect(x: x * k - controller.cursorHotspot.x * p, y: y * k - controller.cursorHotspot.y * p,
@@ -680,8 +716,14 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private func inDeadBand(_ p: CGPoint) -> Bool { deadBand?.contains(p) ?? false }
 
     private func send(_ kind: UInt8, _ p: (Int, Int), a: Int = 0, b: Int = 0) {
+        guard sink.sendInputIfAccepted(kind: kind, x: p.0, y: p.1, a: a, b: b) else { return }
         if kind <= InputKind.buttonUp { pointerPlaced(x: p.0, y: p.1) }
-        sink.sendInput(kind: kind, x: p.0, y: p.1, a: a, b: b)
+    }
+
+    func inputAccepted(_ kind: UInt8, padDragging: Bool) {
+        if kind != InputKind.move || padDragging || touch.dragging || !pointerButtons.isEmpty {
+            idle.wakeForInput()
+        }
     }
 
     /// Canvas pixels per view point (the click counter's slop and the scroll's scale).
@@ -858,7 +900,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             edgeSwiping = false
             let start = CGPoint(x: here.x - t.x, y: here.y - t.y)
             if isCover {
-                if !coverVertical, let s = canvasPoint(start, clamp: true), let p = canvasPoint(here, clamp: true) {
+                if coverVertical {
+                    moveCover(by: CGPoint(x: 0, y: t.y))
+                } else if let s = canvasPoint(start, clamp: true), let p = canvasPoint(here, clamp: true) {
                     coverDragging = true
                     touch.beginDrag(at: s, now: p)
                 }
@@ -895,6 +939,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             } else if !isCover {
                 endTouchScroll(lifted: g.state == .ended)
             } else {
+                if coverVertical, g.state == .ended {
+                    moveCover(by: CGPoint(x: 0, y: t.y - onePanLastTranslation.y))
+                }
                 touch.resetScroll()
             }
         default:
@@ -1084,12 +1131,14 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         case .began:
             stopGlide()
             scrollPanLastTranslation = t
-            if let p = canvasPoint(g.location(in: self), clamp: true) { touch.beginScroll(at: p) }
-        case .changed:
+            if let p = canvasPoint(g.location(in: self), clamp: true) {
+                touch.beginScroll(at: p)
+                scrollBy(dx: t.x, dy: t.y)
+            }
+        case .changed, .ended:
             scrollBy(dx: t.x - scrollPanLastTranslation.x, dy: t.y - scrollPanLastTranslation.y)
             scrollPanLastTranslation = t
-        case .ended:
-            touch.endScroll()
+            if g.state == .ended { touch.endScroll() }
         default:
             touch.cancelScroll()
         }
@@ -1167,6 +1216,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// The on-screen keyboard: up (the proxy takes the keys) or down (this view does).
     func setSoftwareKeyboard(_ shown: Bool) {
+        if window == nil {
+            focusToRestore = shown ? .keyboard : .canvas
+            return
+        }
         if shown {
             if !keyboard.isFirstResponder { keyboard.becomeFirstResponder() }
         } else if keyboard.isFirstResponder {
@@ -1174,17 +1227,48 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    func move(to container: UIView) {
+        guard superview !== container else { return }
+        rememberFocus()
+        frame = container.bounds
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(self)
+        restoreFocus()
+        setNeedsLayout()
+    }
+
+    private func rememberFocus() {
+        guard window != nil else { return }
+        if keyboard.isFirstResponder {
+            focusToRestore = .keyboard
+        } else if isFirstResponder {
+            focusToRestore = .canvas
+        }
+    }
+
+    private func restoreFocus() {
+        guard window != nil, let focus = focusToRestore else { return }
+        focusToRestore = nil
+        switch focus {
+        case .canvas: becomeFirstResponder()
+        case .keyboard: keyboard.becomeFirstResponder()
+        }
+    }
+
     override func willMove(toWindow newWindow: UIWindow?) {
-        // The glide's display link holds this view: it stops as the view leaves its window.
-        if newWindow == nil { stopGlide() }
+        if newWindow !== window { rememberFocus() }
         super.willMove(toWindow: newWindow)
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        onWindowSceneChanged?(window?.windowScene)
         guard let window else { return }
-        becomeFirstResponder()
+        restoreFocus()
+        setNeedsLayout()
+        if let scene = window.windowScene, scene !== lastWindowScene {
+            lastWindowScene = scene
+            onWindowSceneChanged?(scene)
+        }
         onDisplayRefresh?(Double(window.screen.maximumFramesPerSecond))
     }
 
@@ -1337,9 +1421,13 @@ final class PiPQueueBox: @unchecked Sendable {
     /// for an older one lands nowhere here.
     var generation: Int
     var feeder: PiPFrameFeeder?
-    var feedAllowed = true
+    var feedAllowed = true {
+        didSet { if feedAllowed, !oldValue { feeder?.requestFrame() } }
+    }
     /// Tee the display link's frames into the feeder (`CanvasView.setPiPTee`).
-    var tee = false
+    var tee = false {
+        didSet { if tee, !oldValue { feeder?.requestFrame() } }
+    }
     var lastSurface: IOSurface?
     /// Display-link presents started on this queue and not landed here yet: with the GPU composite a present's frame
     /// lands in a later queue turn, when its pass completes. The pump presents nothing meanwhile, so it never writes a
@@ -1347,8 +1435,6 @@ final class PiPQueueBox: @unchecked Sendable {
     private(set) var linkPresents = 0
     /// The pump blitted since it started (its last frame goes back to the picture).
     private var pumped = false
-    /// The pump's first tick pushes the current picture even when nothing changed.
-    private var pushedSinceStart = false
 
     init(presenter: SurfacePresenter, generation: Int) {
         self.presenter = presenter
@@ -1383,7 +1469,7 @@ final class PiPQueueBox: @unchecked Sendable {
 
     func pumpStarted() {
         pumped = false
-        pushedSinceStart = false
+        feeder?.requestFrame()
     }
 
     /// `presented`: a frame handed to Picture in Picture (its capture times, and now), on `queue`.
@@ -1415,10 +1501,19 @@ final class PiPQueueBox: @unchecked Sendable {
             if feedAllowed, feeder?.push(frame.surface) == .enqueued, !frame.captureTimestampsUS.isEmpty {
                 presented(frame.captureTimestampsUS, MonotonicClock.nowUS)
             }
-        } else if !pushedSinceStart, feedAllowed, let surface = lastSurface {
-            feeder?.push(surface)
+        } else {
+            feedStillFrame()
         }
-        pushedSinceStart = true
+    }
+
+    func teeStillFrame() {
+        guard tee, linkPresents == 0 else { return }
+        feedStillFrame()
+    }
+
+    private func feedStillFrame() {
+        guard feedAllowed, let surface = lastSurface, let feeder, feeder.needsStillFrame else { return }
+        feeder.push(surface)
     }
 
     /// The pump stopped: its last frame, if it made any.

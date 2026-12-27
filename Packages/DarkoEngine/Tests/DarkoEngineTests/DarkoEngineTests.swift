@@ -81,7 +81,7 @@ struct DarkoEngineTests {
         #expect(await waitUntil(pair) { viewer.fidelityState?.exact == true },
                 "FIDELITY_STATE reports the settled picture exact")
         #expect(viewer.hostSupportsDarko)
-        #expect(viewer.hostExtHello?.features == DarkoFeatures.all)
+        #expect(viewer.hostExtHello?.features == DarkoFeatures.all.union(.pausesInputLease))
         #expect(viewer.activeFeatures == DarkoFeatures.all && host.activeFeatures == DarkoFeatures.all)
         #expect(viewer.hostExtHello?.codecs == [DarkoWire.Codec.aacELD])
         #expect(viewer.fidelityState?.mode == .strictLossless)

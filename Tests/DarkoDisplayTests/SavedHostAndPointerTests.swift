@@ -176,8 +176,9 @@ struct InputEvent: Equatable {
 final class RecordingSink: InputSink {
     private(set) var events: [InputEvent] = []
 
-    func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
+    func sendInputIfAccepted(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
         events.append(InputEvent(kind: kind, x: x, y: y, a: a, b: b))
+        return true
     }
 
     var buttonDowns: [InputEvent] { events.filter { $0.kind == InputKind.buttonDown } }

@@ -261,6 +261,7 @@ public final class DarkoViewerSession {
     @ObservationIgnored private var agentControlSeq: UInt16 = 0
     /// The input lease's Viewer side (main actor).
     @ObservationIgnored private let lease = ViewerInputLeaseState()
+    @ObservationIgnored private var inputLeaseSuspended = false
     /// The last presented surface's number (never 0 once one is).
     @ObservationIgnored private var surfaceSeq: UInt32 = 0
     /// Leases of the current generation received since the gate last closed (a static desktop's checkpoint needs a
@@ -288,13 +289,12 @@ public final class DarkoViewerSession {
     @ObservationIgnored private var housekeepingTicks = 0
     private static let log = Logger(subsystem: "darko.engine", category: "viewer")
 
-    /// What a Viewer offers by default: everything on macOS; elsewhere all but `.leaseAcrossRescale`, whose stale-grid
-    /// drop needs input mapped in step with the engine's grid (iOS maps it asynchronously and sends no `gridEpoch`).
-    /// Without it the Host starts a new generation at every rebuild.
+    /// iOS pauses its lease with the picture and starts a new generation at each rebuild because it has no
+    /// synchronously mapped `gridEpoch`. The Mac can keep its generation across capture rescaling.
     public static nonisolated let defaultFeatures = defaultFeatures(macOS: isMacOS)
 
     static nonisolated func defaultFeatures(macOS: Bool) -> DarkoFeatures {
-        macOS ? .all : DarkoFeatures.all.subtracting(.leaseAcrossRescale)
+        macOS ? .all : DarkoFeatures.all.subtracting(.leaseAcrossRescale).union(.pausesInputLease)
     }
 
     #if os(macOS)
@@ -567,6 +567,7 @@ public final class DarkoViewerSession {
         tileOnlyReconnectAsked = false
         qualityInForce = nil
         lease.reset()
+        inputLeaseSuspended = false
         leasesSinceClose = 0
         surfaceShownForGrid = false
         hellosThisConnection = 0
@@ -598,6 +599,19 @@ public final class DarkoViewerSession {
         pictureInPictureActive = active
         pictureInPicturePaused = active && paused
         playback?.setPictureInPicture(active: active, paused: pictureInPicturePaused)
+    }
+
+    /// The app is sending PAUSE_HINT and has stopped admitting input. Give up the old lease before that hint
+    /// leaves so a quick resume still waits for a fresh lease and resync acknowledgement.
+    public func setInputLeaseSuspended(_ suspended: Bool) {
+        guard activeFeatures.contains([.inputLease, .pausesInputLease]), suspended != inputLeaseSuspended
+        else { return }
+        inputLeaseSuspended = suspended
+        if suspended {
+            let wasOpen = lease.isOpen
+            lease.reset()
+            if !wasOpen { leasePaused(.awaitingFirstLease) }
+        }
     }
 
     /// The path is WAN, Tailscale or relayed (`true`), as the app knows it: the sound's jitter target
@@ -1012,6 +1026,7 @@ public final class DarkoViewerSession {
         // The echo, whatever the gate's state: the Host's held-input watchdog lives on it. Sent at the arrival on the
         // engine queue while main is alive; from here otherwise (late, and the Host may not count it).
         if !pending.echoedOffMain { sendToHost(.inputLeaseAck(DarkoInputLeaseAck(echoing: newLease))) }
+        guard !inputLeaseSuspended else { return }
         let previousGeneration = lease.lease?.generation
         lease.receiveLease(newLease, nowUS: pending.arrivalUS)
         // Open, or a resync already awaits the Host's ack: no checkpoint needed.

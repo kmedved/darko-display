@@ -60,6 +60,7 @@ struct SessionContainer: View {
         // Another window, or the display: whole again.
         .onChange(of: model.source) { presentation.canvas?.resetZoom() }
         .onDisappear {
+            presentation.stopCanvas()
             presentation.setComposing(false)
             presentation.zoomChanged(false)
         }
@@ -504,65 +505,34 @@ struct CanvasRepresentable: UIViewRepresentable {
     let generation: Int
     var deadBand: CGRect?
 
+    @MainActor
     final class Coordinator {
-        var generation = 0
-        /// The session's Picture in Picture, which shows this canvas's layer.
-        weak var pip: DarkoPictureInPicture?
-        /// The session's Mac menus, in the iPad's menu bar while this canvas is in a window.
-        weak var menus: MacMenuModel?
+        weak var presentation: SessionPresentationModel?
+        /// Later containers count higher (`SessionPresentationModel.mayPlaceCanvas`).
+        let order: Int
+        init(_ presentation: SessionPresentationModel) {
+            self.presentation = presentation
+            order = presentation.nextContainerOrder()
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(presentation) }
 
-    func makeUIView(context: Context) -> CanvasView {
-        let model = presentation.model
-        let view = CanvasView(controller: controller, grid: grid, sink: model.inputGate, touch: presentation.touch)
-        let presentation = self.presentation
-        view.onSizeSettled = { [weak presentation] size in presentation?.paneSettled(size) }
-        view.onCoverOriginChanged = { [weak presentation] origin in presentation?.coverMoved(to: origin) }
-        let trackpad = presentation.trackpad
-        // The Mac's full display width (HOST_DISPLAY) sets the deck's speed and the scroll's scale.
-        trackpad.setCanvas(width: grid.width, height: grid.height, fullWidth: model.hostDisplayWidth)
-        view.fullWidth = model.hostDisplayWidth
-        trackpad.onPointer = { [weak view] x, y in view?.showLocalPointer(x: x, y: y) }
-        view.onHostCursor = { [weak trackpad] x, y in trackpad?.hostPointer(x: x, y: y) }
-        // A tap or drag on the picture, or a pointer's hover or click, moved the pointer: the deck carries on there.
-        view.onPointerPlaced = { [weak presentation] x, y in presentation?.picturePointerPlaced(x: x, y: y) }
-        view.onSoftwareKeyboardHidden = { [weak presentation] in presentation?.softwareKeyboardHidden() }
-        // The on-screen keyboard's keys go through the session's keyboard, so the band's latched ⌘ ⌥ ⌃ ⇧ apply.
-        let keys = presentation.keyboard
-        view.onSoftwareKey = { [weak keys] code, down, flags in keys?.softwareKey(code: code, down: down, flags: flags) }
-        // Off this turn: SwiftUI may be updating the view that shows it.
-        view.onZoomChanged = { [weak presentation] on in
-            DispatchQueue.main.async { MainActor.assumeIsolated { presentation?.zoomChanged(on) } }
-        }
-        view.onDisplayRefresh = { [weak model] hz in model?.noteDisplayRefresh(hz) }
-        context.coordinator.generation = generation
-        presentation.canvas = view
-        apply(to: view)
-        view.startPresenting()
-        // Picture in Picture shows this canvas (its layer, its feeder) and watches its window's scene; the iPad's menu
-        // bar shows the Mac's menus of the session in the app's one window (MacMenuHub).
-        let pip = model.pip
-        let menus = model.menus.model
-        view.onWindowSceneChanged = { [weak pip, weak menus] scene in
-            pip?.sceneChanged(scene)
-            if let menus { MacMenuHub.shared.session(menus, scene: scene.map(ObjectIdentifier.init)) }
-        }
-        context.coordinator.pip = pip
-        context.coordinator.menus = menus
-        pip.attach(canvas: view)
-        return view
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        adoptCanvas(in: container, order: context.coordinator.order)
+        return container
     }
 
-    func updateUIView(_ view: CanvasView, context: Context) {
-        if context.coordinator.generation != generation {
-            context.coordinator.generation = generation
-            view.reconfigure(grid: grid)
-            presentation.trackpad.setCanvas(width: grid.width, height: grid.height,
-                                            fullWidth: presentation.model.hostDisplayWidth)
-        }
+    func updateUIView(_ container: UIView, context: Context) {
+        adoptCanvas(in: container, order: context.coordinator.order)
+    }
+
+    private func adoptCanvas(in container: UIView, order: Int) {
+        guard presentation.mayPlaceCanvas(order: order),
+              let view = presentation.canvas(for: controller, grid: grid, generation: generation) else { return }
         apply(to: view)
+        view.move(to: container)
     }
 
     private func apply(to view: CanvasView) {
@@ -588,11 +558,10 @@ struct CanvasRepresentable: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ view: CanvasView, coordinator: Coordinator) {
-        view.releaseHeldInput()
-        coordinator.pip?.detach(canvas: view)
-        if let menus = coordinator.menus { MacMenuHub.shared.session(menus, scene: nil) }
-        view.stopPresenting()
+    static func dismantleUIView(_ container: UIView, coordinator: Coordinator) {
+        guard let presentation = coordinator.presentation else { return }
+        presentation.containerGone(order: coordinator.order)
+        if presentation.canvas?.superview === container { presentation.stopCanvasIfObsolete() }
     }
 }
 

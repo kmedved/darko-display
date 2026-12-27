@@ -70,7 +70,13 @@ import Testing
              addresses: [dead(lan)], nearby: .found(after: 2800), winner: "Direct Wireless", at: 3100),
         Race(testDescription: "everything is dead but the relay",
              addresses: [dead(lan), dead(lan2), dead(tailscale), dead(magic)], nearby: .missing, relay: 800,
-             winner: "relay", at: 2500),
+             winner: "relay", at: 1400),
+        Race(testDescription: "a direct address proves the key during the relay's grace",
+             addresses: [(lan, .hostKey, 600)], relay: 100, winner: "192.168.1.20", at: 600),
+        Race(testDescription: "a proven direct address still gives a preferred address 200 ms",
+             addresses: [dead(lan), (tailscale, .hostKey, 650)], relay: 100, winner: "100.101.1.2", at: 850),
+        Race(testDescription: "a late address cannot use the time set aside for Direct Wireless",
+             addresses: [(lan, .hostKey, 900)], nearby: .missing, relay: 100, winner: "relay", at: 1300),
         Race(testDescription: "every address refuses: the relay as soon as it connects",
              addresses: [(lan, .silent, 10), (tailscale, .silent, 20)], relay: 300, winner: "relay", at: 300),
         Race(testDescription: "a relay slower than every timeout", addresses: [dead(lan)], relay: 2700, winner: "relay",
@@ -164,9 +170,13 @@ import Testing
     @Test func onCellularOnlyLinkLocalAddressesAreLeftOut() {
         let addresses = ["studio.local", "fe80::1", "10.8.0.5", "192.168.1.20", "studio.example.com", "100.101.1.2"]
             .map { HostAddress(kind: .inferred(forHost: $0), host: $0) }
-        let cellular = NetworkSnapshot(status: .satisfied, interfaces: [.cellular, .other])
+        let cellular = NetworkSnapshot(status: .satisfied, availableInterfaces: [
+            .init(.cellular, name: "pdp_ip0"), .init(.other, name: "utun0"),
+        ])
         #expect(ConnectionPathSelector.reachable(addresses, on: cellular) == Array(addresses.dropFirst(2)))
-        let wifi = NetworkSnapshot(status: .satisfied, interfaces: [.wifi, .cellular])
+        let wifi = NetworkSnapshot(status: .satisfied, availableInterfaces: [
+            .init(.wifi, name: "en0"), .init(.cellular, name: "pdp_ip0"),
+        ])
         #expect(ConnectionPathSelector.reachable(addresses, on: wifi) == addresses)
         #expect(ConnectionPathSelector.reachable(addresses, on: nil) == addresses)
     }

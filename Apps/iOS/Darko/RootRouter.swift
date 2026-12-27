@@ -84,6 +84,7 @@ struct RootRouter: View {
             }
             .onChange(of: lock.required) { model.pip.refresh() }
             .onChange(of: lock.relockAfter) { model.pip.refresh() }
+            .onChange(of: model.controller.map(ObjectIdentifier.init)) { presentation.stopCanvasIfObsolete() }
             .onAppear {
                 let lock = self.lock
                 model.appLockContext = { [weak lock] in lock?.autoUnlockContext as? LAContext }

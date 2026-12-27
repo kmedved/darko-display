@@ -80,4 +80,29 @@ struct PiPQueueBoxTests {
         box.landed(nil, generation: 0)
         #expect(box.linkPresents == 0)
     }
+
+    @Test("A still picture retries an unaccepted frame and sends a changed cursor")
+    func retriesStillFrames() {
+        let sink = FeederSink()
+        let feeder = sink.feeder()
+        let box = Self.box(feeder: feeder)
+        box.tee = true
+        sink.ready = false
+        box.landed(PiPFrameFeederTests.solid(width: 64, height: 64), generation: 0)
+        #expect(sink.samples.isEmpty)
+
+        sink.ready = true
+        box.teeStillFrame()
+        #expect(sink.samples.count == 1)
+        box.teeStillFrame()
+        #expect(sink.samples.count == 1)
+
+        let cursor = PiPCursor(sprite: PiPSprite(width: 2, height: 2), x: 10, y: 20, visible: true)
+        feeder.setCursor(cursor)
+        box.teeStillFrame()
+        #expect(sink.samples.count == 2)
+        feeder.setCursor(cursor)
+        box.teeStillFrame()
+        #expect(sink.samples.count == 2)
+    }
 }

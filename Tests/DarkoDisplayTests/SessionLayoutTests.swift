@@ -3,6 +3,7 @@
 import DarkoCore
 @testable import DarkoDisplay
 import DuoDerived
+import GlassActCore
 import SillPosture
 import SwiftUI
 import Testing
@@ -11,6 +12,36 @@ import UIKit
 @MainActor
 @Suite("Session layouts", .serialized)
 struct SessionLayoutTests {
+    // MARK: The live picture
+
+    @Test("One canvas lives through every layout, always in the window, and goes with the session")
+    func theCanvasLivesThroughEveryLayout() async throws {
+        let (model, presentation) = Fixtures.session(layout: .duoFlatLandscape)
+        model.setLocked(false)
+        model.host = "192.0.2.1"
+        model.connect()
+        let controller = try #require(model.controller)
+        model.phase = .inSession
+        controller.onGeometryChanged?(TileGrid(width: 1920, height: 1080))
+        let r = Rendered(SessionContainer(presentation: presentation), size: Fixtures.laptopSize)
+        defer { r.close() }
+        await r.settle()
+        let canvas = try #require(presentation.canvas)
+        #expect(canvas.window === r.window)
+
+        for layout: ClientLayout in [.duoLaptop(fold: Fixtures.laptopFold), .duoCover, .duoFlatPortrait, .phonePortrait,
+                                     .phoneLandscape, .duoBook(fold: Fixtures.bookFold), .pad] {
+            presentation.layoutChanged(to: layout)
+            await r.settle()
+            #expect(presentation.canvas === canvas, "\(layout)")
+            #expect(canvas.window === r.window && canvas.bounds.width > 0 && canvas.bounds.height > 0, "\(layout)")
+        }
+
+        model.disconnect()
+        await r.settle()
+        #expect(presentation.canvas == nil && canvas.superview == nil)
+    }
+
     // MARK: The Duo half open
 
     @Test("Laptop: the picture above the fold, the deck below it, nothing interactive in it")

@@ -10,26 +10,23 @@ struct InputEvent: Equatable {
 @MainActor
 final class RecordingSink: InputSink {
     var events: [InputEvent] = []
-    func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
+    var acceptsInput = true
+
+    func sendInputIfAccepted(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
+        guard acceptsInput else { return false }
         events.append(InputEvent(kind: kind, x: x, y: y, a: a, b: b))
+        return true
     }
     var kinds: [UInt8] { events.map(\.kind) }
     func clear() { events = [] }
 }
 
-@MainActor
-final class PadClock {
-    var now: Double = 1000
-    func advance(_ s: Double) { now += s }
-}
-
 @Suite("TrackpadEngine") @MainActor
 struct TrackpadEngineTests {
     let sink = RecordingSink()
-    let clock = PadClock()
     let pad: TrackpadEngine
 
-    init() { pad = TrackpadEngine(sink: sink, now: { [clock] in clock.now }) }
+    init() { pad = TrackpadEngine(sink: sink) }
 
     @Test func gainCurve() {
         #expect(TrackpadEngine.gain(speed: 0) == 2)
@@ -65,34 +62,34 @@ struct TrackpadEngineTests {
         #expect(pad.pixel.0 == 510)
     }
 
-    /// The Host's pointer is followed whenever the pad is idle, not only before its first touch, so the
-    /// Mac's own mouse doesn't leave the pad behind; echoes of the pad's own moves are still ignored.
     @Test func hostPointerFollowsWhileThePadIsIdle() {
         pad.hostPointer(x: 100, y: 200)
         #expect(pad.pixel == (100, 200))
-        pad.move(dx: 10, dy: 0, dt: 10) // gain 2: the pad leads at (120, 200)
-        #expect(pad.localCursorActive)
-        pad.hostPointer(x: 110, y: 200) // a stale echo of an older place
+        pad.move(dx: 10, dy: 0, dt: 10)
         #expect(pad.pixel == (120, 200))
-        clock.advance(TrackpadEngine.hostEchoWindow / 2)
-        pad.hostPointer(x: 5, y: 5)
-        #expect(pad.pixel == (120, 200))
-        clock.advance(TrackpadEngine.hostEchoWindow / 2)
-        #expect(!pad.localCursorActive)
-        pad.hostPointer(x: 1500, y: 900) // the Mac's own mouse moved it
+        pad.hostPointer(x: 1500, y: 900)
         #expect(pad.pixel == (1500, 900))
         sink.clear()
-        pad.tap(button: 0, at: .zero, time: 50) // the pad's next click lands there
+        pad.tap(button: 0, at: .zero, time: 50)
         #expect(sink.events.first == InputEvent(kind: InputKind.move, x: 1500, y: 900, a: 0, b: 0))
-        pad.hostPointer(x: 1, y: 1) // the tap leads again for a while
-        #expect(pad.pixel == (1500, 900))
+    }
+
+    @Test func refusedMovesLeaveThePointerInPlace() {
+        var drawn: CGPoint?
+        pad.onPointer = { drawn = CGPoint(x: $0, y: $1) }
+        sink.acceptsInput = false
+        pad.move(dx: 10, dy: 0, dt: 10)
+        #expect(pad.pixel == (960, 540))
+        #expect(drawn == nil)
+        sink.acceptsInput = true
+        pad.move(dx: 10, dy: 0, dt: 10)
+        #expect(pad.pixel == (980, 540))
+        #expect(drawn == CGPoint(x: 980, y: 540))
     }
 
     @Test func hostPointerIgnoredWhileAButtonOrDragOrSwitchLeads() {
         pad.hostPointer(x: 300, y: 300)
         pad.pressButton(0, time: 0)
-        clock.advance(5) // held still, past the echo window: the held button still leads
-        #expect(!pad.localCursorActive)
         pad.hostPointer(x: 10, y: 10)
         #expect(pad.pixel == (300, 300))
         pad.releaseButton(0)
@@ -100,7 +97,6 @@ struct TrackpadEngineTests {
         #expect(pad.pixel == (10, 10))
 
         pad.beginDrag()
-        clock.advance(5)
         pad.hostPointer(x: 700, y: 700)
         #expect(pad.pixel == (10, 10))
         pad.endDrag()
@@ -110,7 +106,6 @@ struct TrackpadEngineTests {
         pad.onPushPastEdge = { _, _, _, _ in true }
         pad.hostPointer(x: 5, y: 540)
         pad.move(dx: -50, dy: 0, dt: 0.1)
-        clock.advance(5)
         #expect(pad.switching)
         pad.hostPointer(x: 800, y: 800) // the switch places it (`switchEnded`)
         #expect(pad.pixel == (0, 540))
@@ -136,8 +131,6 @@ struct TrackpadEngineTests {
             InputEvent(kind: InputKind.buttonDown, x: 1200, y: 700, a: 1, b: 0),
             InputEvent(kind: InputKind.buttonUp, x: 1200, y: 700, a: 1, b: 0),
         ])
-        pad.hostPointer(x: 100, y: 100) // a stale report of the old place
-        #expect(pad.pixel == (1200, 700))
 
         // Sub-pixel and out-of-picture places, clamped to the canvas; nonsense ignored.
         pad.adopt(x: 1200.6, y: 700.4)
@@ -146,8 +139,6 @@ struct TrackpadEngineTests {
         #expect(pad.pixel == (1919, 0))
         pad.adopt(x: CGFloat.nan, y: 5)
         #expect(pad.pixel == (1919, 0))
-        // After the echo window the Host's pointer is followed again.
-        clock.advance(TrackpadEngine.hostEchoWindow)
         pad.hostPointer(x: 42, y: 43)
         #expect(pad.pixel == (42, 43))
     }

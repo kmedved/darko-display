@@ -793,6 +793,44 @@ extension DarkoEngineTests {
         rig.end()
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func inputLeasePauseNeedsBothPeers(hostSupportsPause: Bool, viewerSupportsPause: Bool) async throws {
+        var options = Rig.options
+        options.features = hostSupportsPause ? .all.union(.pausesInputLease) : .all
+        let features: DarkoFeatures = viewerSupportsPause ? .all.union(.pausesInputLease) : .all
+        let rig = Rig("lease-pause", options: options, viewerFeatures: features)
+        defer { rig.end() }
+        try await rig.startAndOpen()
+        #expect(rig.send(DarkoInputKind.buttonDown, x: 12, y: 34, a: 1))
+        try #require(await rig.until { rig.host.inputLeaseStatus?.heldButtons == [0] })
+        let generation = try #require(rig.host.inputLeaseStatus?.generation)
+        let leases = rig.toViewer(DarkoInputLease.sub)
+
+        rig.viewer.setInputLeaseSuspended(true)
+        rig.onQueue { $0.viewer.setContentPaused(true) }
+        try #require(await rig.until { rig.onQueue { $0.host.contentPaused } })
+        rig.heartbeat()
+        rig.runQueueOnly(ms: 20)
+
+        if hostSupportsPause && viewerSupportsPause {
+            #expect(rig.toViewer(DarkoInputLease.sub) == leases)
+            #expect(rig.releaseGenerations == [generation &+ 1])
+            #expect(!rig.viewer.inputLeaseOpen)
+            rig.viewer.setInputLeaseSuspended(false)
+            rig.onQueue { $0.viewer.setContentPaused(false) }
+            try #require(await rig.until { rig.toViewer(DarkoInputLease.sub) == leases + 1 })
+            #expect(!rig.isOpen)
+            rig.viewer.picturePresented(captureTimestampsUS: [], presentedUS: 0)
+            #expect(await rig.until { rig.isOpen })
+            #expect(rig.send(DarkoInputKind.buttonDown, x: 56, y: 78, a: 1))
+            #expect(await rig.until { rig.real.count == 2 })
+        } else {
+            #expect(rig.toViewer(DarkoInputLease.sub) == leases + 1)
+            #expect(rig.host.inputLeaseStatus?.generation == generation)
+            #expect(rig.isOpen && rig.synthetic.isEmpty)
+        }
+    }
+
     /// A healthy, unchanged desktop: the Viewer holds a drag and ⇧ for six seconds with no picture and no input,
     /// only the heartbeat's leases and their `INPUT_LEASE_ACK` echoes. Nothing is let go of; the real ups end it.
     @Test func m2_inputLease_staticDesktopHeldInputStaysHeld() async throws {

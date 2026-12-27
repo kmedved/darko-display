@@ -105,7 +105,14 @@ final class SessionModel {
     var hostKey = ""
     var av1 = false { didSet { save() } }
     var phase: Phase = .idle {
-        didSet { if phase != oldValue { syncPickerPause() } }
+        didSet {
+            guard phase != oldValue else { return }
+            syncContentPause()
+            if started, services.browsesNearby {
+                if phase == .inSession { nearby.stop() }
+                else if oldValue == .inSession { nearby.start() }
+            }
+        }
     }
     var notice: Notice?
     var connectHint: String?
@@ -125,7 +132,9 @@ final class SessionModel {
     // MARK: Source × View
 
     /// What the Host shares. Persisted.
-    private(set) var source: SourceSelection = .display(.fitted(aa: AaScale.padDefault))
+    private(set) var source: SourceSelection = .display(.fitted(aa: AaScale.padDefault)) {
+        didSet { if source.isWindow != oldValue.isWindow { hostDisplayWidth = currentHostDisplayWidth } }
+    }
     /// Local presentation. Persisted.
     private(set) var view: ViewMode = .fit
     /// Aa: device points per Mac point for Fit to Screen (kept while another Source is chosen).
@@ -203,7 +212,7 @@ final class SessionModel {
     /// The Mac's full display width (HOST_DISPLAY), canvas pixels: the deck's speed and the cover's Mac size.
     private(set) var hostDisplayWidth: Int?
     /// The picture's touch and the deck send their scrolls with phases (INPUT kind 8): the Host's HELLO offered them
-    /// (`ViewerController.sendsScrollPhases`). Read as the picture arrives and with the throughput, as the width is.
+    /// (`ViewerController.sendsScrollPhases`).
     private(set) var sendsScrollPhases = false
     /// The device's network as `PathMonitor` last saw it.
     private(set) var network: NetworkSnapshot?
@@ -215,10 +224,11 @@ final class SessionModel {
     @ObservationIgnored private var iceSession: ICESession?
     /// Watches the device's network (nil in tests). Cancelled with the model.
     nonisolated private let pathMonitor: PathMonitor?
+    @ObservationIgnored private var networkRecovery: Task<Void, Never>?
     /// The panel's refresh rate (the canvas's screen), for the sound.
     @ObservationIgnored private var displayRefreshHz: Double = 60
-    /// The Single Window picker is up before any picture: the Mac sends none meanwhile.
-    @ObservationIgnored private var contentPausedForPicker = false
+    @ObservationIgnored private var contentPaused = false
+    @ObservationIgnored private var backgroundVideoPaused = false
     /// Held input on this device's side (the deck, the keys): the presentation lifts it.
     @ObservationIgnored var onReleaseHeldInput: (() -> Void)?
 
@@ -1052,6 +1062,7 @@ final class SessionModel {
     func connect() {
         guard controller == nil, selectorTask == nil else { return }
         pendingRedial?.cancel()
+        pendingRedial = nil
         let host = trimmedHost
         guard !host.isEmpty else { return }
         guard let port = UInt16(port.trimmingCharacters(in: .whitespaces)), port > 0 else {
@@ -1139,8 +1150,7 @@ final class SessionModel {
     /// extras, then the handshake geometry (it rides HELLO_OK, so it is set before `start()`).
     private func start(_ controller: ViewerController, route: Route) {
         // The Mac's clipboard text replaces this device's (`applyInboundClipboard` needs a pasteboard; the controller
-        // has no other inbound hook). Nothing goes outward on its own: `shareableText()` is nil, so the controller's
-        // 0.4 s tick only compares `changeCount`, which never prompts; Paste to Mac sends this device's text on a tap.
+        // has no other inbound hook). Paste to Mac sends this device's text on a tap.
         let pasteboard = SessionPasteboard()
         pasteboard.holdsBack = { [weak self] in
             guard let self else { return true }
@@ -1164,6 +1174,10 @@ final class SessionModel {
         controller.onHostNotice = { current()?.hostNoticeChanged($0) }
         controller.onConfigured = { _ in current()?.configured() }
         controller.onGeometryChanged = { current()?.geometryChanged($0) }
+        controller.onHostDisplayChanged = {
+            guard let model = current() else { return }
+            model.hostDisplayWidth = model.currentHostDisplayWidth
+        }
         controller.onDisplayPickerChanged = { current()?.displayPickerChanged() }
         controller.onDisplayList = { current()?.multiScreen.displayListArrived($0) }
         controller.onDisplaySelected = { current()?.multiScreen.displaySelected($0) }
@@ -1264,7 +1278,7 @@ final class SessionModel {
         guard controller == nil, !locked, sceneActive else {
             // The app left (or the lock came up) meanwhile: race again on the return.
             winner.discard()
-            if !locked, !sceneActive { resumeOnForeground = true }
+            if controller == nil { resumeOnForeground = true }
             return
         }
         switch winner {
@@ -1335,17 +1349,53 @@ final class SessionModel {
         autoUnlock?.path = info.route == .relayed ? .relayed : .direct
     }
 
-    /// The device's network changed (500 ms debounce, interfaces or status): a saved Mac's session on a path that
-    /// may be gone (Wi-Fi ↔ cellular) is torn down and its path selected again at once (the Host's lock grace
-    /// covers it).
+    /// A route change can strand a socket without closing it. Give a live session one Host ping to show that it
+    /// survived the change, then redial without waiting for the ordinary liveness watchdog.
     private func networkChanged(_ snapshot: NetworkSnapshot) {
         let previous = network
         network = snapshot
-        guard let previous, directoryDial != nil,
-              Self.networkChangeNeedsNewPath(route: route, dialing: selectorTask != nil, from: previous, to: snapshot)
+        guard snapshot.status == .satisfied else {
+            networkRecovery?.cancel()
+            networkRecovery = nil
+            return
+        }
+        guard let previous, Self.networkChangeNeedsNewPath(
+            route: route, dialing: selectorTask != nil || pendingRedial != nil, from: previous, to: snapshot)
         else { return }
+        networkRecovery?.cancel()
+        guard let controller else { return recoverNetworkPath() }
+        let changedAt = MonotonicClock.nowUS
+        networkRecovery = Task { [weak self, weak controller] in
+            // Two of the Host's pings (one a second): all it sends while the picture and the lease are paused.
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let controller else { return }
+            let heardFromMac = await withCheckedContinuation { continuation in
+                controller.queue.async {
+                    continuation.resume(returning: controller.engine.lastControlRxUS >= changedAt)
+                }
+            }
+            guard !Task.isCancelled, let self, self.controller === controller else { return }
+            self.networkRecovery = nil
+            if !heardFromMac { self.recoverNetworkPath() }
+        }
+    }
+
+    private func recoverNetworkPath() {
         note("the network changed: choosing a path to “\(sessionName)” again")
-        SessionLog.shared.write("path_reselect", "interfaces=\(snapshot.interfaces.count)")
+        SessionLog.shared.write("path_reselect", "interfaces=\(network?.availableInterfaces.count ?? 0)")
+        let fingerprint = dialPin.isEmpty ? observedHostKey ?? "" : dialPin
+        if directoryDial == nil, !fingerprint.isEmpty, let record = savedMac(fingerprint),
+           let dial = DirectoryDial(fingerprint: record.fp, name: record.name,
+                                    addresses: dialOrder(record).filter { otherPin(for: $0, than: record.fp) == nil }) {
+            directoryDial = dial
+            linkDial = nil
+            host = dial.current.host
+            port = String(dial.current.port)
+            hostKey = dial.fingerprint
+        } else if directoryDial == nil {
+            host = dialHost
+            port = String(dialPort)
+        }
         moveSession()
     }
 
@@ -1360,20 +1410,28 @@ final class SessionModel {
         connect()
     }
 
-    /// Whether a network change calls for a new path: the network is usable again and its interfaces changed, under
-    /// a session (or a selection) that may have used the old ones. A USB session's path is its cable's own, so
-    /// only its wired interface going counts; otherwise a change that only adds or drops the wired interface keeps
-    /// the path (a cable is `DirectLinks`' and `LinkUpgradePolicy`'s).
+    /// Whether a session may have lost its route. USB uses its own cable. Other sessions follow the preferred
+    /// interface and its gateways, or the first local interface for a LAN address.
     nonisolated static func networkChangeNeedsNewPath(route: Route?, dialing: Bool, from old: NetworkSnapshot,
                                                       to new: NetworkSnapshot) -> Bool {
-        guard route != nil || dialing else { return false }
+        guard route != nil || dialing, new.status == .satisfied else { return false }
+        if old.status != .satisfied { return true }
         if route == .link(.usb) {
-            return old.interfaces.contains(.wiredEthernet) && !new.interfaces.contains(.wiredEthernet)
+            guard let cable = old.availableInterfaces.first(where: { $0.type == .wiredEthernet }) else { return false }
+            return !new.availableInterfaces.contains(cable)
         }
-        let wired: Set<NWInterface.InterfaceType> = [.wiredEthernet]
-        guard new.status == .satisfied,
-              old.interfaces.subtracting(wired) != new.interfaces.subtracting(wired) else { return false }
-        return true
+        func preferred(_ path: NetworkSnapshot) -> NetworkSnapshot.Interface? {
+            if route == .direct(.lan) {
+                return path.availableInterfaces.first { $0.type == .wifi || $0.type == .wiredEthernet }
+            }
+            if route == .link(.peerToPeer) { return path.availableInterfaces.first { $0.type == .wifi } }
+            if route == .direct(.tailscale) || route == .direct(.magicDNS) {
+                return path.availableInterfaces.first { $0.type == .other }
+            }
+            return nil
+        }
+        return old.availableInterfaces.first != new.availableInterfaces.first || preferred(old) != preferred(new)
+            || old.gateways != new.gateways
     }
 
     /// The canvas's screen: its refresh rate, for the sound.
@@ -1515,6 +1573,7 @@ final class SessionModel {
 
     private func darkoChanged(_ generation: Int) {
         guard generation == dialGeneration, controller != nil else { return }
+        darko.setInputLeaseSuspended(contentPaused)
         if darko.hostCapsKnown {
             noteHost(speaksDarko: darko.hostSupportsDarko)
             autoUnlockSessionReady()
@@ -1619,7 +1678,7 @@ final class SessionModel {
     /// Input follows the picture: shut while it is hidden (a stock Host's first exact keyframe, or a tile-only
     /// redial on its way) or another window's (a window just picked), open once it shows (if the rest allows).
     private func syncInputGate() {
-        if blocksInputForPicture {
+        if blocksInputForPicture || contentPaused {
             guard inputGate.isOpen else { return }
             inputGate.close()
             controller?.releaseHeldInput()
@@ -1660,6 +1719,7 @@ final class SessionModel {
     /// The handshake configured the canvas: wait for a picture before showing it, so the screen never sits black.
     /// Single Window asks the host for its windows first.
     private func configured() {
+        sendsScrollPhases = controller?.sendsScrollPhases ?? false
         let isAutoReconnect = if case .reconnecting = phase { true } else { reconnect.attempts > 0 }
         approvalWaitStarted = nil
         linkReady()
@@ -1676,7 +1736,9 @@ final class SessionModel {
             save()
         }
         geometryGuard.sessionStarted()
+        contentPaused = false
         phase = .loadingPicture
+        syncContentPause()
         let supportsWindowList = controller?.hostSupportsWindowList() == true
         if windowFlow.userChoseSingleWindow, windowFlow.selectedWindowID == 0, !supportsWindowList,
            windowFlow.hostNotice != HostNotice.screenLocked {
@@ -1745,11 +1807,8 @@ final class SessionModel {
         connectHint = nil
         // The screen stays awake for a live session, never behind the app lock.
         holdsAwake = !locked
-        hostDisplayWidth = currentHostDisplayWidth
-        sendsScrollPhases = controller?.sendsScrollPhases ?? false
         SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height)")
         openInputIfAllowed()
-        startThroughput()
         // The pane may have settled while the picture was on its way.
         applyGeometry(reconnectIfNeeded: false)
         pip.refresh()
@@ -1757,6 +1816,9 @@ final class SessionModel {
     }
 
     private func geometryChanged(_ grid: TileGrid) {
+        // A rebuilt Host engine starts with content unpaused.
+        contentPaused = false
+        syncContentPause()
         switcher.canvasChanged()
         if launchUnanswered { launchCanvasChanged = true }
         if phase == .inSession {
@@ -1797,26 +1859,30 @@ final class SessionModel {
     /// unlocked, in front. A new session first lifts any modifier a crash may have left down on the Mac
     /// (`ConnectRelease`).
     private func openInputIfAllowed() {
-        guard let controller, phase == .inSession, !locked, sceneActive, !blocksInputForPicture else { return }
+        guard let controller, phase == .inSession, !locked, sceneActive, !contentPaused, !blocksInputForPicture
+        else { return }
         let fresh = !inputGate.isOpen
         inputGate.open(to: controller)
         if fresh { ConnectRelease.send(to: controller) }
     }
 
-    private func startThroughput() {
+    func connectionInfoVisibilityChanged(_ visible: Bool) {
         throughputTimer?.invalidate()
+        throughputTimer = nil
+        guard visible else { return }
         throughputTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let controller = self.controller else { return }
-                controller.bandwidthSummary { [weak self] line in self?.throughput = line }
-                self.rttText = controller.transportRTTMedianUS.map { Self.milliseconds(Double($0) / 1000) }
-                let width = self.currentHostDisplayWidth
-                if self.hostDisplayWidth != width { self.hostDisplayWidth = width }
-                if self.sendsScrollPhases != controller.sendsScrollPhases {
-                    self.sendsScrollPhases = controller.sendsScrollPhases
-                }
-            }
+            MainActor.assumeIsolated { self?.sampleConnectionInfo() }
         }
+        sampleConnectionInfo()
+    }
+
+    private func sampleConnectionInfo() {
+        guard let controller else { return }
+        controller.bandwidthSummary { [weak self, weak controller] line in
+            guard let self, let controller, self.controller === controller, self.throughputTimer != nil else { return }
+            self.throughput = line
+        }
+        rttText = controller.transportRTTMedianUS.map { Self.milliseconds(Double($0) / 1000) }
     }
 
     /// The Mac's display width (HOST_DISPLAY) for the deck and the cover, while a display is shared: a picked
@@ -1828,7 +1894,7 @@ final class SessionModel {
     /// "12.3 ms".
     static func milliseconds(_ ms: Double) -> String { String(format: ms < 10 ? "%.1f ms" : "%.0f ms", ms) }
 
-    /// The glass-to-glass median, labelled for what it is: the time above the path's own minimum.
+    /// The median time from capture on the Mac to presentation here.
     var processingDelayText: String? { controller?.glassToGlassMedianMS().map { Self.milliseconds($0) } }
 
     private func rememberHostKeyIfNew() {
@@ -1919,6 +1985,7 @@ final class SessionModel {
 
     private func endSession(keepWindowChoice: Bool = false) {
         pendingRedial?.cancel()
+        pendingRedial = nil
         selectorTask?.cancel()
         selectorTask = nil
         backgroundSettle?.cancel()
@@ -1958,7 +2025,9 @@ final class SessionModel {
         remoteMic.end(.disconnected)
         awaitingPicture = false
         dialGeneration += 1
-        throughputTimer?.invalidate()
+        connectionInfoVisibilityChanged(false)
+        networkRecovery?.cancel()
+        networkRecovery = nil
         inputGate.close()
         onReleaseHeldInput?()
         darko.detach()
@@ -1990,7 +2059,8 @@ final class SessionModel {
         launchUnanswered = false
         dictation.cancel()
         sendsScrollPhases = false
-        contentPausedForPicker = false
+        contentPaused = false
+        backgroundVideoPaused = false
         windowAaFitSent = false
         // Direct Wireless may browse again (`NearbyPolicy` stops it while connected).
         directLinks?.setConnected(false)
@@ -2002,14 +2072,20 @@ final class SessionModel {
     func windowOpened() {
         start()
         // Closed and opened again: `windowClosed` stopped the nearby links (starting twice is a no-op).
-        if services.browsesNearby { directLinks?.start() }
+        if services.browsesNearby {
+            if phase != .inSession { nearby.start() }
+            directLinks?.start()
+        }
     }
 
     /// The window went away (closed in the app switcher): so does its session, and its nearby links stop browsing
-    /// (Bonjour and Direct Wireless). Upstream's `NearbyHosts` has no stop: its browse goes with this model.
+    /// (Bonjour and Direct Wireless).
     func windowClosed() {
         endBackgroundTask()
-        defer { directLinks?.stop() }
+        defer {
+            nearby.stop()
+            directLinks?.stop()
+        }
         guard controller != nil || phase != .idle else { return }
         note("window closed")
         endSession()
@@ -2139,8 +2215,6 @@ final class SessionModel {
         picker.used(.init(id: id, app: app, title: title))
         if entering { enterPaneFit() }
         keepSource(.window(id: id))
-        // The canvas is the window now: the Mac display's width no longer sizes anything.
-        hostDisplayWidth = nil
         if phase != .inSession { phase = .loadingPicture }
         windowAaFitSent = false
         // Entering, the switcher's row takes its place under the picture first: the window is sized once, for the pane
@@ -2462,6 +2536,9 @@ final class SessionModel {
     private func handleConnectionFailure(wrongKeyOnLink: Bool = false) {
         guard let failed = controller else { return }
         let wasInSession = phase == .inSession
+        if wasInSession, !wrongKeyOnLink, networkRecovery != nil {
+            return recoverNetworkPath()
+        }
         let failedLink = pendingLink
         pendingLink = nil
         approvalLink = nil
@@ -2761,6 +2838,8 @@ final class SessionModel {
 
     /// The lock's state, from the window (it also gates redials and input).
     func setLocked(_ on: Bool) {
+        let changed = on != locked
+        if changed { locked = on }
         // Picture in Picture first: App Lock locking stops it and erases its window before anything else.
         pip.setAppLocked(on)
         // The Mac's sound stops at once with the lock (no fade, not even a 50 ms tail), and is heard again as it opens.
@@ -2768,8 +2847,7 @@ final class SessionModel {
         soundAppLocked = on
         // All Screens' overview stops refreshing behind the lock (the Mac's thumbnails aren't asked for unseen).
         multiScreen.setAppLocked(on)
-        guard on != locked else { return }
-        locked = on
+        guard changed else { return }
         if on {
             inputGate.close()
             controller?.releaseHeldInput()
@@ -2777,6 +2855,7 @@ final class SessionModel {
             endComposing()
             // Behind the lock the screen may sleep.
             holdsAwake = false
+            syncContentPause()
         } else {
             unlocked()
         }
@@ -2830,9 +2909,13 @@ final class SessionModel {
         if route == .relay || selectorTask != nil {
             return leaveSession("background: closing the relay path; a path is chosen again on return")
         }
-        guard let controller else { return }
-        controller.windowVisibilityChanged(visible: false)
+        guard controller != nil else { return }
         beginBackgroundTask()
+        backgroundSettle = after(ViewerController.occlusionDebounceS) { [weak self] in
+            guard let self, !self.sceneActive, !self.pip.state.active else { return }
+            self.backgroundVideoPaused = true
+            self.syncContentPause()
+        }
     }
 
     /// iOS is ending the app's background time: leave the session, and come back to it on a return. Never while
@@ -2877,8 +2960,9 @@ final class SessionModel {
         // The host directory starts syncing the first time, and looks for iCloud changes every time after.
         directory.fetchNow()
         darko.setSceneActive(true)
-        if let controller {
-            controller.windowVisibilityChanged(visible: true)
+        backgroundVideoPaused = false
+        if controller != nil {
+            syncContentPause()
             openInputIfAllowed()
             autoUnlock?.appLockPassed()
             remoteMic.startForMacIfAllowed()
@@ -2957,14 +3041,16 @@ final class SessionModel {
             backgroundSettle?.cancel()
             pipEndSettle?.cancel()
             endBackgroundTask()
-            controller?.windowVisibilityChanged(visible: true)
+            backgroundVideoPaused = false
         }
         if PiPPolicy.endsSession(from: old, to: new, appForeground: sceneActive) {
             // Ended with the app in the background: look again after `endSettle` (the PiP window's return button
             // stops it while iOS brings Darko forward, in an order iOS doesn't promise).
+            backgroundVideoPaused = true
             pipEndSettle?.cancel()
             pipEndSettle = after(PiPPolicy.endSettle) { [weak self] in self?.pipEndSettled() }
         }
+        syncContentPause()
     }
 
     private func pipEndSettled() {
@@ -3063,16 +3149,19 @@ final class SessionModel {
         return curtain.set(on)
     }
 
-    // MARK: - The Single Window picker's pause
+    // MARK: - Pausing the picture
 
-    /// While the picker is up before any picture, the Mac sends no picture (and its sound waits, DarkoEngine); a
-    /// pick, a cancel or the whole display resumes it.
-    private func syncPickerPause() {
-        let wanted = phase == .choosingWindow
-        guard wanted != contentPausedForPicker, let controller else { return }
-        contentPausedForPicker = wanted
+    /// Keep the pause in force until every cover is gone. A resume goes straight to the Mac so the next capture
+    /// includes changes made while the picture was paused.
+    private func syncContentPause() {
+        let wanted = locked || backgroundVideoPaused || PiPPolicy.frozen(pip.state) || phase == .choosingWindow
+        guard wanted != contentPaused, let controller else { return }
+        contentPaused = wanted
+        if wanted { syncInputGate() }
+        darko.setInputLeaseSuspended(wanted)
         let engine = controller.engine
         controller.queue.async { engine.setContentPaused(wanted) }
+        if !wanted { syncInputGate() }
     }
 
     // MARK: - Mac Auto-Unlock
@@ -3218,4 +3307,8 @@ final class SessionModel {
     }
 
     var verificationCode: String? { controller?.verificationCode() }
+}
+
+extension SessionPasteboard {
+    var sharesTextOutward: Bool { false }
 }

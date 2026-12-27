@@ -87,7 +87,7 @@ final class PiPSprite: @unchecked Sendable {
 }
 
 /// Where the Mac's cursor is in the canvas, in canvas pixels, its hotspot already taken off.
-struct PiPCursor: Sendable {
+struct PiPCursor: Equatable, Sendable {
     var sprite: PiPSprite?
     /// The sprite's top-left corner.
     var x: Int
@@ -95,6 +95,10 @@ struct PiPCursor: Sendable {
     var visible: Bool
 
     static let hidden = PiPCursor(sprite: nil, x: 0, y: 0, visible: false)
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sprite === rhs.sprite && lhs.x == rhs.x && lhs.y == rhs.y && lhs.visible == rhs.visible
+    }
 }
 
 /// Main thread (`CanvasView.updateCursorLayer()`): the cursor's sprite at canvas size, drawn again only when the
@@ -136,6 +140,8 @@ final class PiPFrameFeeder: @unchecked Sendable {
     /// The deadline's own erase was done (once per deadline).
     private var deadlineErased = false
     private var cursor = PiPCursor.hidden
+    private var requestedFrame: UInt64 = 0
+    private var enqueuedFrame: UInt64 = 0
     private var minInterval: TimeInterval = 0
     private var downscale = false
 
@@ -214,10 +220,17 @@ final class PiPFrameFeeder: @unchecked Sendable {
 
     /// The cursor, from `CanvasView.updateCursorLayer()`.
     func setCursor(_ c: PiPCursor) {
-        lock.lock()
-        cursor = c
-        lock.unlock()
+        lock.withLock {
+            guard cursor != c else { return }
+            cursor = c
+            requestedFrame &+= 1
+        }
     }
+
+    /// The current surface needs a sample, even if no more video arrives.
+    func requestFrame() { lock.withLock { requestedFrame &+= 1 } }
+
+    var needsStillFrame: Bool { lock.withLock { requestedFrame != enqueuedFrame } }
 
     /// `PiPPolicy.cadence(…)`: the most frames a second a push may make, and the 2:1 downscale.
     func setCadence(_ c: PiPPolicy.Cadence) {
@@ -251,6 +264,8 @@ final class PiPFrameFeeder: @unchecked Sendable {
     @discardableResult
     func push(_ surface: IOSurface) -> PiPPushOutcome {
         lock.lock()
+        requestedFrame &+= 1
+        let request = requestedFrame
         let refused = refusing(at: now())
         let interval = minInterval
         let cursor = cursor
@@ -274,7 +289,9 @@ final class PiPFrameFeeder: @unchecked Sendable {
         }
         lastPushAt = t
         switch enqueueSink(sample) {
-        case .enqueued: return .enqueued
+        case .enqueued:
+            enqueuedFrame = request
+            return .enqueued
         case .dropped: return .notReady
         case .needsFlush:
             _ = flushSink(false)
