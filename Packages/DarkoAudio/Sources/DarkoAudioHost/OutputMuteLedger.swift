@@ -98,6 +98,11 @@ public final class OutputMuteLedger {
         failed.formIntersection(target)
         let restored = restoreRecordedOutputs()
 
+        // Muted at the Mac before, and turned on there since.
+        overridden.formUnion(target.filter {
+            attempted.contains($0) && !recorded.contains($0) && !failed.contains($0) && system.mute(uid: $0) == 0
+        })
+
         for device in speakers where !overridden.contains(device.uid) && !attempted.contains(device.uid) {
             let uid = device.uid
             guard !recorded.contains(uid) else { continue }
@@ -119,6 +124,7 @@ public final class OutputMuteLedger {
         if !restored || !failed.isEmpty { return .failed(route?.name ?? "") }
         let muted = speakers.filter { active.contains($0.uid) }
         if let first = muted.first { return .muted(muted.count == 1 ? first.name : route?.name ?? first.name) }
+        if let device = speakers.first(where: { (system.mute(uid: $0.uid) ?? 0) != 0 }) { return .muted(device.name) }
         if let device = route?.devices.first(where: { $0.kind == .headphones }) { return .headphones(device.name) }
         return .unsupported(route?.name ?? "")
     }

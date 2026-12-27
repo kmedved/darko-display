@@ -381,6 +381,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// A `CURTAIN_STATE` went since the last `EXT_HELLO` (from `onFeaturesNegotiated`, say).
     private var curtainSentSinceHello = false
     private var quietRequested = false
+    /// The Host app may keep the speakers muted now.
+    private var quietHeld = false
     private var lastQuietStateSent: DarkoQuietState?
 
     /// The `AUDIO_STATE` last sent to the Viewer.
@@ -1509,6 +1511,7 @@ extension DarkoHostSession {
         guard sessionActive else { return }
         onQuietEnd?()
         quietRequested = false
+        quietHeld = false
         lastQuietStateSent = nil
         endRemoteMic(.off)
         lastRemoteMicCapsSent = nil
@@ -1919,16 +1922,20 @@ extension DarkoHostSession {
             (s.activeFeatures.contains(.quietMac), s.activeFeatures.contains(.audio) && s.audioRequest?.enabled == true)
         }
         guard negotiated else {
+            quietHeld = false
             if quietRequested {
                 quietRequested = false
                 onQuietUpdate?(.off)
             }
             return
         }
+        // Another window or display restarts the capture: the speakers don't come on for that moment.
+        let capturing = audioState?.status == .capturing || (quietHeld && audioState?.status == .starting)
         let inactive: DarkoQuietStatus? = if !quietRequested { .off }
         else if isRestrictedPeer(peer) { .notAllowed }
-        else if !audioOn || audioState?.status != .capturing { .waiting }
+        else if !audioOn || !capturing { .waiting }
         else { nil }
+        quietHeld = inactive == nil
         if let onQuietUpdate {
             onQuietUpdate(inactive)
         } else {

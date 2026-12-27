@@ -1084,6 +1084,29 @@ extension DarkoEngineTests {
         rig.end()
     }
 
+    /// Another display restarts the capture: the Mac's speakers stay muted through it, and come back with the sound off.
+    @Test func quietMac_speakersStayMutedWhileTheCaptureRestarts() async {
+        let made = Log<AudioKey>()
+        let rig = Rig("quiet", audio: true, makeAudioSource: { key, _, queue in
+            made.append(key)
+            return .source(ToneSource(queue: queue), line: "Audio: a tone (test).")
+        })
+        var held: [DarkoQuietStatus?] = []
+        rig.host.onQuietUpdate = { if held.last != .some($0) { held.append($0) } }
+        rig.viewer.keepMacQuiet = true
+        rig.start()
+        rig.host.captureTargetChanged(windowID: 0, sharedDisplayID: 1, virtualDisplayID: nil)
+        #expect(await rig.until { held.last == .some(nil) })
+        held.removeAll()
+        rig.host.captureTargetChanged(windowID: 0, sharedDisplayID: 2, virtualDisplayID: nil)
+        #expect(await rig.until { made.all.last == .desktop(display: 2) && rig.host.audioState?.status == .capturing })
+        await rig.idle(0.3)
+        #expect(held.allSatisfy { $0 == nil }, "never let go of between the two displays")
+        rig.viewer.audioEnabled = false
+        #expect(await rig.until { held.last == .some(.waiting) })
+        rig.end()
+    }
+
     /// On a relayed path, Hybrid and Compressed are capped at the relay ceiling (each cap the stricter), Strict
     /// never; the cap follows the path live.
     @Test func m2_relayedPath_bitrateCeiling() async {

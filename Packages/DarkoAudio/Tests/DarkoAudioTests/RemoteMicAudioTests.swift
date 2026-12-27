@@ -525,6 +525,20 @@ struct OutputMuteLedgerTests {
         #expect(outputs.mutes[speakers.uid] == 0 && !written)
     }
 
+    @Test("Speakers already muted at the Mac stay the Mac's own")
+    func alreadyMuted() {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outputs = LedgerOutputs()
+        outputs.defaultOutput = AudioOutputRoute(uid: speakers.uid, name: speakers.name, devices: [speakers])
+        outputs.mutes[speakers.uid] = 1
+        let ledger = ledger(outputs)
+        #expect(ledger.apply() == .muted(speakers.name) && !written)
+        #expect(ledger.restore() && outputs.mutes[speakers.uid] == 1)
+        #expect(ledger.apply() == .muted(speakers.name))
+        outputs.mutes[speakers.uid] = 0
+        #expect(ledger.apply() == .overridden(speakers.name) && outputs.mutes[speakers.uid] == 0 && !written)
+    }
+
     @Test("Crash recovery retains an unplugged output and restores it when it returns")
     func unpluggedAtLaunch() {
         defer { try? FileManager.default.removeItem(at: directory) }
