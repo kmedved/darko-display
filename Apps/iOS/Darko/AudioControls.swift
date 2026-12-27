@@ -14,7 +14,7 @@ struct AudioControls: View {
             Toggle(isOn: Binding(get: { darko.audioEnabled }, set: { model.setAudioEnabled($0) })) {
                 Label("Sound from Mac", systemImage: "speaker.wave.2")
             }
-            Toggle(isOn: Binding(get: { darko.audioMuted }, set: { model.setAudioMuted($0) })) {
+            Toggle(isOn: Binding(get: { darko.isPlaybackMuted }, set: { model.setAudioMuted($0) })) {
                 Label("Mute on This Device", systemImage: "speaker.slash")
             }
             // (muted by itself while this device's microphone is open)
@@ -39,7 +39,7 @@ struct AudioControls: View {
 
     private var symbol: String {
         guard darko.audioEnabled else { return "speaker.slash.circle" }
-        if darko.audioMuted { return "speaker.slash" }
+        if darko.isPlaybackMuted { return "speaker.slash" }
         return "speaker.wave.2"
     }
 

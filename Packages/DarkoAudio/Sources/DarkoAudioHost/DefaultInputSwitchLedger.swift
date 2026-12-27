@@ -74,6 +74,9 @@ public final class DefaultInputSwitchLedger {
         }
         let previous = system.defaultInputUID
         guard previous != virtualMicUID else { return .switched }
+        guard previous != nil || !devices.contains(where: { $0.uid != virtualMicUID }) else {
+            return .failed
+        }
         if let previous {
             do {
                 try save(Entry(previousDefaultInputUID: previous, virtualMicUID: virtualMicUID))

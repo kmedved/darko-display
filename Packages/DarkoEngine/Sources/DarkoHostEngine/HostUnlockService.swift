@@ -284,13 +284,14 @@ public final class HostUnlockService {
             report(DarkoUnlockResult(requestID: id, epoch: requestEpoch, result: result, retryAfterSec: retryAfter))
         }
         /// Why the password can't be typed as things stand now, and when to try again; nil: it can.
-        func refusal() -> (UnlockResultCode, retryAfter: UInt16)? {
+        func refusal(requireReady: Bool = false) -> (UnlockResultCode, retryAfter: UInt16)? {
             let screen = refresh()
             guard requestEpoch == epoch else { return (.staleEpoch, 0) }
             guard screen.locked, screen.onConsole else { return (.notLocked, 0) }
             guard UnlockPasswordRules.isTypable(box.request.password) else { return (.invalidPassword, 0) }
             switch unavailability(for: peer, screen: screen) {
-            case (.none, _): return nil
+            case (.none, _):
+                return requireReady && (!screen.displayAwake || !screen.fieldReady) ? (.notReady, 0) : nil
             case let (.rateLimited, retry): return (.rateLimited, retry)
             default: return (.unavailable, 0)
             }
@@ -322,7 +323,7 @@ public final class HostUnlockService {
         // locked again, or another request typed), the lock screen, the setting, the peer and the rate limiter, any of
         // which may have changed while the gate waited.
         guard !Task.isCancelled, stillAllowed() else { return answer(.unavailable) }
-        if let (result, retry) = refusal() { return answer(result, retryAfter: retry) }
+        if let (result, retry) = refusal(requireReady: true) { return answer(result, retryAfter: retry) }
         limiter.recordTyped(key: peer.fingerprint, epoch: epoch)
         unlockNotified = false
         lastWrong = nil

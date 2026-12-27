@@ -121,7 +121,7 @@ struct RemoteMicTests {
         #expect(presentation.composing && !model.remoteMic.isOn)
         presentation.setComposing(false)
         presentation.deckMicHeld()
-        #expect(model.remoteMic.state == .starting && model.darko.audioMuted, "quiet before it opens")
+        #expect(model.remoteMic.state == .starting && model.darko.isPlaybackMuted, "quiet before it opens")
         #expect(await until { model.remoteMic.state == .live } && microphone.starts == 1)
         presentation.deckMicTapped()
         #expect(!model.remoteMic.isOn && !presentation.composing && microphone.stops == 1 && !model.darko.audioMuted)
@@ -155,12 +155,13 @@ struct RemoteMicTests {
             model.setAudioMuted(i % 2 == 0)
             model.remoteMic.start()
             #expect(await until { model.remoteMic.state == .live }, "\(name)")
-            #expect(model.darko.audioMuted)
+            #expect(model.darko.isPlaybackMuted)
+            if name == "route" { model.darko.audioMuted = true }
             // Both sides let the Mac start it: not after this.
             model.macMayStartMic = true
             event(model, microphone)
             #expect(!model.remoteMic.isOn && microphone.stops == 1, "\(name)")
-            #expect(model.darko.audioMuted == (i % 2 == 0), "\(name)")
+            #expect(model.darko.isPlaybackMuted == (i % 2 == 0 || name == "route"), "\(name)")
             model.applyFake(remoteMicCaps: DarkoRemoteMicCaps(flags: Self.ready, mode: .always))
             model.applyFake(remoteMicCaps: DarkoRemoteMicCaps(flags: listening, mode: .always))
             try? await Task.sleep(for: .milliseconds(30))

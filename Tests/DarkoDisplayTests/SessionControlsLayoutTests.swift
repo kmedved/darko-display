@@ -3,6 +3,7 @@
 import DarkoCore
 @testable import DarkoDisplay
 import DuoDerived
+import GlassActCore
 import GlassActWire
 import SwiftUI
 import Testing
@@ -152,15 +153,20 @@ struct SessionControlsLayoutTests {
         model.inputGate.open(to: RecordingSink())
         presentation.trackpad.pressButton(0, time: 1)
         presentation.switchWindow(1)
-        #expect(model.source == .window(id: 2) && model.sharedWindowApp == "Safari")
+        #expect(model.source == .window(id: 1) && model.sharedWindowApp == "Notes")
         #expect(presentation.trackpad.heldButtons.isEmpty, "nothing held goes along")
         #expect(!model.inputGate.isOpen && model.switcher.awaitingPictureForWindowID == 2)
-        // Safari has closed: the Mac answers with its windows, and still shares Notes.
-        model.applyFake(windowList: [Self.window(3, "Mail"), Self.window(1, "Notes")])
-        #expect(model.source == .window(id: 1) && model.sharedWindowApp == "Notes")
+        presentation.switchWindow(1)
+        let grid = TileGrid(width: 1920, height: 1080)
+        model.controller?.onGeometryChanged?(grid)
+        model.controller?.onPictureReady?(grid)
+        #expect(!model.inputGate.isOpen && model.switcher.awaitingPictureForWindowID == 3)
+        // Mail has closed: the Mac answers with its windows and still shares Safari.
+        model.applyFake(windowList: [Self.window(1, "Notes"), Self.window(2, "Safari")])
+        #expect(model.source == .window(id: 2) && model.sharedWindowApp == "Safari")
         #expect(model.switcher.awaitingPictureForWindowID == nil && model.windowChoices == nil)
         #expect(model.inputGate.isOpen)
-        #expect(model.picker.recents.map(\.id) == [1])
+        #expect(model.picker.recents.map(\.id) == [2])
     }
 
     @Test("Home gives the window back and opens the picker; Cancel and Show Full Display return to the display")
@@ -172,6 +178,9 @@ struct SessionControlsLayoutTests {
             model.applyFake(windowList: [Self.window(1, "Notes"), Self.window(2, "Safari")])
             model.chooseSingleWindow()
             model.pickWindow(1)
+            let grid = TileGrid(width: 1920, height: 1080)
+            model.controller?.onGeometryChanged?(grid)
+            model.controller?.onPictureReady?(grid)
             #expect(model.sharesWindow && model.switcher.currentID == 1)
             // The picker over a shared window: cancelled, the window stays.
             model.openWindowPicker()
@@ -199,6 +208,9 @@ struct SessionControlsLayoutTests {
         model.applyFake(windowList: [Self.window(1, "Notes"), Self.window(2, "Safari")])
         model.chooseSingleWindow()
         model.pickWindow(1)
+        let grid = TileGrid(width: 1920, height: 1080)
+        model.controller?.onGeometryChanged?(grid)
+        model.controller?.onPictureReady?(grid)
         #expect(model.windowAa == 1.0 && model.view == .fit)
         #expect(model.windowPane == model.pane)
         // Between windows the person's own choice stands.
@@ -221,27 +233,66 @@ struct SessionControlsLayoutTests {
         model.applyFake(windowList: [Self.window(1, "Notes")])
         model.chooseSingleWindow()
         model.pickWindow(1)
+        let grid = TileGrid(width: 1920, height: 1080)
+        model.controller?.onGeometryChanged?(grid)
+        model.controller?.onPictureReady?(grid)
         #expect(model.windowAa == 1.0 && model.geometryFrozen && model.geometryGuard.lastSent == nil)
     }
 
     @Test("A launched app's window is the one shared; a launch without one says so and keeps the picker")
-    func launchedWindowIsShared() throws {
+    func launchedWindowIsShared() async throws {
         let (model, _) = live("launch", layout: .pad)
         defer { model.disconnect() }
         model.chooseSingleWindow()
-        model.applyFake(windowList: [])
+        model.applyFake(windowList: [Self.window(1, "Safari")])
         let notes = try #require(DarkoAppEntry(bundleID: "com.apple.Notes", name: "Notes"))
         model.launch(notes) // no Host behind this controller: nothing goes
         #expect(model.launchingApp == nil && model.launchProblem != nil)
-        let token = UInt16(1)
-        model.applyFake(launched: DarkoAppLaunchResult(token: token &+ 7, status: .ok, windowID: 5))
+        model.applyFake(launched: DarkoAppLaunchResult(token: 1, status: .ok, windowID: 5))
+        #expect(!model.sharesWindow, "the send failed")
+        let controller = try #require(model.controller)
+        controller.queue.sync {
+            let hello = DarkoExtMessage.extHello(DarkoExtHello(features: .appLaunch))
+            controller.engine.onDarkoExtension?(hello.sub, hello.encodePayload())
+        }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        model.launch(notes)
+        model.applyFake(launched: DarkoAppLaunchResult(token: 1, status: .ok, windowID: 5))
         #expect(!model.sharesWindow, "another launch's answer")
-        model.applyFake(launched: DarkoAppLaunchResult(token: token, status: .launchedNoWindow, appName: "Notes"))
+        model.applyFake(launched: DarkoAppLaunchResult(token: 2, status: .launchedNoWindow, appName: "Notes"))
         #expect(!model.sharesWindow && model.launchProblem?.contains("Notes") == true)
-        model.applyFake(launched: DarkoAppLaunchResult(token: token, status: .ok, windowID: 5, appName: "Notes",
+        model.launch(notes)
+        let grid = TileGrid(width: 1920, height: 1080)
+        controller.onGeometryChanged?(grid)
+        model.applyFake(launched: DarkoAppLaunchResult(token: 3, status: .ok, windowID: 5, appName: "Notes",
                                                        windowTitle: "Ideas"))
+        controller.onPictureReady?(grid)
         #expect(model.source == .window(id: 5) && model.sharedWindowApp == "Notes" && model.sharedWindowTitle == "Ideas")
         #expect(model.windowChoices == nil && model.switcher.currentID == 5 && model.picker.recents.map(\.id) == [5])
+        model.pickWindow(1)
+        controller.onGeometryChanged?(grid)
+        controller.onPictureReady?(grid)
+        model.pickWindow(5)
+        #expect(model.switcher.awaitingPictureForWindowID == 5)
+        controller.onGeometryChanged?(grid)
+        controller.onPictureReady?(grid)
+        // Chosen after the launch: the Mac shares that one, whatever it says of the launch.
+        model.openWindowPicker()
+        model.launch(notes)
+        model.pickWindow(1)
+        model.applyFake(launched: DarkoAppLaunchResult(token: 4, status: .ok, windowID: 7))
+        controller.onGeometryChanged?(grid)
+        controller.onPictureReady?(grid)
+        #expect(model.source == .window(id: 1) && model.switcher.confirmedID == 1)
+        // Cancelled here only: the Mac shares the window all the same, and this device says so.
+        model.openWindowPicker()
+        model.launch(notes)
+        model.cancelWindowPicker()
+        #expect(model.launchingApp == nil && model.source == .window(id: 1))
+        controller.onGeometryChanged?(grid)
+        model.applyFake(launched: DarkoAppLaunchResult(token: 5, status: .ok, windowID: 7, appName: "Notes"))
+        controller.onPictureReady?(grid)
+        #expect(model.source == .window(id: 7) && model.switcher.confirmedID == 7 && model.sharedWindowApp == "Notes")
     }
 
     // MARK: Stop Agent

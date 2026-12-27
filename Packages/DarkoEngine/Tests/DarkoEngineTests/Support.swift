@@ -577,11 +577,16 @@ final class Gate {
     }
 }
 
-/// What a handler reads as it stands then (main).
-@MainActor
-final class Flag {
-    var value: Bool
-    init(_ value: Bool) { self.value = value }
+/// What a handler reads as it stands then, from either queue.
+final class Flag: Sendable {
+    private let state: OSAllocatedUnfairLock<Bool>
+
+    var value: Bool {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
+    }
+
+    init(_ value: Bool) { state = OSAllocatedUnfairLock(initialState: value) }
 }
 
 // MARK: - The rig

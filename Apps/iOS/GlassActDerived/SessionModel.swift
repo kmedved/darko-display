@@ -315,16 +315,22 @@ final class SessionModel {
     /// The picker is up and its windows are still on their way.
     private(set) var windowsLoading = false
     private(set) var switcher = WindowSwitcher()
-    /// The picked window's picture never came: input opens again all the same.
+    /// The new window is named only when its picture arrives.
+    private var pendingWindow: WindowPickerState.Window?
     @ObservationIgnored private var pictureWait: Task<Void, Never>?
     private static let pictureWaitSeconds: TimeInterval = 6
     /// The app being opened on the Mac for its window, and why the last one didn't show one.
     private(set) var launchingApp: DarkoAppEntry?
     private(set) var launchProblem: String?
     @ObservationIgnored private var launchWait: Task<Void, Never>?
+    /// The Mac may still share the opened app's window: its answer hasn't come, and no other window was chosen since.
+    /// Also after Cancel here, which the Mac doesn't hear of.
+    @ObservationIgnored private var launchUnanswered = false
+    @ObservationIgnored private var launchCanvasChanged = false
     /// Longer than the Mac waits for the app's window.
     private static let launchWaitSeconds: TimeInterval = 15
     @ObservationIgnored private var appListToken: UInt16 = 0
+    @ObservationIgnored private var appListNeeded = false
     @ObservationIgnored private var appLaunchToken: UInt16 = 0
     /// The Duo cover's touchable area: the pane a window is sized for there.
     @ObservationIgnored private var coverPane = CGSize.zero
@@ -342,7 +348,6 @@ final class SessionModel {
     /// What has this device's microphone open: the Mac's sound here is muted meanwhile, and as it was before after.
     enum MicrophoneUser { case dictation, remoteMic }
     private(set) var microphoneUsers: Set<MicrophoneUser> = []
-    @ObservationIgnored private var mutedBeforeMicrophone = false
 
     static let leftHandedDeckKey = "darko.ios.leftHandedDeck"
     static let deckMicDictatesKey = "darko.ios.deckMicDictates"
@@ -974,7 +979,8 @@ final class SessionModel {
 
     private func sendWindowAa() {
         let pane = windowPane
-        guard case let .window(id?) = source, hostSupportsWindowAa, pane.width > 0, pane.height > 0 else { return }
+        guard phase == .inSession, pendingWindow == nil, launchingApp == nil, case let .window(id?) = source,
+              hostSupportsWindowAa, pane.width > 0, pane.height > 0 else { return }
         let enabled = windowAa != nil
         guard enabled || windowAaFitSent else { return }
         windowAaSeq &+= 1
@@ -1517,6 +1523,7 @@ final class SessionModel {
         // The Mac's menus once `.menuBar` is in force; the curtain the saved Mac asks for once
         // `.privacyCurtain` is; the picture may have shown (Strict Lossless's first exact keyframe).
         menus.featuresChanged(menuBar: darko.activeFeatures.contains(.menuBar))
+        requestAppsIfReady()
         curtain.extHelloArrived(fingerprint: observedHostKey, curtainOnConnect: savedRecord?.curtainOnConnect == true)
         pip.refresh()
         watchDarko(generation)
@@ -1561,6 +1568,7 @@ final class SessionModel {
         darko.onAppLaunchResult = { [weak self] result in self?.appLaunchEnded(result) }
         darko.onHumanTextResult = { [weak self] result in self?.compose.answered(result) }
         dictation.onText = { [weak self] text, final in self?.compose.dictated(text, final: final) }
+        dictation.onEnd = { [weak self] in self?.compose.endDictation() }
         dictation.onStart = { [weak self] in
             self?.remoteMic.end(.dictationStarted)
             DeviceMicrophone.stopCurrentForDictation()
@@ -1621,7 +1629,7 @@ final class SessionModel {
     }
 
     private var blocksInputForPicture: Bool {
-        darko.shouldBlockInput || switcher.awaitingPictureForWindowID != nil
+        darko.shouldBlockInput || switcher.awaitingPictureForWindowID != nil || launchingApp != nil
     }
 
     /// A directory entry's display choices follow the Host to this device.
@@ -1695,7 +1703,13 @@ final class SessionModel {
             case .requestWindowList:
                 if phase != .inSession { phase = .choosingWindow }
                 requestWindows()
-            case .presentFullDisplay, .presentPickedWindow:
+            case .presentFullDisplay:
+                if sharesWindow {
+                    windowSharingEnded()
+                    keepSource(.window(id: nil))
+                }
+                presentOnFirstPicture()
+            case .presentPickedWindow:
                 presentOnFirstPicture()
             }
         }
@@ -1715,8 +1729,12 @@ final class SessionModel {
 
     /// A picture is in the canvas: show the session if it was waiting for one.
     private func pictureReady(_ grid: TileGrid) {
-        if switcher.pictureReady() {
+        if let window = pendingWindow, switcher.pictureReady() {
             pictureWait?.cancel()
+            pendingWindow = nil
+            windowShared(window.id, app: window.app, title: window.title)
+            if let next = switcher.takeQueuedPick() { pickWindow(next) }
+            apply([.presentPickedWindow])
             syncInputGate()
         }
         guard awaitingPicture else { return }
@@ -1740,11 +1758,10 @@ final class SessionModel {
 
     private func geometryChanged(_ grid: TileGrid) {
         switcher.canvasChanged()
+        if launchUnanswered { launchCanvasChanged = true }
         if phase == .inSession {
             self.grid = grid
             gridGeneration += 1
-        } else if let action = windowFlow.receivedGeometryChanged(canvasOpen: false) {
-            apply([action])
         }
     }
 
@@ -1753,12 +1770,23 @@ final class SessionModel {
     }
 
     private func windowListArrived(_ windows: [WireWindow]) {
+        guard !macPictureLocked else { return }
         openWindows = windows
         picker.setWindows(windows.map { .init(id: $0.windowID, app: $0.appName, title: $0.title) })
-        // The window just picked had closed: the one shared before it still is, or another is picked.
-        let refused = switcher.listed(windows.map(\.windowID))
-        if refused { pickRefused() }
-        guard windowFlow.receivedWindowList() || windowChoices != nil || (refused && !sharesWindow) else { return }
+        let ids = windows.map(\.windowID)
+        let action = windowFlow.receivedWindowList(ids)
+        if switcher.listed(ids) { pickRefused() }
+        if case .restoreWindow(let id) = action {
+            windowsLoading = false
+            switcher.stopped()
+            pickWindow(id)
+            return
+        }
+        if action == .showPicker, sharesWindow, phase != .inSession {
+            windowSharingEnded()
+            keepSource(.window(id: nil))
+        }
+        guard action == .showPicker || windowChoices != nil else { return }
         windowsLoading = false
         windowChoices = windows
         // The window picker covers Picture in Picture.
@@ -1913,6 +1941,7 @@ final class SessionModel {
         if !keepWindowChoice {
             windowFlow.reset() // the next Connect re-picks a window
             windowSharingEnded()
+            if source.isWindow { source = .window(id: nil) }
             openWindows = []
             picker = WindowPickerState()
             switcher = WindowSwitcher()
@@ -1953,9 +1982,12 @@ final class SessionModel {
         displayPicker = DisplayPicker()
         windowChoices = nil
         windowsLoading = false
+        appListNeeded = false
         pictureWait?.cancel()
-        switcher.settle()
+        pendingWindow = nil
+        switcher.discardPending()
         endLaunch()
+        launchUnanswered = false
         dictation.cancel()
         sendsScrollPhases = false
         contentPausedForPicker = false
@@ -2005,7 +2037,7 @@ final class SessionModel {
 
     // MARK: - Single Window picker
 
-    /// A window is shared, or was just picked (not while one is still to be chosen).
+    /// A window's picture has arrived.
     var sharesWindow: Bool { if case .window(id: .some) = source { true } else { false } }
 
     /// The session controls this connection's Host offers.
@@ -2025,12 +2057,18 @@ final class SessionModel {
         windowsLoading = true
         controller?.requestWindowList()
         appListToken &+= 1
-        darko.sendAppListRequest(token: appListToken)
+        appListNeeded = true
+        requestAppsIfReady()
+    }
+
+    private func requestAppsIfReady() {
+        guard appListNeeded, !macPictureLocked, windowChoices != nil || windowFlow.windowListRequested else { return }
+        if darko.sendAppListRequest(token: appListToken) { appListNeeded = false }
     }
 
     /// The picker over a shared window, at once with what was last listed.
     func openWindowPicker() {
-        guard controller != nil, phase == .inSession else { return }
+        guard controller != nil, phase == .inSession, !macPictureLocked else { return }
         showPicker()
         requestWindows()
     }
@@ -2047,16 +2085,25 @@ final class SessionModel {
         guard let window = openWindows.first(where: { $0.windowID == id }) else { return }
         endLaunch()
         guard switcher.pick(id) else {
-            // The one shared already.
+            // Already shared, or queued behind a pick.
             if sharesWindow { windowChoices = nil }
+            syncInputGate()
             return
         }
+        launchUnanswered = false
         // The log names the window by its number only: never its app or its title (they say what's on the Mac).
         note("sharing window \(id)…")
         // Nothing held goes on in the new window, and nothing is tapped into it before it shows.
         onReleaseHeldInput?()
+        windowAaWork?.cancel()
+        pendingWindow = .init(id: id, app: window.appName, title: window.title)
+        windowChoices = nil
+        windowFlow.cancelledPicker()
+        if phase != .inSession {
+            awaitingPicture = false
+            phase = .loadingPicture
+        }
         syncInputGate()
-        windowShared(id, app: window.appName, title: window.title)
         controller?.selectWindow(id)
         waitForPicture()
     }
@@ -2069,8 +2116,14 @@ final class SessionModel {
     private func waitForPicture() {
         pictureWait?.cancel()
         pictureWait = after(Self.pictureWaitSeconds) { [weak self] in
-            self?.switcher.settle()
-            self?.syncInputGate()
+            guard let self else { return }
+            // A silent Mac may still switch. Confirm the last shown window on a fresh connection.
+            if switcher.confirmedID == nil {
+                windowSharingEnded()
+                windowFlow.reset()
+                keepSource(.window(id: nil))
+            }
+            reconnectNow()
         }
     }
 
@@ -2107,6 +2160,7 @@ final class SessionModel {
     /// No window is shared any more (Home, the full display, the Mac's lock, another Source).
     private func windowSharingEnded() {
         switcher.stopped()
+        pendingWindow = nil
         pictureWait?.cancel()
         windowAaWork?.cancel()
         windowAaFitSent = false
@@ -2119,13 +2173,20 @@ final class SessionModel {
     /// The Mac didn't share the window picked: back to the one it still shares, or to choosing.
     private func pickRefused() {
         pictureWait?.cancel()
-        syncInputGate()
-        guard let id = switcher.currentID, let window = openWindows.first(where: { $0.windowID == id }) else {
+        pendingWindow = nil
+        if let next = switcher.takeQueuedPick() { pickWindow(next) }
+        guard switcher.awaitingPictureForWindowID == nil else { return }
+        if switcher.confirmedID == nil {
+            windowSharingEnded()
             keepSource(.window(id: nil))
+            windowFlow.reopenPicker()
             if phase != .inSession { phase = .choosingWindow }
-            return
+            showPicker()
+            requestAppsIfReady()
+        } else {
+            scheduleWindowAa()
         }
-        windowShared(id, app: window.appName, title: window.title)
+        syncInputGate()
     }
 
     /// Home: the Mac takes its window back (its own size and place, at once: `WindowAction.endSession`), and the picker
@@ -2143,6 +2204,7 @@ final class SessionModel {
         onReleaseHeldInput?()
         controller?.releaseHeldInput()
         controller?.windowControl(action: WindowAction.endSession)
+        launchUnanswered = false
         windowSharingEnded()
     }
 
@@ -2157,7 +2219,10 @@ final class SessionModel {
         guard windowChoices != nil else { return }
         windowChoices = nil
         endLaunch()
-        if sharesWindow { return } // it stays shared
+        if sharesWindow {
+            syncInputGate()
+            return
+        }
         windowFlow.cancelledPicker()
         if phase == .inSession {
             // Still sharing the whole display: back to the display Source it was.
@@ -2166,6 +2231,7 @@ final class SessionModel {
             keepSource(SourceViewRules.normalized(source: sourceBeforeWindow ?? .display(.fitted(aa: aa)), view: view))
             // A session that began with a window has asked the Mac for no geometry yet.
             applyGeometry(reconnectIfNeeded: true)
+            syncInputGate()
         } else {
             cancel()
         }
@@ -2174,13 +2240,13 @@ final class SessionModel {
     // MARK: Opening one of the Mac's apps
 
     private func appListArrived(_ list: DarkoAppList) {
-        guard list.token == appListToken, list.status == .ok else { return }
+        guard !macPictureLocked, list.token == appListToken, list.status == .ok else { return }
         picker.setApps(list.apps)
     }
 
     /// Opens an app on the Mac; its window is the one shared once it has one.
     func launch(_ app: DarkoAppEntry) {
-        guard launchingApp == nil else { return }
+        guard launchingApp == nil, pendingWindow == nil else { return }
         appLaunchToken &+= 1
         launchProblem = nil
         guard let launch = DarkoAppLaunch(token: appLaunchToken, shareWindow: true, bundleID: app.bundleID),
@@ -2190,9 +2256,13 @@ final class SessionModel {
         }
         note("opening an app on the Mac…")
         launchingApp = app
+        launchUnanswered = true
+        launchCanvasChanged = false
+        syncInputGate()
         launchWait = after(Self.launchWaitSeconds) { [weak self] in
             self?.endLaunch()
             self?.launchProblem = "The Mac didn’t answer. Try again."
+            self?.syncInputGate()
         }
     }
 
@@ -2202,21 +2272,37 @@ final class SessionModel {
     }
 
     private func appLaunchEnded(_ result: DarkoAppLaunchResult) {
-        guard result.token == appLaunchToken else { return }
+        guard result.token == appLaunchToken, launchUnanswered else { return }
+        launchUnanswered = false
         let app = result.appName.isEmpty ? launchingApp?.name ?? "The app" : result.appName
+        let cancelled = launchingApp == nil
         endLaunch()
         guard result.status == .ok, result.windowID != 0 else {
+            if cancelled { return }
             launchProblem = Self.launchProblem(result.status, app: app)
             if result.status == .launchedNoWindow, windowChoices != nil { requestWindows() }
+            syncInputGate()
             return
         }
-        // The Mac shares it already, whatever became of the picker meanwhile.
+        let id = result.windowID
+        if !openWindows.contains(where: { $0.windowID == id }) {
+            openWindows.append(WireWindow(windowID: id, appName: app, title: result.windowTitle,
+                                          thumbFormat: WindowThumbFormat.none, thumbWidth: 0, thumbHeight: 0, thumb: []))
+        }
         onReleaseHeldInput?()
-        switcher.adopt(result.windowID, pictureShown: controller?.hasPictureNow ?? true)
+        let pictureShown = launchCanvasChanged && controller?.hasPictureNow == true
+        switcher.adopt(id, canvasChanged: launchCanvasChanged, pictureShown: pictureShown)
+        windowChoices = nil
+        if pictureShown {
+            windowShared(id, app: app, title: result.windowTitle)
+            apply([.presentPickedWindow])
+        } else {
+            pendingWindow = .init(id: id, app: app, title: result.windowTitle)
+            windowFlow.cancelledPicker()
+            if phase != .inSession { phase = .loadingPicture }
+            waitForPicture()
+        }
         syncInputGate()
-        windowShared(result.windowID, app: app, title: result.windowTitle)
-        if switcher.awaitingPictureForWindowID != nil { waitForPicture() }
-        apply([.presentPickedWindow])
     }
 
     static func launchProblem(_ status: DarkoAppLaunchStatus, app: String) -> String? {
@@ -2283,12 +2369,11 @@ final class SessionModel {
     /// closed it (one may still be closing it as the other opens it).
     private func microphone(_ user: MicrophoneUser, _ open: Bool) {
         if open {
-            if microphoneUsers.isEmpty { mutedBeforeMicrophone = darko.audioMuted }
             microphoneUsers.insert(user)
-            darko.audioMuted = true
-        } else if microphoneUsers.remove(user) != nil, microphoneUsers.isEmpty {
-            darko.audioMuted = mutedBeforeMicrophone
+        } else {
+            microphoneUsers.remove(user)
         }
+        darko.setMicrophoneMuted(!microphoneUsers.isEmpty)
     }
 
     // MARK: - This device as the Mac's microphone
@@ -2333,7 +2418,20 @@ final class SessionModel {
     private func sendRemoteMicAudio(_ audio: DarkoRemoteMicAudio) -> Bool { darko.sendRemoteMicAudio(audio) }
 
     private func macLockMayHaveChanged() {
-        if macPictureLocked { remoteMic.end(.macLocked) } else { remoteMic.startForMacIfAllowed() }
+        if macPictureLocked {
+            windowChoices = nil
+            openWindows = []
+            picker = WindowPickerState()
+            windowsLoading = false
+            appListNeeded = false
+            appListToken &+= 1
+            endLaunch()
+            launchUnanswered = false
+            launchProblem = nil
+            remoteMic.end(.macLocked)
+        } else {
+            remoteMic.startForMacIfAllowed()
+        }
     }
 
     private func hostNoticeChanged(_ code: UInt8) {
@@ -2344,11 +2442,13 @@ final class SessionModel {
         switch code {
         case HostNotice.sessionOffScreen, HostNotice.screenLocked, HostNotice.none:
             // A locked Mac shares its display (the lock screen) in the window's place.
-            if code == HostNotice.screenLocked, sharesWindow {
+            if code == HostNotice.screenLocked, sharesWindow || pendingWindow != nil {
                 windowSharingEnded()
                 keepSource(.window(id: nil))
             }
+            if code == HostNotice.screenLocked { _ = switcher.listed([]) }
             apply(windowFlow.receivedHostNotice(code, canvasOpen: phase == .inSession))
+            syncInputGate()
         default:
             break // a newer host's notice this viewer doesn't know
         }

@@ -235,6 +235,31 @@ extension DarkoEngineTests {
         return results
     }
 
+    @Test func autoUnlockRequiresAnAwakeDisplayAndReadyFieldAtCommit() async throws {
+        for displaySleeps in [false, true] {
+            let mac = FakeMac(), peer = DarkoPeer(fingerprint: "last-look")
+            let service = mac.makeService()
+            mac.screen.locked = true
+            mac.correctPassword = Array("right".utf8)
+            service.lockChanged(locked: true)
+            let request = try #require(DarkoUnlockRequest(requestID: 1, epoch: service.epoch,
+                                                          password: mac.correctPassword))
+            var lastLook: TimeInterval?
+            var results: [UnlockResultCode] = []
+            await service.handle(UnlockRequestBox(request), peer: peer, stillAllowed: {
+                if mac.clock == lastLook {
+                    if displaySleeps { mac.screen.displayAwake = false } else { mac.screen.fieldReady = false }
+                }
+                lastLook = mac.clock
+                return true
+            }, report: { results.append($0.result) })
+            #expect(results == [.notReady] && mac.typed.isEmpty)
+            mac.screen.displayAwake = true
+            mac.screen.fieldReady = true
+            #expect(try await unlockAttempt(service, peer: peer, id: 2, password: "right") == [.typed, .unlocked])
+        }
+    }
+
     /// The lock screen takes 10 s to go after the right password (displays waking, FileVault): judged within the
     /// 12 s, `unlocked`, no strike and no cooldown.
     @Test func fable_autoUnlock_slowCorrectUnlockIsNoMiss() async throws {
@@ -884,14 +909,58 @@ extension DarkoEngineTests {
     }
 
     /// The lease queue's own watchdog: with the Viewer silent, a held button is let go of on the engine queue, once.
-    @Test func m2_inputLease_theLeaseQueueFindsHeldInputOverdue() async throws {
+    @Test(arguments: [false, true])
+    func m2_inputLease_theLeaseQueueFindsHeldInputOverdue(releasedMeanwhile: Bool) async throws {
         var options = Rig.options
         options.inputLeaseAutoHeartbeat = true
-        let rig = Rig("leaseQueueWatchdog", options: options, sendControl: { _ in })
+        let sent = Log<Data>()
+        let rig = Rig("leaseQueueWatchdog\(releasedMeanwhile)", options: options, arrivalsOnClock: true,
+                      sendControl: { sent.append($0) })
         try await rig.startAndOpen()
         #expect(rig.send(DarkoInputKind.buttonDown, x: 10, y: 20, a: 1))
         #expect(await rig.until { rig.host.inputLeaseStatus?.heldButtons == [0] })
         rig.silence(true)
+
+        // An echo got to the transport before the deadline, but still waits behind an encode tick.
+        try #require(await rig.until { !sent.all.isEmpty })
+        var deframer = ControlDeframer()
+        deframer.append(try #require(sent.all.last))
+        guard case let .message(.darkoExtension(sub, body))? = deframer.next(),
+              case let .inputLease(lease)? = DarkoExtMessage.decode(sub: sub, payload: body[...]) else {
+            Issue.record("The lease heartbeat sent no lease")
+            return
+        }
+        let echo = DarkoExtMessage.inputLeaseAck(DarkoInputLeaseAck(echoing: lease))
+        let bytes = Data(ControlMessage.darkoExtension(sub: echo.sub, body: echo.encodePayload()).encoded())
+        let engine = rig.onQueue { $0.host }, clock = rig.clock
+        let limit = UInt64(try #require(rig.host.inputLeaseStatus?.heldInputMaxAgeMs))
+        let arrivedUS = clock.nowUS + limit * 500
+        let finishTick = DispatchSemaphore(value: 0)
+        rig.queue.async {
+            _ = finishTick.wait(timeout: .now() + 3)
+            engine.handleControl(bytes, nowUS: arrivedUS)
+        }
+        clock.advance(ms: limit + 10)
+        let firstLook = sent.all.count + 2
+        let deadline = ContinuousClock.now + .seconds(2)
+        while sent.all.count < firstLook, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        if releasedMeanwhile {
+            // The person lets go on the Host's input queue, which doesn't wait for the tick: refused, and never said again.
+            #expect(engine.onFilterInputAt?(DarkoInputKind.buttonUp, 10, 20, 1, 0, clock.nowUS) == false)
+            finishTick.signal()
+            #expect(await rig.until { rig.synthetic == [TestInput(kind: 3, x: 10, y: 20, a: 1, b: 0)] },
+                    "the echo doesn't leave the button down")
+            #expect(rig.host.inputLeaseStatus?.heldButtons == [])
+            return rig.end()
+        }
+        finishTick.signal()
+        #expect(sent.all.count >= firstLook, "the lease queue looked while the echo waited")
+        await rig.idle(0.25)
+        #expect(rig.synthetic.isEmpty && rig.host.inputLeaseStatus?.heldButtons == [0])
+
+        // With no echo in flight this time, the same latch releases the button, once.
         rig.clock.advance(ms: 1_000)
         #expect(await rig.until { !rig.synthetic.isEmpty })
         await rig.idle(0.4)

@@ -17,11 +17,13 @@ extension DarkoEngineTests {
     /// the Mac locked or not, and its new status is the answer.
     @Test func dec07_agentControl_aPersonStopsTheAgent() async throws {
         let rig = Rig("agentStop")
-        var actions: [DarkoAgentAction] = []
-        rig.host.onAgentControl = { action in
+        let actions = Log<DarkoAgentAction>()
+        rig.host.onAgentControl = { [host = rig.host] action in
             actions.append(action)
-            rig.host.sendAgentStatus(DarkoAgentStatus(flags: action == .pause ? [.active, .paused] : .active,
+            DispatchQueue.main.async {
+                host.sendAgentStatus(DarkoAgentStatus(flags: action == .pause ? [.active, .paused] : .active,
                                                       label: "claude", reason: action == .pause ? "stopped" : ""))
+            }
         }
         rig.host.sendAgentStatus(DarkoAgentStatus(flags: [.active, .allowControl], label: "claude"))
         try await rig.startAndOpen()
@@ -31,11 +33,11 @@ extension DarkoEngineTests {
         rig.host.screenLockChanged(true)
         #expect(rig.viewer.sendAgentControl(.pause))
         #expect(await rig.until { rig.viewer.agentStatus?.paused == true })
-        #expect(actions == [.pause] && rig.viewer.agentStatus?.reason == "stopped")
+        #expect(actions.all == [.pause] && rig.viewer.agentStatus?.reason == "stopped")
         #expect(rig.viewer.agentStatus?.canStop == true)
         #expect(rig.viewer.sendAgentControl(.resume))
         #expect(await rig.until { rig.viewer.agentStatus?.paused == false })
-        #expect(actions == [.pause, .resume])
+        #expect(actions.all == [.pause, .resume])
 
         rig.end()
         #expect(rig.viewer.agentStatus == nil, "gone with the connection")
@@ -46,8 +48,8 @@ extension DarkoEngineTests {
     @Test func dec07_agentControl_refusedForViewOnlyAndAgents() async throws {
         for peer in Self.restricted {
             let rig = Rig("agentRefused", peer: peer)
-            var asked = 0
-            rig.host.onAgentControl = { _ in asked += 1 }
+            let asked = Log<DarkoAgentAction>()
+            rig.host.onAgentControl = { asked.append($0) }
             rig.host.sendAgentStatus(DarkoAgentStatus(flags: [.active, .canStop], label: "claude"))
             try await rig.startAndOpen()
             #expect(await rig.until { rig.viewer.agentStatus != nil })
@@ -55,14 +57,14 @@ extension DarkoEngineTests {
             let sent = rig.toViewer(DarkoAgentStatus.sub)
             #expect(rig.viewer.sendAgentControl(.pause))
             #expect(await rig.until { rig.toViewer(DarkoAgentStatus.sub) == sent + 1 }, "answered")
-            #expect(asked == 0 && rig.viewer.agentStatus?.paused == false)
+            #expect(asked.all.isEmpty && rig.viewer.agentStatus?.paused == false)
             rig.end()
         }
 
         let rig = Rig("agentDemoted")
-        var asked = 0
+        let asked = Log<DarkoAgentAction>()
         let viewOnly = Flag(false)
-        rig.host.onAgentControl = { _ in asked += 1 }
+        rig.host.onAgentControl = { asked.append($0) }
         rig.host.isPeerViewOnly = { _ in viewOnly.value }
         rig.host.sendAgentStatus(DarkoAgentStatus(flags: .active))
         try await rig.startAndOpen()
@@ -70,7 +72,7 @@ extension DarkoEngineTests {
         viewOnly.value = true
         #expect(rig.viewer.sendAgentControl(.pause))
         #expect(await rig.until { rig.viewer.agentStatus?.canStop == false })
-        #expect(asked == 0)
+        #expect(asked.all.isEmpty)
         rig.end()
     }
 
@@ -110,7 +112,10 @@ extension DarkoEngineTests {
         func refusals(_ rig: Rig, raw: Bool = false) async -> (DarkoAppListStatus?, DarkoAppLaunchStatus?) {
             var asked = 0
             rig.host.onAppListRequest = { asked += 1; return Self.apps(3) }
-            rig.host.onAppLaunch = { asked += 1; return DarkoAppLaunchResult(token: $0.token, status: .ok) }
+            rig.host.onAppLaunch = { launch, _ in
+                asked += 1
+                return DarkoAppLaunchResult(token: launch.token, status: .ok)
+            }
             if raw {
                 rig.sendRaw(.appListRequest(DarkoAppListRequest(token: 1)))
                 rig.sendRaw(.appLaunch(launch))
@@ -159,11 +164,12 @@ extension DarkoEngineTests {
     /// lock cancels it too, and its answer names nothing; the session's end cancels it, and nothing is sent.
     @Test func dec07_appLaunch_oneAtATimeAndNeverAcrossALock() async throws {
         let rig = Rig("appLaunch")
-        let gates = [UInt16: Gate](uniqueKeysWithValues: (2 ... 5).map { ($0, Gate()) })
+        let gates = [UInt16: Gate](uniqueKeysWithValues: (2 ... 6).map { ($0, Gate()) })
         var cancelled: [UInt16] = []
-        rig.host.onAppLaunch = { launch in
+        rig.host.onAppLaunch = { launch, mayShare in
             if let gate = gates[launch.token] { await gate.wait() }
             if Task.isCancelled { cancelled.append(launch.token) }
+            if !mayShare() { return DarkoAppLaunchResult(token: launch.token, status: .launchedNoWindow) }
             return DarkoAppLaunchResult(token: 999, status: .ok, windowID: 70, appName: "Notes", windowTitle: "Ideas")
         }
         func launch(_ token: UInt16) throws {
@@ -194,12 +200,19 @@ extension DarkoEngineTests {
         #expect(await rig.until { rig.launchResults.count == 4 })
         #expect(rig.launchResults.last == DarkoAppLaunchResult(token: 4, status: .locked) && cancelled == [2, 4])
 
+        try launch(6)
+        #expect(await rig.until { gates[6]?.waiters == 1 })
+        rig.onQueue { $0.host.onDisplaySelect?(7, false, 0, 0) }
+        gates[6]?.open()
+        #expect(await rig.until { rig.launchResults.count == 5 })
+        #expect(rig.launchResults.last == DarkoAppLaunchResult(token: 6, status: .launchedNoWindow))
+
         try launch(5)
         #expect(await rig.until { gates[5]?.waiters == 1 })
         rig.host.sessionEnded()
         gates[5]?.open()
         #expect(await rig.until { cancelled == [2, 4, 5] })
-        #expect(rig.launchResults.count == 4)
+        #expect(rig.launchResults.count == 5)
         rig.end()
     }
 
@@ -209,6 +222,26 @@ extension DarkoEngineTests {
     private struct Typed: Equatable, Sendable {
         var text: String
         var pressReturn: Bool
+    }
+
+    @Test func composedTextAndPausePrecedeInputInTheSameRead() async throws {
+        let rig = Rig("orderedInput")
+        let events = Log<String>()
+        rig.host.onHumanText = { _, _ in events.append("composed text"); return true }
+        rig.host.onAgentControl = { _ in events.append("pause") }
+        rig.onQueue { $0.host.onInput = { _, _, _, _, _ in events.append("input") } }
+        try await rig.startAndOpen()
+        rig.holdViewerSends()
+        #expect(rig.viewer.sendHumanText(try #require(DarkoHumanTextSend(seq: 1, text: "text", pressReturn: false))))
+        #expect(rig.send(DarkoInputKind.move, x: 10, y: 20))
+        #expect(rig.viewer.sendAgentControl(.pause))
+        #expect(rig.send(DarkoInputKind.agentFlag | DarkoInputKind.move, x: 10, y: 20))
+        rig.runQueueOnly(ms: 100)
+        #expect(events.all.isEmpty)
+        rig.releaseViewerSends()
+        #expect(await rig.until { events.all.count == 4 })
+        #expect(events.all == ["composed text", "input", "pause", "input"])
+        rig.end()
     }
 
     /// A person's text, stamped with a fresh lease, is typed once and answered; an empty Send is Return. Never through
@@ -315,12 +348,12 @@ extension DarkoEngineTests {
         rig.end()
         #expect(!rig.viewer.hostSecureInputActive)
 
-        var looks = 0
+        let looks = Log<Bool>()
         let older = Rig("secureInputOff", viewerFeatures: DarkoFeatures.all.subtracting(.humanText),
-                        isSecureInput: { looks += 1; return true })
+                        isSecureInput: { looks.append(true); return true })
         try await older.startAndOpen()
         await older.idle(0.2)
-        #expect(looks == 0 && older.toViewer(DarkoSecureInputState.sub) == 0)
+        #expect(looks.all.isEmpty && older.toViewer(DarkoSecureInputState.sub) == 0)
         older.end()
     }
 }

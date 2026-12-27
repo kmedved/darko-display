@@ -82,6 +82,9 @@ public struct ComposeTextState: Equatable, Sendable {
         draft += guess
     }
 
+    /// Keep the words already in the draft when this dictation ends.
+    public mutating func endDictation() { guess = "" }
+
     /// The Mac's answer. A text it didn't type goes back into an empty draft, to send again.
     public mutating func answered(_ result: DarkoHumanTextResult) {
         guard let message = pending, message.seq == result.seq else { return }
