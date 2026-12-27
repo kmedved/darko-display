@@ -48,8 +48,11 @@ enum MacPower {
         case .unreachable: return unreachable
         case .answer(.notAllowed): return Result(done: false, message: "This device can only watch \(name).")
         case .unsupported: return Result(done: false, message: "Update Darko Host on \(name) to use this.")
-        case .answer(.failed), .answer(.unknownCommand), .failed:
+        case .answer(.failed), .answer(.unknownCommand):
             return Result(done: false, message: "\(name) couldn't do that.")
+        case .failed:
+            // Sent, and the answer never came.
+            return Result(done: false, message: "\(name) didn't confirm. It may have worked.")
         }
     }
 }
