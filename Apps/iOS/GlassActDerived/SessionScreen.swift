@@ -197,6 +197,7 @@ struct ConnectionInfo: View {
     @State private var settingsFor: HostRecordV1?
     @State private var showingDiagnostics = false
     @Environment(\.appLocked) private var appLocked
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -232,7 +233,7 @@ struct ConnectionInfo: View {
                     .accessibilityIdentifier("darko.rtt")
             }
             if let delay = model.processingDelayText {
-                Text("Processing delay (above min path): \(delay)").monospacedDigit().foregroundStyle(.secondary)
+                Text("Capture to screen: \(delay)").monospacedDigit().foregroundStyle(.secondary)
                     .accessibilityIdentifier("darko.processingDelay")
             }
             if let code = model.verificationCode {
@@ -271,6 +272,10 @@ struct ConnectionInfo: View {
         // One container with its lines inside (an identifier alone would merge them into one element).
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("darko.connectionInfo")
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            model.connectionInfoVisibilityChanged(phase == .active)
+        }
+        .onDisappear { model.connectionInfoVisibilityChanged(false) }
         // Never over the app lock: refused while locked, and dismissed as it comes up.
         .sheet(isPresented: Binding(get: { settingsFor != nil && !appLocked && !model.locked },
                                     set: { if !$0 { settingsFor = nil } })) {

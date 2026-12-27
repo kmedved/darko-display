@@ -53,7 +53,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         /// again this often.
         var windowOwnerRetrySeconds = 0.5
         /// What this Host offers in its `EXT_HELLO`; the features in force are this and the Viewer's.
-        var features = DarkoFeatures.all
+        var features = DarkoFeatures.all.union(.pausesInputLease)
         /// `INPUT_LEASE`'s interval.
         var inputLeaseHeartbeatMs = HostInputLeaseGate.defaultHeartbeatMs
         /// Issue `INPUT_LEASE` on a timer (off: only through `heartbeatInputLease()`, for deterministic tests).
@@ -287,6 +287,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         /// The engine queue saw the live engine past its HELLO (each engine's `EXT_HELLO` answer): the lease queue may
         /// send. Off from each engine's `configure`.
         var engineReady = false
+        var suspended = false
         var linkRTT: LinkRTTLookup?
         /// A resync was accepted and no input has been admitted since: the next one's token age is logged.
         var logsFirstAdmission = false
@@ -694,6 +695,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         leaseLock.withLockUnchecked { l in
             // Nothing goes from the lease queue until the engine queue has seen this engine past its HELLO.
             l.engineReady = false
+            // A rebuilt engine starts unpaused. A Viewer still paused will repeat its hint after the new HELLO.
+            l.suspended = false
             l.sendControl = sendControl
             l.linkRTT = linkRTT
         }
@@ -712,6 +715,11 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         engine.onFilterInputAt = { [weak self, weak engine] kind, x, y, a, b, arrivedUS in
             guard let self else { return true }
             return self.filterInput(kind: kind, x: x, y: y, a: a, b: b, arrivedUS: arrivedUS, engine: engine)
+        }
+        let pauseCapture = engine.onPausedChanged
+        engine.onPausedChanged = { [weak self, weak engine] paused in
+            self?.viewerPausedContent(paused, engine: engine)
+            pauseCapture?(paused)
         }
         let recovery = engine.onLinkRoomForFullResolution
         engine.onLinkRoomForFullResolution = { [weak self] in
@@ -871,7 +879,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                     l.logsFirstAdmission = false
                 }
                 l.engineReady = ready
-                if ready { Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: nowUS, engine: engine) }
+                if ready, !l.suspended { Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: nowUS, engine: engine) }
                 return created
             }
             if created { say("darko: input lease on (\(heartbeatMs) ms heartbeat)") }
@@ -1160,7 +1168,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private func resyncReceived(_ resync: DarkoInputResync, arrivedUS: UInt64, engine: HostEngine) {
         let judgedUS = arrival(arrivedUS), issuingUS = clock(), ready = Self.isPastHello(engine)
         let answered = leaseLock.withLockUnchecked { l -> (HostInputResyncOutcome, HostInputLeaseGate)? in
-            guard var gate = l.gate.take() else { return nil }
+            guard !l.suspended, var gate = l.gate.take() else { return nil }
             defer { l.gate = gate }
             Self.updateLinkEstimate(&gate, l.linkRTT)
             let outcome = gate.acceptResync(resync, nowUS: judgedUS, issuingAtUS: issuingUS)
@@ -1199,7 +1207,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private func leaseQueueTick(connection: UInt64) {
         let nowUS = clock()
         let (overdue, slowNote) = leaseLock.withLockUnchecked { l -> (Bool, String?) in
-            guard l.connection == connection, var gate = l.gate.take() else { return (false, nil) }
+            guard l.connection == connection, !l.suspended, var gate = l.gate.take() else { return (false, nil) }
             defer { l.gate = gate }
             let overdue = !l.watchdogQueued && gate.isHeldInputOverdue(nowUS: nowUS)
             if overdue { l.watchdogQueued = true }
@@ -1242,7 +1250,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         guard let engine, Self.isPastHello(engine), !expireOverdueHeldInput(atUS: clock()) else { return }
         let nowUS = clock()
         leaseLock.withLockUnchecked { l in
-            guard var gate = l.gate.take() else { return }
+            guard !l.suspended, var gate = l.gate.take() else { return }
             defer { l.gate = gate }
             Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: nowUS, engine: engine)
         }
@@ -1330,8 +1338,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         let done = leaseLock.withLockUnchecked { l -> (releases: [SyntheticRelease], gate: HostInputLeaseGate)? in
             guard var gate = l.gate.take() else { return nil }
             defer { l.gate = gate }
+            if case .viewerPaused? = reason {
+                l.suspended = true
+                l.watchdogQueued = false
+            }
             let releases = gate.invalidateGeneration()
-            if sendLease, ready, let engine {
+            if sendLease, ready, !l.suspended, let engine {
                 Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: nowUS, engine: engine)
             }
             return (releases, gate)
@@ -1375,10 +1387,31 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         engine.sendDarkoExtension(sub: message.sub, body: message.encodePayload())
     }
 
+    /// A Viewer that explicitly opted in cannot send input while its picture is paused. Release anything held and
+    /// invalidate every outstanding stamp before the timer stops. A resume starts with a fresh lease and resync.
+    private func viewerPausedContent(_ paused: Bool, engine: HostEngine?) {
+        guard let engine, self.engine === engine,
+              shared.withLockUnchecked({ $0.activeFeatures.contains([.inputLease, .pausesInputLease]) }) else { return }
+        if paused {
+            invalidateOnEncodeQueue(.viewerPaused, sendLease: false)
+            leaseTimer?.cancel()
+            leaseTimer = nil
+        } else {
+            let nowUS = clock()
+            leaseLock.withLockUnchecked { l in
+                guard var gate = l.gate.take() else { return }
+                l.suspended = false
+                Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: nowUS, engine: engine)
+                l.gate = gate
+            }
+            startLeaseTimer()
+        }
+    }
+
     /// The heartbeat's timer, on the lease queue (engine queue).
     private func startLeaseTimer() {
         guard options.inputLeaseAutoHeartbeat, leaseTimer == nil,
-              let heartbeatMs = leaseLock.withLockUnchecked({ $0.gate?.heartbeatMs }) else { return }
+              let heartbeatMs = leaseLock.withLockUnchecked({ $0.suspended ? nil : $0.gate?.heartbeatMs }) else { return }
         let ms = Int(heartbeatMs)
         let timer = DispatchSource.makeTimerSource(queue: leaseQueue)
         timer.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .milliseconds(5))
@@ -1396,6 +1429,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         let releases = leaseLock.withLockUnchecked { l -> [SyntheticRelease] in
             let releases = releasing ? l.gate?.releaseAll() ?? [] : []
             l.gate = nil
+            l.suspended = false
             l.logsFirstAdmission = false
             l.watchdogQueued = false
             return releases

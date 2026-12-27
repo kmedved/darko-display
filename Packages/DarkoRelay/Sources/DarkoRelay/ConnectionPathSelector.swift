@@ -19,6 +19,8 @@ public enum ConnectionPathSelector {
     public static let addressTimeout: Duration = .milliseconds(2500)
     /// Happy Eyeballs: once an address answers, the ones ahead of it get this long to answer too.
     static let addressGrace: Duration = .milliseconds(200)
+    /// Once the relay is ready, don't wait out silent direct addresses' full timeout.
+    static let relayAddressGrace: Duration = .milliseconds(600)
     /// Direct Wireless is looked for once every LAN address has failed, or after this long: its peer-to-peer browse
     /// makes the Wi-Fi radio hop channels, which a LAN session starting meanwhile would feel.
     static let nearbyDelay: Duration = .milliseconds(300)
@@ -86,6 +88,7 @@ public enum ConnectionPathSelector {
             var searching = findNearby != nil
             var link: LinkCandidate?
             var relay: Relay?
+            var relayReady: ContinuousClock.Instant?
             var relayPending = prewarmRelay != nil
 
             func over(_ grace: Duration, since instant: ContinuousClock.Instant?) -> Bool {
@@ -96,6 +99,9 @@ public enum ConnectionPathSelector {
                     try? await Task.sleep(for: grace)
                     return .timer
                 }
+            }
+            func relayWaitEnded() -> Bool {
+                firstAnswer == nil && over(relayAddressGrace, since: relayReady)
             }
             func searchNearbyIfDue() {
                 guard let findNearby, searchStart == nil else { return }
@@ -111,9 +117,10 @@ public enum ConnectionPathSelector {
                     return .unanswered(otherKey: ranked[awaiting.index])
                 }
                 let searchOver = !searching || over(nearbyGrace, since: searchStart)
-                let verdict = AddressProbeRule.verdict(answers.map { $0.map { $0 == .hostKey } },
-                                                       graceOver: over(addressGrace, since: firstAnswer),
-                                                       awaiting: awaiting)
+                let probed = answers.map { $0.map { $0 == .hostKey } }
+                let verdict: AddressProbeRule.Verdict = relayWaitEnded() ? .noneAnswered
+                    : AddressProbeRule.verdict(probed, graceOver: over(addressGrace, since: firstAnswer),
+                                               awaiting: awaiting)
                 if case .dial(let i) = verdict, ranked[i].kind == .lan || (searchOver && link == nil) {
                     return .direct(ranked[i])
                 }
@@ -134,10 +141,12 @@ public enum ConnectionPathSelector {
             for await event in group {
                 switch event {
                 case .answer(let i, let answer):
-                    answers[i] = answer
-                    if answer == .hostKey, firstAnswer == nil {
-                        firstAnswer = .now
-                        wake(after: addressGrace)
+                    if !relayWaitEnded() {
+                        answers[i] = answer
+                        if answer == .hostKey, firstAnswer == nil {
+                            firstAnswer = .now
+                            wake(after: addressGrace)
+                        }
                     }
                 case .nearby(let found):
                     searching = false
@@ -146,6 +155,11 @@ public enum ConnectionPathSelector {
                     relayPending = false
                     if winner == nil {
                         relay = connected
+                        // An explicitly awaited typed endpoint is handled by its own proof rules.
+                        if connected != nil, awaiting == nil {
+                            relayReady = .now
+                            wake(after: relayAddressGrace)
+                        }
                     } else if let connected {
                         await discardRelay(connected)
                     }
