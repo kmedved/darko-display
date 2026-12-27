@@ -17,7 +17,7 @@ let madeUpWord = utf8("pretend-word-42")
 enum WireVectors {
     /// Every message with its exact body.
     static let golden: [(DarkoExtMessage, [UInt8])] = [
-        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x1F, 0x00, 0x00, 0x01, 0x01]),
+        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x5F, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: [.fidelity, .audio], codecs: [DarkoWire.Codec.aacELD])),
          [0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: .fidelity, codecs: [])),
@@ -168,6 +168,19 @@ enum WireVectors {
         (.humanTextResult(DarkoHumanTextResult(seq: 0x0102, status: .secureField)), [0x87, 0x02, 0x01, 0x02]),
         (.secureInputState(DarkoSecureInputState(secure: true)), [0x88, 0x01]),
         (.secureInputState(DarkoSecureInputState(secure: false)), [0x88, 0x00]),
+        (.fileOffer(DarkoFileOffer(id: 0x0102_0304, size: 0x0102_0304_0506_0708, kind: .image, name: "Screen.png",
+                                   leaseGeneration: 0x0A0B, leaseToken: 0xC1C2_C3C4)),
+         [0xA0, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1, 1, 0x0B, 0x0A, 0, 0, 0xC4, 0xC3, 0xC2, 0xC1]
+            + str8("Screen.png")),
+        (.fileState(DarkoFileState(id: 0x0102_0304, status: .saved, received: 0x10002, name: "Screen 2.png")),
+         [0xA1, 4, 3, 2, 1, 1, 2, 0, 1, 0, 0, 0, 0, 0] + str8("Screen 2.png")),
+        (.fileChunk(DarkoFileChunk(id: 0x0102_0304, offset: 0x0102_0304_0506_0708, bytes: [0xAB, 0xCD])!),
+         [0xA2, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1, 2, 0, 0xAB, 0xCD]),
+        (.fileCancel(DarkoFileCancel(id: 0x0102_0304)), [0xA3, 4, 3, 2, 1]),
+        (.fileAction(DarkoFileAction(seq: 0x0102, id: 0x0304_0506, action: .paste,
+                                     leaseGeneration: 0x0A0B, leaseToken: 0xC1C2_C3C4)),
+         [0xA4, 2, 1, 6, 5, 4, 3, 2, 0x0B, 0x0A, 0, 0, 0xC4, 0xC3, 0xC2, 0xC1]),
+        (.fileActionResult(DarkoFileActionResult(seq: 0x0102, status: .secureField)), [0xA5, 2, 1, 7]),
     ] + remoteMicGolden
 
     /// An older Viewer's `MENUBAR_INVOKE`, which ends at the title.
@@ -217,6 +230,9 @@ enum WireVectors {
         [0x86, 1, 0, 1] + bytes(0, 8) + [0x00, 0x10] + bytes(0x61, 4096),
         [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0x07, 0x1B], // control characters read; the Host answers `invalidText`
         [0x86, 1, 0, 0] + bytes(0, 8) + [0, 0], // so does nothing to type
+        [0xA0] + bytes(0, 21) + [200] + bytes(0x61, 200),
+        [0xA1] + bytes(0, 13) + [120] + bytes(0x61, 120),
+        [0xA2] + bytes(0, 12) + [0, 0x40] + bytes(0x61, 16_384),
     ] + remoteMicEdges
 
     /// Bodies a decoder refuses for a value (every short body is refused too: `everyShorterBodyIsMalformed`).
@@ -300,5 +316,11 @@ enum WireVectors {
         [0x86, 1, 0, 0] + bytes(0, 8) + [2, 0, 0xC3, 0x28], // not UTF-8
         [0x87, 1, 0, 9], // status 9
         [0x88, 2], // secure 2
+        [0xA0] + bytes(0, 21) + [201] + bytes(0x61, 201),
+        [0xA1] + bytes(0, 4) + [11] + bytes(0, 9),
+        [0xA2] + bytes(0, 14),
+        [0xA2] + bytes(0, 12) + [1, 0x40] + bytes(0x61, 16_385),
+        [0xA4] + bytes(0, 6) + [3] + bytes(0, 8),
+        [0xA5, 0, 0, 9],
     ] + remoteMicMalformed
 }

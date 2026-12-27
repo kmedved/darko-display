@@ -57,6 +57,18 @@ struct RootRouter: View {
                                         })) {
                 WindowPickerSheet(model: model, windows: model.windowChoices ?? [])
             }
+            .onOpenURL { url in
+                model.fileDrop.open(url, sendNow: !lock.locked && model.phase == .inSession && model.offersFileDrop)
+            }
+            .overlay(alignment: .bottom) {
+                if !showsSession && !lock.locked && model.fileDrop.hasBanner {
+                    VStack(spacing: 6) {
+                        FileDropBanners(sender: model.fileDrop, connected: false, offered: false)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 24)
+                }
+            }
             .overlay {
                 if lock.locked {
                     LockedView(lock: lock)

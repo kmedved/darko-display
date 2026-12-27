@@ -302,6 +302,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var watchdogQueuedAtUS: UInt64?
         /// The Viewer let something go during that look and was refused: it won't say so again.
         var releaseRefusedMeanwhile = false
+        /// Clicks and keys let through: a paste that took a while goes only where the person was when they asked.
+        var presses: UInt64 = 0
         /// The peer may only watch (a View Only key; main's verdict, `refreshInputViewOnly`): its INPUT is refused
         /// before the gate tracks anything (`HostInputLeaseGate.refuseViewOnly`).
         var inputViewOnly = false
@@ -383,6 +385,25 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     private var appLaunchSerial: UInt64 = 0
     private var lastSecureInputSent: Bool?
     private var secureInputPoll: Task<Void, Never>?
+    private struct IncomingFile {
+        let offer: DarkoFileOffer
+        let key = UUID()
+        let connection: UInt64
+        var queued: UInt64 = 0
+        var written: UInt64 = 0
+    }
+
+    public static var receivedFilesFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("DarkoDrop", isDirectory: true)
+    }
+
+    private let fileDropStore: HostFileDropStore
+    @MainActor private var incomingFile: IncomingFile?
+    @MainActor private var savedFiles: [UInt32: (url: URL, kind: DarkoFileOffer.Kind)] = [:]
+    /// Sent again after each `EXT_HELLO`: one sent while an engine is being rebuilt goes nowhere, and the Viewer waits
+    /// for it.
+    @MainActor private var lastFileState: DarkoFileState?
+
     /// The remote mic: the session on, what the Host app last said of the Mac's side, and what the Viewer was told.
     private var remoteMic: DarkoRemoteMicStart?
     private var remoteMicWatch: Task<Void, Never>?
@@ -483,6 +504,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// That session is over, whoever ended it: silence, and the Mac's own microphone again, before this returns.
     @MainActor public var onRemoteMicStop: (@MainActor () -> Void)?
 
+    @MainActor public var onFileAction: (@MainActor (DarkoFilePasteboardContent, DarkoFileAction.Action)
+                                                    -> DarkoFileActionResult.Status)?
+
+    /// Clears incomplete files left by a previous Host process.
+    public func recoverFileDropAtLaunch() { fileDropStore.recoverAtLaunch() }
+
     // MARK: Init
 
     /// The Host app's session. `encodeQueue`: its engine queue. `captureIsReduced`: its `HostControls.captureIsReduced`.
@@ -507,7 +534,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
          overviewCapturer: any OverviewCapturing = ScreenCaptureOverviewCapturer(),
          screenRecordingAllowed: @escaping @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() },
          displayMode: @escaping DisplayModeLookup = DarkoHostSession.cgDisplayMode,
-         isSecureInput: @escaping SecureInputLookup = { IsSecureEventInputEnabled() }) {
+         isSecureInput: @escaping SecureInputLookup = { IsSecureEventInputEnabled() },
+         fileDropFolder: URL = DarkoHostSession.receivedFilesFolder) {
+        fileDropStore = HostFileDropStore(folder: fileDropFolder)
         self.encodeQueue = encodeQueue
         self.options = options
         self.makeAudioSource = makeAudioSource
@@ -820,6 +849,13 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// an `INPUT_STAMP` maybe the Host's input queue.
     private func received(sub: UInt8, body: [UInt8], arrivedUS: UInt64, engine: HostEngine) {
         guard let message = DarkoExtMessage.decode(sub: sub, payload: body[...]) else {
+            if sub == DarkoFileChunk.sub {
+                let connection = shared.withLockUnchecked { $0.connection }
+                onMain { host in
+                    if host.incomingFile?.connection == connection { host.endFileDrop(.failed) }
+                }
+                return
+            }
             let isUnlock = sub == DarkoUnlockRequest.sub
             // An UNLOCK_REQUEST's length would tell the password's: never logged.
             say(isUnlock ? "darko: malformed UNLOCK_REQUEST dropped"
@@ -882,9 +918,25 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             // Nothing behind it on this ordered stream is heard, however long main takes.
             shared.withLockUnchecked { s in if s.remoteMic?.sessionID == stop.sessionID { s.remoteMic = nil } }
             onMain { $0.remoteMicStopRequested(stop, connection: connection) }
+        case .fileOffer(let offer):
+            let receivedUS = arrival(arrivedUS)
+            onMain { $0.fileOffered(offer, connection: connection, receivedUS: receivedUS) }
+        case .fileChunk(let chunk):
+            onMain { $0.fileChunkArrived(chunk, connection: connection) }
+        case .fileCancel(let cancel):
+            onMain { host in
+                guard host.incomingFile?.connection == connection, host.incomingFile?.offer.id == cancel.id
+                else { return }
+                host.endFileDrop(.cancelled)
+            }
+        case .fileAction(let action):
+            let receivedUS = arrival(arrivedUS)
+            let presses = leaseLock.withLockUnchecked { $0.presses }
+            onMain { $0.fileActionRequested(action, connection: connection, receivedUS: receivedUS, presses: presses) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
              .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .agentStatus, .appList,
-             .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState, .unknown:
+             .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState,
+             .fileState, .fileActionResult, .unknown:
             break   // Host → Viewer messages, or a newer Viewer's
         }
     }
@@ -1210,6 +1262,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
                 return (.drop(.expired, syntheticReleases: []), nil, click)
             }
             let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: nowUS)
+            if decision == .allow, kind == DarkoInputKind.buttonDown || kind == DarkoInputKind.keyDown {
+                l.presses &+= 1
+            }
             guard decision == .allow, l.logsFirstAdmission else { return (decision, nil, click) }
             l.logsFirstAdmission = false
             return (decision, "darko: first input after resync admitted (token "
@@ -1638,6 +1693,9 @@ extension DarkoHostSession {
     /// That session ended (main): no more sound, nothing more sent, the engine released.
     public func sessionEnded() {
         guard sessionActive else { return }
+        endFileDrop(.cancelled, reply: false)
+        savedFiles.removeAll()
+        lastFileState = nil
         endRemoteMic(.off)
         lastRemoteMicCapsSent = nil
         sessionActive = false
@@ -1738,7 +1796,10 @@ extension DarkoHostSession {
         unlockService?.lockChanged(locked: locked)
         reevaluateAudio()
         publishLockState()
-        if locked { endRemoteMic(.locked) }
+        if locked {
+            endRemoteMic(.locked)
+            endFileDrop(.locked)
+        }
         publishRemoteMicCaps()
     }
 
@@ -1756,6 +1817,8 @@ extension DarkoHostSession {
     private func viewerSaidHello(connection: UInt64) {
         guard sessionActive, shared.withLockUnchecked({ $0.connection }) == connection else { return }
         if !activeFeatures.contains([.remoteMic, .inputLease]) { endRemoteMic(.disabledOnHost) }
+        if !activeFeatures.contains([.fileDrop, .inputLease]) { endFileDrop(.notOffered) }
+        if let lastFileState { sendFileState(lastFileState, connection: connection) }
         lastRemoteMicCapsSent = nil
         refreshInputViewOnly()   // (the remote mic's caps go with it)
         publishAudioState()
@@ -2042,6 +2105,7 @@ extension DarkoHostSession {
             return became
         }
         checkRemoteMicPeer()
+        if viewOnly { endFileDrop(.notAllowed) }
         guard became else { return }
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -2483,6 +2547,137 @@ extension DarkoHostSession {
             if let superseded { result = DarkoAppLaunchResult(token: launch.token, status: superseded) }
             self.sendExtension(.appLaunchResult(result), connection: connection)
         }
+    }
+
+    // MARK: - Files from the Viewer (main; writes on the file queue)
+
+    private func fileOffered(_ offer: DarkoFileOffer, connection: UInt64, receivedUS: UInt64) {
+        guard isCurrent(connection) else { return }
+        let status: DarkoFileState.Status
+        if let refusal = controlRefusal([.fileDrop, .inputLease], connection: connection, handled: onFileAction != nil) {
+            status = refusal.status(.notOffered, .notAllowed, .locked)
+        } else if leaseGate(for: connection)?.isLeaseFresh(generation: offer.leaseGeneration, token: offer.leaseToken,
+                                                            nowUS: receivedUS) != true {
+            status = .late
+        } else if !DarkoFileOffer.sizeRange.contains(offer.size) {
+            status = .tooBig
+        } else if incomingFile != nil {
+            status = .busy
+        } else {
+            let file = IncomingFile(offer: offer, connection: connection)
+            incomingFile = file
+            fileDropStore.prepare(offer, key: file.key) { [weak self] status in
+                self?.onMain { $0.fileWriteCompleted(file, status: status, written: 0) }
+            }
+            return
+        }
+        sendFileState(DarkoFileState(id: offer.id, status: status), connection: connection)
+    }
+
+    private func sendFileState(_ state: DarkoFileState, connection: UInt64) {
+        lastFileState = state
+        sendExtension(.fileState(state), connection: connection)
+    }
+
+    private func fileChunkArrived(_ chunk: DarkoFileChunk, connection: UInt64) {
+        guard var file = incomingFile, file.connection == connection, isCurrent(connection) else { return }
+        if let refusal = controlRefusal([.fileDrop, .inputLease], connection: connection, handled: onFileAction != nil) {
+            return endFileDrop(refusal.status(.notOffered, .notAllowed, .locked))
+        }
+        let length = UInt64(chunk.bytes.count)
+        guard file.offer.id == chunk.id, chunk.offset == file.queued, length <= file.offer.size - file.queued,
+              file.queued - file.written + length <= DarkoFileChunk.windowBytes else { return endFileDrop(.failed) }
+        file.queued += length
+        incomingFile = file
+        let queuedFile = file
+        fileDropStore.write(chunk.bytes, key: file.key) { [weak self] status in
+            self?.onMain { $0.fileWriteCompleted(queuedFile, status: status, written: queuedFile.queued) }
+        }
+    }
+
+    private func fileWriteCompleted(_ file: IncomingFile, status: DarkoFileState.Status, written: UInt64) {
+        guard incomingFile?.key == file.key else { return }
+        guard status == .receiving else { return endFileDrop(status) }
+        incomingFile?.written = written
+        sendFileState(DarkoFileState(id: file.offer.id, status: .receiving, received: written),
+                      connection: file.connection)
+        guard written == file.offer.size else { return }
+        fileDropStore.finish(file.offer, key: file.key) { [weak self] status, url in
+            self?.onMain { host in
+                guard host.incomingFile?.key == file.key else { return }
+                if let refusal = host.controlRefusal([.fileDrop, .inputLease], connection: file.connection,
+                                                     handled: host.onFileAction != nil) {
+                    return host.endFileDrop(refusal.status(.notOffered, .notAllowed, .locked))
+                }
+                guard let url else { return host.endFileDrop(status) }
+                host.savedFiles[file.offer.id] = (url, file.offer.kind)
+                host.incomingFile = nil
+                host.fileDropStore.release(file.key, keep: true)
+                host.sendFileState(DarkoFileState(id: file.offer.id, status: .saved, received: written,
+                                                  name: url.lastPathComponent), connection: file.connection)
+            }
+        }
+    }
+
+    private func endFileDrop(_ status: DarkoFileState.Status, reply: Bool = true) {
+        guard let file = incomingFile else { return }
+        incomingFile = nil
+        fileDropStore.release(file.key)
+        if reply {
+            sendFileState(DarkoFileState(id: file.offer.id, status: status, received: file.written),
+                          connection: file.connection)
+        }
+    }
+
+    private func fileActionRequested(_ action: DarkoFileAction, connection: UInt64, receivedUS: UInt64,
+                                     presses: UInt64) {
+        guard isCurrent(connection) else { return }
+        if let refusal = fileActionRefusal(action, connection: connection, receivedUS: receivedUS) {
+            return sendFileActionResult(action, refusal, connection: connection)
+        }
+        guard let file = savedFiles[action.id] else { return sendFileActionResult(action, .gone, connection: connection) }
+        let epoch = menuEpoch
+        fileDropStore.read(file.url, kind: file.kind, action: action.action) { [weak self] status, content in
+            self?.onMain { host in
+                guard host.isCurrent(connection) else { return }
+                let result: DarkoFileActionResult.Status
+                if let refusal = host.fileActionRefusal(action, connection: connection, receivedUS: nil) {
+                    result = refusal
+                } else if host.menuEpoch != epoch
+                            || (action.action == .paste && host.leaseLock.withLockUnchecked { $0.presses } != presses) {
+                    result = .late
+                } else if let content, let apply = host.onFileAction {
+                    result = apply(content, action.action)
+                } else {
+                    result = status
+                }
+                host.sendFileActionResult(action, result, connection: connection)
+            }
+        }
+    }
+
+    private func fileActionRefusal(_ action: DarkoFileAction, connection: UInt64,
+                                   receivedUS: UInt64?) -> DarkoFileActionResult.Status? {
+        if let refusal = controlRefusal([.fileDrop, .inputLease], connection: connection, handled: onFileAction != nil) {
+            return refusal.status(.notOffered, .notAllowed, .locked)
+        }
+        guard let gate = leaseGate(for: connection) else { return .late }
+        if let receivedUS {
+            guard gate.isLeaseFresh(generation: action.leaseGeneration, token: action.leaseToken, nowUS: receivedUS)
+            else { return .late }
+        } else {
+            guard gate.isLeaseLive(generation: action.leaseGeneration, nowUS: clock()) else { return .late }
+        }
+        if action.action == .paste {
+            if isSecureInput() { return .secureField }
+            if !AXIsProcessTrusted() { return .noAccessibility }
+        }
+        return nil
+    }
+
+    private func sendFileActionResult(_ action: DarkoFileAction, _ status: DarkoFileActionResult.Status,
+                                      connection: UInt64) {
+        sendExtension(.fileActionResult(DarkoFileActionResult(seq: action.seq, status: status)), connection: connection)
     }
 
     // MARK: - Composed text (main's secure-input status)

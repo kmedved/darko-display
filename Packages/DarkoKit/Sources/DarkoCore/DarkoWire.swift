@@ -58,10 +58,11 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable, DarkoWireField {
     public static let humanText = DarkoFeatures(rawValue: 1 << 11)
     /// `REMOTE_MIC_*` (this device as the Mac's microphone).
     public static let remoteMic = DarkoFeatures(rawValue: 1 << 12)
+    public static let fileDrop = DarkoFeatures(rawValue: 1 << 14)
     /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
     public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
                                             .menuBar, .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch,
-                                            .humanText, .remoteMic]
+                                            .humanText, .remoteMic, .fileDrop]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -225,6 +226,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case remoteMicState(DarkoRemoteMicState)
     case remoteMicAudio(DarkoRemoteMicAudio)
     case remoteMicStop(DarkoRemoteMicStop)
+    case fileOffer(DarkoFileOffer)
+    case fileState(DarkoFileState)
+    case fileChunk(DarkoFileChunk)
+    case fileCancel(DarkoFileCancel)
+    case fileAction(DarkoFileAction)
+    case fileActionResult(DarkoFileActionResult)
     case unknown(sub: UInt8, body: [UInt8])
 
     private var payload: any DarkoWirePayload {
@@ -268,6 +275,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case let .remoteMicState(m): m
         case let .remoteMicAudio(m): m
         case let .remoteMicStop(m): m
+        case let .fileOffer(m): m
+        case let .fileState(m): m
+        case let .fileChunk(m): m
+        case let .fileCancel(m): m
+        case let .fileAction(m): m
+        case let .fileActionResult(m): m
         case .unknown: preconditionFailure("an unknown message has only its bytes")
         }
     }
@@ -331,6 +344,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case DarkoRemoteMicState.sub: try .remoteMicState(.init(wire: &r))
         case DarkoRemoteMicAudio.sub: try .remoteMicAudio(.init(wire: &r))
         case DarkoRemoteMicStop.sub: try .remoteMicStop(.init(wire: &r))
+        case DarkoFileOffer.sub: try .fileOffer(.init(wire: &r))
+        case DarkoFileState.sub: try .fileState(.init(wire: &r))
+        case DarkoFileChunk.sub: try .fileChunk(.init(wire: &r))
+        case DarkoFileCancel.sub: try .fileCancel(.init(wire: &r))
+        case DarkoFileAction.sub: try .fileAction(.init(wire: &r))
+        case DarkoFileActionResult.sub: try .fileActionResult(.init(wire: &r))
         default: .unknown(sub: sub, body: Array(r.rest()))
         }
     }

@@ -355,6 +355,7 @@ final class SessionModel {
     let dictation = OnDeviceDictationEngine()
     /// This device as the Mac's microphone.
     let remoteMic: RemoteMicEngine
+    let fileDrop: FileDropSender
     /// What has this device's microphone open: the Mac's sound here is muted meanwhile, and as it was before after.
     enum MicrophoneUser { case dictation, remoteMic }
     private(set) var microphoneUsers: Set<MicrophoneUser> = []
@@ -469,6 +470,7 @@ final class SessionModel {
             ?? .followSharedContent
         darko = DarkoViewerSession(fidelityMode: fidelity, audioEnabled: d["audio"] as? Bool ?? true,
                                    audioSource: audioSource)
+        fileDrop = FileDropSender(session: darko)
         curtain = PrivacyCurtainControl(session: darko)
         pip = DarkoPictureInPicture(hub: services.pipHub ?? .shared, defaults: services.defaults,
                                     live: services.livePictureInPicture)
@@ -2022,6 +2024,7 @@ final class SessionModel {
     /// The connection is over, ended here or lost: its controller goes, and with it everything its Mac reported and
     /// everything that ran over it. What a redial needs (the phase, the window choice, the curtain's) stays.
     private func dropController() {
+        fileDrop.sessionEnded()
         remoteMic.end(.disconnected)
         awaitingPicture = false
         dialGeneration += 1
@@ -2117,6 +2120,8 @@ final class SessionModel {
     var sharesWindow: Bool { if case .window(id: .some) = source { true } else { false } }
 
     /// The session controls this connection's Host offers.
+    var offersFileDrop: Bool { offers([.fileDrop, .inputLease]) }
+
     func offers(_ feature: DarkoFeatures) -> Bool { (fakeHost?.features ?? darko.activeFeatures).contains(feature) }
 
     /// Asks the Mac for its windows with nothing shared yet; the picker opens as they come.
@@ -2852,6 +2857,7 @@ final class SessionModel {
             inputGate.close()
             controller?.releaseHeldInput()
             remoteMic.end(.appLocked)
+            fileDrop.interrupt("Darko Display locked. Send the file again.")
             endComposing()
             // Behind the lock the screen may sleep.
             holdsAwake = false
@@ -2869,6 +2875,7 @@ final class SessionModel {
         sceneActive = false
         sceneUncovered = false
         remoteMic.end(.leftForeground)
+        fileDrop.interrupt("Darko Display went to the background. Send the file again.")
         // Held keys and buttons are let go before either early return below: nothing stays down on the Mac while
         // the picture plays on in Picture in Picture.
         inputGate.close()

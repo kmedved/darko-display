@@ -169,6 +169,8 @@ public final class DarkoViewerSession {
     /// Main actor: every `REMOTE_MIC_CAPS` and `REMOTE_MIC_STATE` (also kept).
     @ObservationIgnored public var onRemoteMicCaps: ((DarkoRemoteMicCaps) -> Void)?
     @ObservationIgnored public var onRemoteMicState: ((DarkoRemoteMicState) -> Void)?
+    @ObservationIgnored public var onFileState: ((DarkoFileState) -> Void)?
+    @ObservationIgnored public var onFileActionResult: ((DarkoFileActionResult) -> Void)?
     /// Main actor: the lease gate closed (or closed for a new reason). Clear gesture and modifier state now; held
     /// keys and buttons are released through the controller (`releaseHeldInput`).
     @ObservationIgnored public var onInputLeasePaused: ((ViewerInputPauseReason) -> Void)?
@@ -289,12 +291,15 @@ public final class DarkoViewerSession {
     @ObservationIgnored private var housekeepingTicks = 0
     private static let log = Logger(subsystem: "darko.engine", category: "viewer")
 
-    /// iOS pauses its lease with the picture and starts a new generation at each rebuild because it has no
-    /// synchronously mapped `gridEpoch`. The Mac can keep its generation across capture rescaling.
+    /// File sending is on iOS. iOS pauses its lease with the picture and skips `.leaseAcrossRescale`, whose
+    /// stale-grid drop needs input mapped in step with the engine's grid (iOS maps it asynchronously and sends no
+    /// `gridEpoch`). Without it the Host starts a new generation at every rebuild.
     public static nonisolated let defaultFeatures = defaultFeatures(macOS: isMacOS)
 
     static nonisolated func defaultFeatures(macOS: Bool) -> DarkoFeatures {
-        macOS ? .all : DarkoFeatures.all.subtracting(.leaseAcrossRescale).union(.pausesInputLease)
+        macOS
+            ? DarkoFeatures.all.subtracting(.fileDrop)
+            : DarkoFeatures.all.subtracting(.leaseAcrossRescale).union(.pausesInputLease)
     }
 
     #if os(macOS)
@@ -882,6 +887,38 @@ public final class DarkoViewerSession {
         return true
     }
 
+    @discardableResult
+    public func sendFileOffer(_ offer: DarkoFileOffer) -> Bool {
+        guard activeFeatures.contains([.fileDrop, .inputLease]), let stamp = stampForChoice() else { return false }
+        var stamped = offer
+        (stamped.leaseGeneration, stamped.leaseToken) = stamp
+        sendToHost(.fileOffer(stamped))
+        return true
+    }
+
+    /// Of a file the Host has accepted. A paused lease doesn't stop it: the bytes wait in the ordered stream, and a
+    /// connection that is really gone ends the session.
+    @discardableResult
+    public func sendFileChunk(_ chunk: DarkoFileChunk) -> Bool {
+        guard activeFeatures.contains([.fileDrop, .inputLease]) else { return false }
+        sendToHost(.fileChunk(chunk))
+        return true
+    }
+
+    public func cancelFileDrop(_ id: UInt32) {
+        guard activeFeatures.contains(.fileDrop) else { return }
+        sendToHost(.fileCancel(DarkoFileCancel(id: id)))
+    }
+
+    @discardableResult
+    public func sendFileAction(_ action: DarkoFileAction) -> Bool {
+        guard activeFeatures.contains([.fileDrop, .inputLease]), let stamp = stampForChoice() else { return false }
+        var stamped = action
+        (stamped.leaseGeneration, stamped.leaseToken) = stamp
+        sendToHost(.fileAction(stamped))
+        return true
+    }
+
     // MARK: - Input freshness lease (main)
 
     /// What happens to one input the person just made (`controller.onPrepareInput`, synchronously at recognition):
@@ -1383,6 +1420,10 @@ public final class DarkoViewerSession {
             onHumanTextResult?(result)
         case .secureInputState(let state):
             hostSecureInputActive = state.secure
+        case .fileState(let state):
+            if activeFeatures.contains(.fileDrop) { onFileState?(state) }
+        case .fileActionResult(let result):
+            if activeFeatures.contains(.fileDrop) { onFileActionResult?(result) }
         case .remoteMicCaps(let caps):
             remoteMicCaps = caps
             onRemoteMicCaps?(caps)
@@ -1391,7 +1432,8 @@ public final class DarkoViewerSession {
             onRemoteMicState?(state)
         case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
              .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .agentControl, .appListRequest,
-             .appLaunch, .humanTextSend, .remoteMicStart, .remoteMicAudio, .remoteMicStop, .unknown:
+             .appLaunch, .humanTextSend, .remoteMicStart, .remoteMicAudio, .remoteMicStop,
+             .fileOffer, .fileChunk, .fileCancel, .fileAction, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
     }

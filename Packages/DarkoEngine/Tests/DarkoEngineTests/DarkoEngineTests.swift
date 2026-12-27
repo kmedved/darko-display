@@ -59,7 +59,7 @@ struct DarkoEngineTests {
         #expect(queue.sync { pair.host.state } == .running)
         #expect(host.fidelity.mode == .strictLossless)
         #expect(host.viewerSpeaksDarko)
-        #expect(host.viewerHello?.features == DarkoFeatures.all)
+        #expect(host.viewerHello?.features == DarkoViewerSession.defaultFeatures)
         #expect(queue.sync { pair.host.videoSuppressed && !pair.host.lossyFirstPaintEnabled })
 
         // The first picture: a gradient a lossy paint would get wrong.
@@ -82,7 +82,7 @@ struct DarkoEngineTests {
                 "FIDELITY_STATE reports the settled picture exact")
         #expect(viewer.hostSupportsDarko)
         #expect(viewer.hostExtHello?.features == DarkoFeatures.all.union(.pausesInputLease))
-        #expect(viewer.activeFeatures == DarkoFeatures.all && host.activeFeatures == DarkoFeatures.all)
+        #expect(viewer.activeFeatures == DarkoViewerSession.defaultFeatures && host.activeFeatures == viewer.activeFeatures)
         #expect(viewer.hostExtHello?.codecs == [DarkoWire.Codec.aacELD])
         #expect(viewer.fidelityState?.mode == .strictLossless)
         #expect(viewer.fidelityState?.status == .applied)

@@ -279,3 +279,57 @@ extension DarkoEngineTests {
         rig.end()
     }
 }
+
+extension DarkoEngineTests {
+    @Test func fileDropSavesOverControlAndActsOnlyOnRequest() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let folder = root.appendingPathComponent("DarkoDrop", isDirectory: true)
+        let rig = Rig("fileDrop", fileDropFolder: folder)
+        var states: [DarkoFileState] = []
+        var actions: [DarkoFileActionResult] = []
+        var paths: [String] = []
+        rig.viewer.onFileState = { states.append($0) }
+        rig.viewer.onFileActionResult = { actions.append($0) }
+        rig.host.onFileAction = { content, _ in
+            guard case .path(let path) = content else { return .failed }
+            paths.append(path)
+            return .ok
+        }
+        try await rig.startAndOpen()
+        defer { rig.end() }
+
+        let chunk = [UInt8](repeating: 0x7A, count: DarkoFileChunk.maxBytes)
+        try #require(rig.viewer.sendFileOffer(DarkoFileOffer(id: 1, size: 65_537, kind: .file, name: "../.notes:.txt")))
+        try #require(await rig.until { states.last == DarkoFileState(id: 1, status: .receiving) })
+        for offset in stride(from: 0, to: DarkoFileChunk.windowBytes, by: DarkoFileChunk.maxBytes) {
+            try #require(rig.viewer.sendFileChunk(DarkoFileChunk(id: 1, offset: offset, bytes: chunk)!))
+        }
+        try #require(await rig.until { states.last?.received == DarkoFileChunk.windowBytes })
+        try #require(rig.viewer.sendFileChunk(DarkoFileChunk(id: 1, offset: DarkoFileChunk.windowBytes, bytes: [0xAB])!))
+        try #require(await rig.until { states.last?.status == .saved })
+        #expect(states.map(\.received) == [0, 16_384, 32_768, 49_152, 65_536, 65_537, 65_537])
+        #expect(states.last?.name == "notes.txt")
+        let received = folder.appendingPathComponent("notes.txt")
+        #expect(try Data(contentsOf: received) == Data(repeating: 0x7A, count: 65_536) + Data([0xAB]))
+        #expect(try files.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int == 0o700)
+        #expect(try files.attributesOfItem(atPath: received.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try received.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties != nil)
+        #expect(paths.isEmpty)
+        try #require(rig.viewer.sendFileAction(DarkoFileAction(seq: 7, id: 1, action: .copyPath)))
+        try #require(await rig.until { !actions.isEmpty })
+        #expect(actions == [DarkoFileActionResult(seq: 7, status: .ok)])
+        #expect(paths == [HostFileDropStore.shellPath(received.path)])
+        #expect(HostFileDropStore.shellPath("/test/example's photo.png") == "'/test/example'\\''s photo.png'")
+
+        try #require(rig.viewer.sendFileOffer(DarkoFileOffer(id: 2, size: 2, kind: .file, name: "notes.txt")))
+        try #require(await rig.until { states.last == DarkoFileState(id: 2, status: .receiving) })
+        try #require(rig.viewer.sendFileChunk(DarkoFileChunk(id: 2, offset: 0, bytes: [0xAB])!))
+        try #require(await rig.until { states.last?.id == 2 && states.last?.received == 1 })
+        rig.host.screenLockChanged(true)
+        try #require(await rig.until { states.last?.id == 2 && states.last?.status == .locked })
+        #expect(await rig.until { (try? files.contentsOfDirectory(atPath: folder.path)) == ["notes.txt"] })
+    }
+}
