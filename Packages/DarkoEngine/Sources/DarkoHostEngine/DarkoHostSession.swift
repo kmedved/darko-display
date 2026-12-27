@@ -299,6 +299,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var logsFirstAdmission = false
         /// A watchdog look handed to the engine queue and not yet run there.
         var watchdogQueuedAtUS: UInt64?
+        /// The Viewer let something go during that look and was refused: it won't say so again.
+        var releaseRefusedMeanwhile = false
         /// The peer may only watch (a View Only key; main's verdict, `refreshInputViewOnly`): its INPUT is refused
         /// before the gate tracks anything (`HostInputLeaseGate.refuseViewOnly`).
         var inputViewOnly = false
@@ -1193,7 +1195,12 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             if l.inputViewOnly { return (gate.refuseViewOnly(), nil, click) }
             // Once the held-input watchdog has seen this generation overdue, no late fast-path input may
             // refresh the echo timestamp and cancel the queued expiry.
-            if l.watchdogQueuedAtUS != nil { return (.drop(.expired, syntheticReleases: []), nil, click) }
+            if l.watchdogQueuedAtUS != nil {
+                if DarkoInputKind.isRelease(kind) || DarkoInputKind.base(kind) == DarkoInputKind.phasedScroll {
+                    l.releaseRefusedMeanwhile = true
+                }
+                return (.drop(.expired, syntheticReleases: []), nil, click)
+            }
             let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: nowUS)
             guard decision == .allow, l.logsFirstAdmission else { return (decision, nil, click) }
             l.logsFirstAdmission = false
@@ -1415,14 +1422,17 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         let engine = engine
         let ready = engine.map(Self.isPastHello) ?? false, nowUS = clock()
         let done = leaseLock.withLockUnchecked { l -> (releases: [SyntheticRelease], gate: HostInputLeaseGate)? in
+            var releaseRefused = false
             if let connection {
                 guard l.connection == connection, l.watchdogQueuedAtUS == overdueAtUS else { return nil }
                 // Clear the latch and check or invalidate under the same lock: no late input in between.
                 l.watchdogQueuedAtUS = nil
+                releaseRefused = l.releaseRefusedMeanwhile
+                l.releaseRefusedMeanwhile = false
             }
             guard var gate = l.gate.take() else { return nil }
             defer { l.gate = gate }
-            if let overdueAtUS, !gate.isHeldInputOverdue(nowUS: overdueAtUS) { return nil }
+            if let overdueAtUS, !releaseRefused, !gate.isHeldInputOverdue(nowUS: overdueAtUS) { return nil }
             let releases = gate.invalidateGeneration()
             if sendLease, ready, let engine {
                 Self.issueAndSend(&gate, linkRTT: l.linkRTT, nowUS: nowUS, engine: engine)
@@ -1492,6 +1502,7 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             l.gate = nil
             l.logsFirstAdmission = false
             l.watchdogQueuedAtUS = nil
+            l.releaseRefusedMeanwhile = false
             return releases
         }
         inject(releases, engine: engine)

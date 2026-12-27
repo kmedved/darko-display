@@ -276,11 +276,23 @@ struct SessionControlsLayoutTests {
         #expect(model.switcher.awaitingPictureForWindowID == 5)
         controller.onGeometryChanged?(grid)
         controller.onPictureReady?(grid)
+        // Chosen after the launch: the Mac shares that one, whatever it says of the launch.
+        model.openWindowPicker()
+        model.launch(notes)
+        model.pickWindow(1)
+        model.applyFake(launched: DarkoAppLaunchResult(token: 4, status: .ok, windowID: 7))
+        controller.onGeometryChanged?(grid)
+        controller.onPictureReady?(grid)
+        #expect(model.source == .window(id: 1) && model.switcher.confirmedID == 1)
+        // Cancelled here only: the Mac shares the window all the same, and this device says so.
         model.openWindowPicker()
         model.launch(notes)
         model.cancelWindowPicker()
-        model.applyFake(launched: DarkoAppLaunchResult(token: 4, status: .ok, windowID: 7))
-        #expect(model.source == .window(id: 5) && model.switcher.confirmedID == 5)
+        #expect(model.launchingApp == nil && model.source == .window(id: 1))
+        controller.onGeometryChanged?(grid)
+        model.applyFake(launched: DarkoAppLaunchResult(token: 5, status: .ok, windowID: 7, appName: "Notes"))
+        controller.onPictureReady?(grid)
+        #expect(model.source == .window(id: 7) && model.switcher.confirmedID == 7 && model.sharedWindowApp == "Notes")
     }
 
     // MARK: Stop Agent

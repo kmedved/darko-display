@@ -323,6 +323,9 @@ final class SessionModel {
     private(set) var launchingApp: DarkoAppEntry?
     private(set) var launchProblem: String?
     @ObservationIgnored private var launchWait: Task<Void, Never>?
+    /// The Mac may still share the opened app's window: its answer hasn't come, and no other window was chosen since.
+    /// Also after Cancel here, which the Mac doesn't hear of.
+    @ObservationIgnored private var launchUnanswered = false
     @ObservationIgnored private var launchCanvasChanged = false
     /// Longer than the Mac waits for the app's window.
     private static let launchWaitSeconds: TimeInterval = 15
@@ -1755,7 +1758,7 @@ final class SessionModel {
 
     private func geometryChanged(_ grid: TileGrid) {
         switcher.canvasChanged()
-        if launchingApp != nil { launchCanvasChanged = true }
+        if launchUnanswered { launchCanvasChanged = true }
         if phase == .inSession {
             self.grid = grid
             gridGeneration += 1
@@ -1984,6 +1987,7 @@ final class SessionModel {
         pendingWindow = nil
         switcher.discardPending()
         endLaunch()
+        launchUnanswered = false
         dictation.cancel()
         sendsScrollPhases = false
         contentPausedForPicker = false
@@ -2086,6 +2090,7 @@ final class SessionModel {
             syncInputGate()
             return
         }
+        launchUnanswered = false
         // The log names the window by its number only: never its app or its title (they say what's on the Mac).
         note("sharing window \(id)…")
         // Nothing held goes on in the new window, and nothing is tapped into it before it shows.
@@ -2199,6 +2204,7 @@ final class SessionModel {
         onReleaseHeldInput?()
         controller?.releaseHeldInput()
         controller?.windowControl(action: WindowAction.endSession)
+        launchUnanswered = false
         windowSharingEnded()
     }
 
@@ -2225,6 +2231,7 @@ final class SessionModel {
             keepSource(SourceViewRules.normalized(source: sourceBeforeWindow ?? .display(.fitted(aa: aa)), view: view))
             // A session that began with a window has asked the Mac for no geometry yet.
             applyGeometry(reconnectIfNeeded: true)
+            syncInputGate()
         } else {
             cancel()
         }
@@ -2249,6 +2256,7 @@ final class SessionModel {
         }
         note("opening an app on the Mac…")
         launchingApp = app
+        launchUnanswered = true
         launchCanvasChanged = false
         syncInputGate()
         launchWait = after(Self.launchWaitSeconds) { [weak self] in
@@ -2264,10 +2272,13 @@ final class SessionModel {
     }
 
     private func appLaunchEnded(_ result: DarkoAppLaunchResult) {
-        guard result.token == appLaunchToken, let launchingApp else { return }
-        let app = result.appName.isEmpty ? launchingApp.name : result.appName
+        guard result.token == appLaunchToken, launchUnanswered else { return }
+        launchUnanswered = false
+        let app = result.appName.isEmpty ? launchingApp?.name ?? "The app" : result.appName
+        let cancelled = launchingApp == nil
         endLaunch()
         guard result.status == .ok, result.windowID != 0 else {
+            if cancelled { return }
             launchProblem = Self.launchProblem(result.status, app: app)
             if result.status == .launchedNoWindow, windowChoices != nil { requestWindows() }
             syncInputGate()
@@ -2415,6 +2426,7 @@ final class SessionModel {
             appListNeeded = false
             appListToken &+= 1
             endLaunch()
+            launchUnanswered = false
             launchProblem = nil
             remoteMic.end(.macLocked)
         } else {

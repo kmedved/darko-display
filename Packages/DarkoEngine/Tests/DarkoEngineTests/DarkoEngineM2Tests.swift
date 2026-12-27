@@ -909,11 +909,12 @@ extension DarkoEngineTests {
     }
 
     /// The lease queue's own watchdog: with the Viewer silent, a held button is let go of on the engine queue, once.
-    @Test func m2_inputLease_theLeaseQueueFindsHeldInputOverdue() async throws {
+    @Test(arguments: [false, true])
+    func m2_inputLease_theLeaseQueueFindsHeldInputOverdue(releasedMeanwhile: Bool) async throws {
         var options = Rig.options
         options.inputLeaseAutoHeartbeat = true
         let sent = Log<Data>()
-        let rig = Rig("leaseQueueWatchdog", options: options, arrivalsOnClock: true,
+        let rig = Rig("leaseQueueWatchdog\(releasedMeanwhile)", options: options, arrivalsOnClock: true,
                       sendControl: { sent.append($0) })
         try await rig.startAndOpen()
         #expect(rig.send(DarkoInputKind.buttonDown, x: 10, y: 20, a: 1))
@@ -944,6 +945,15 @@ extension DarkoEngineTests {
         let deadline = ContinuousClock.now + .seconds(2)
         while sent.all.count < firstLook, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(10))
+        }
+        if releasedMeanwhile {
+            // The person lets go on the Host's input queue, which doesn't wait for the tick: refused, and never said again.
+            #expect(engine.onFilterInputAt?(DarkoInputKind.buttonUp, 10, 20, 1, 0, clock.nowUS) == false)
+            finishTick.signal()
+            #expect(await rig.until { rig.synthetic == [TestInput(kind: 3, x: 10, y: 20, a: 1, b: 0)] },
+                    "the echo doesn't leave the button down")
+            #expect(rig.host.inputLeaseStatus?.heldButtons == [])
+            return rig.end()
         }
         finishTick.signal()
         #expect(sent.all.count >= firstLook, "the lease queue looked while the echo waited")
