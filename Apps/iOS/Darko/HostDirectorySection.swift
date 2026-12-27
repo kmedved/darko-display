@@ -150,6 +150,7 @@ struct HostDirectorySection: View {
     @State private var renaming: HostRecordV1?
     @State private var newName = ""
     @State private var settingsFor: HostRecordV1?
+    @State private var sleeping: HostRecordV1?
     @Environment(\.appLocked) private var appLocked
 
     var body: some View {
@@ -186,7 +187,7 @@ struct HostDirectorySection: View {
                                 .contentShape(.contextMenuPreview, .rect(cornerRadius: 22))
                                 .contextMenu {
                                     Button("Lock", systemImage: "lock") { send(.lock, to: record) }
-                                    Button("Sleep", systemImage: "moon") { send(.sleep, to: record) }
+                                    Button("Sleep…", systemImage: "moon") { sleeping = record }
                                     Button("Settings…", systemImage: "gearshape") { settingsFor = record }
                                     Button("Rename…", systemImage: "pencil") {
                                         newName = record.name
@@ -211,6 +212,15 @@ struct HostDirectorySection: View {
                 renaming = nil
             }
         }
+        // Nothing here can wake it again: a slip of the finger would put it out of reach.
+        .alert("Put “\(sleeping.map(MacPower.name) ?? "")” to sleep?",
+               isPresented: Binding(get: { sleeping != nil && !appLocked }, set: { if !$0 { sleeping = nil } }),
+               presenting: sleeping) { record in
+            Button("Cancel", role: .cancel) {}
+            Button("Sleep", role: .destructive) { send(.sleep, to: record) }
+        } message: { _ in
+            Text("You can’t wake it from here. Someone has to do that at the Mac.")
+        }
         .sheet(isPresented: Binding(get: { settingsFor != nil && !appLocked },
                                     set: { if !$0 { settingsFor = nil } })) {
             if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
@@ -219,6 +229,7 @@ struct HostDirectorySection: View {
             guard locked else { return }
             renaming = nil
             settingsFor = nil
+            sleeping = nil
         }
         .accessibilityIdentifier("darko.hostDirectory")
     }

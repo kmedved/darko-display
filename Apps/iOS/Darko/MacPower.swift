@@ -18,8 +18,10 @@ enum MacPower {
         (try? LocalHostDirectory().hosts) ?? []
     }
 
+    static func name(_ mac: HostRecordV1) -> String { mac.name.isEmpty ? "Mac" : mac.name }
+
     static func send(_ command: MacCommand, to mac: HostRecordV1, network: NetworkSnapshot? = nil) async -> Result {
-        let name = mac.name.isEmpty ? "Mac" : mac.name
+        let name = name(mac)
         let unreachable = Result(done: false, message: "Couldn't reach \(name). It may be asleep or on another network.")
         let directory = AppPaths.dataDirectory
         guard let identity = (try? QUICIdentity.existingForApp(directory: directory, name: identityName))?.identity else {
@@ -41,7 +43,8 @@ enum MacPower {
             }
         }
         switch outcome {
-        case .answer(.ok): return Result(done: true, message: "Done.")
+        case .answer(.ok):
+            return Result(done: true, message: command == .lock ? "\(name) is locked." : "\(name) is going to sleep.")
         case .unreachable: return unreachable
         case .answer(.notAllowed): return Result(done: false, message: "This device can only watch \(name).")
         case .unsupported: return Result(done: false, message: "Update Darko Host on \(name) to use this.")
