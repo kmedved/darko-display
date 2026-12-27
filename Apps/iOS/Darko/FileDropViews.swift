@@ -133,6 +133,7 @@ struct FileDropBanners: View {
                     Button("Copy") { sender.act(.copy, on: id) }
                     Button("Copy Path") { sender.act(.copyPath, on: id) }
                 }
+                .disabled(sender.actionPending)
             }
             if let notice = sender.actionNotice { Text(notice).font(.footnote) }
         }

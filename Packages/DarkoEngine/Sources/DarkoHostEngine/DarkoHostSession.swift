@@ -292,6 +292,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         var logsFirstAdmission = false
         /// A watchdog look handed to the engine queue and not yet run there.
         var watchdogQueued = false
+        /// Clicks and keys let through: a paste that took a while goes only where the person was when they asked.
+        var presses: UInt64 = 0
         /// The peer may only watch (a View Only key; main's verdict, `refreshInputViewOnly`): its INPUT is refused
         /// before the gate tracks anything (`HostInputLeaseGate.refuseViewOnly`).
         var inputViewOnly = false
@@ -886,7 +888,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             }
         case .fileAction(let action):
             let receivedUS = arrival(arrivedUS)
-            onMain { $0.fileActionRequested(action, connection: connection, receivedUS: receivedUS) }
+            let presses = leaseLock.withLockUnchecked { $0.presses }
+            onMain { $0.fileActionRequested(action, connection: connection, receivedUS: receivedUS, presses: presses) }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
              .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .agentStatus, .appList,
              .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState,
@@ -1156,6 +1159,9 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             // refresh the echo timestamp and cancel the queued expiry.
             if l.watchdogQueued { return (.drop(.expired, syntheticReleases: []), nil, click) }
             let decision = gate.evaluateInput(kind: kind, x: Int(x), y: Int(y), a: Int(a), b: Int(b), nowUS: nowUS)
+            if decision == .allow, kind == DarkoInputKind.buttonDown || kind == DarkoInputKind.keyDown {
+                l.presses &+= 1
+            }
             guard decision == .allow, l.logsFirstAdmission else { return (decision, nil, click) }
             l.logsFirstAdmission = false
             return (decision, "darko: first input after resync admitted (token "
@@ -2490,7 +2496,8 @@ extension DarkoHostSession {
         }
     }
 
-    private func fileActionRequested(_ action: DarkoFileAction, connection: UInt64, receivedUS: UInt64) {
+    private func fileActionRequested(_ action: DarkoFileAction, connection: UInt64, receivedUS: UInt64,
+                                     presses: UInt64) {
         guard isCurrent(connection) else { return }
         if let refusal = fileActionRefusal(action, connection: connection, receivedUS: receivedUS) {
             return sendFileActionResult(action, refusal, connection: connection)
@@ -2503,7 +2510,8 @@ extension DarkoHostSession {
                 let result: DarkoFileActionResult.Status
                 if let refusal = host.fileActionRefusal(action, connection: connection, receivedUS: nil) {
                     result = refusal
-                } else if host.menuEpoch != epoch {
+                } else if host.menuEpoch != epoch
+                            || (action.action == .paste && host.leaseLock.withLockUnchecked { $0.presses } != presses) {
                     result = .late
                 } else if let content, let apply = host.onFileAction {
                     result = apply(content, action.action)

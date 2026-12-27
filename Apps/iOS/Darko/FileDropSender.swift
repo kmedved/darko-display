@@ -63,7 +63,9 @@ final class FileDropSender {
     @ObservationIgnored private var sending: Sending?
     @ObservationIgnored private var id: UInt32 = 0
     @ObservationIgnored private var sequence: UInt16 = 0
-    @ObservationIgnored private var pendingAction: (UInt16, DarkoFileAction.Action)?
+    private var pendingAction: (UInt16, DarkoFileAction.Action)?
+    /// The Mac hasn't answered the last Paste or Copy yet.
+    var actionPending: Bool { pendingAction != nil }
 
     private(set) var waiting: [URL] = []
     private(set) var progress: Progress?
@@ -219,6 +221,7 @@ final class FileDropSender {
     func sessionEnded() {
         if progress != nil {
             receipts.removeAll()
+            pendingAction = nil
             interrupt("The connection ended. Send the file again.")
         } else {
             receipts.removeAll { if case .saved = $0 { true } else { false } }
@@ -251,7 +254,7 @@ final class FileDropSender {
         case .locked: "Unlock your Mac and try again."
         case .notAllowed: "This connection can’t control the Mac."
         case .notOffered: "This Mac doesn’t support that action."
-        case .late: "The connection paused. Try again."
+        case .late: "That was interrupted. Try again."
         case .gone: "The file is no longer available on your Mac."
         case .noAccessibility: "Darko Host needs Accessibility access to paste."
         case .secureField: "Your Mac is in a secure text field."

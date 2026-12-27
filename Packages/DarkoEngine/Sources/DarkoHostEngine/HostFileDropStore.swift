@@ -116,7 +116,7 @@ final class HostFileDropStore: @unchecked Sendable {
 
     func read(_ url: URL, kind: DarkoFileOffer.Kind, action: DarkoFileAction.Action,
               reply: @escaping @Sendable (DarkoFileActionResult.Status, DarkoFilePasteboardContent?) -> Void) {
-        queue.async {
+        queue.async(qos: .userInitiated) {
             guard FileManager.default.fileExists(atPath: url.path) else { return reply(.gone, nil) }
             if action == .copyPath { return reply(.ok, .path(Self.shellPath(url.path))) }
             guard kind == .image else { return reply(.ok, .file(url)) }
@@ -124,8 +124,8 @@ final class HostFileDropStore: @unchecked Sendable {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let destination = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil)
             else { return reply(.failed, nil) }
-            if let upright = Self.upright(source) {
-                CGImageDestinationAddImage(destination, upright, nil)
+            if let image = Self.forPasteboard(source) {
+                CGImageDestinationAddImage(destination, image, nil)
             } else {
                 CGImageDestinationAddImageFromSource(destination, source, 0, nil)
             }
@@ -134,16 +134,22 @@ final class HostFileDropStore: @unchecked Sendable {
         }
     }
 
-    /// A photo stored sideways with a note to turn it: turned, since few apps read that note in a PNG. Nil: as it is.
-    private static func upright(_ source: CGImageSource) -> CGImage? {
+    /// Larger than any screenshot. A 48-megapixel photo whole takes seconds to make into a PNG, and the saved file
+    /// still has every pixel.
+    private static let maxPasteboardSide = 4096
+
+    /// A photo stored sideways with a note to turn it, turned (few apps read that note in a PNG), or a very large one
+    /// made smaller. Nil: as it is.
+    private static func forPasteboard(_ source: CGImageSource) -> CGImage? {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let orientation = properties[kCGImagePropertyOrientation] as? Int, orientation != 1,
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let side = max(width, height)
+        guard side > maxPasteboardSide || (properties[kCGImagePropertyOrientation] as? Int ?? 1) != 1 else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+            kCGImageSourceThumbnailMaxPixelSize: min(side, maxPasteboardSide),
         ] as CFDictionary)
     }
 
