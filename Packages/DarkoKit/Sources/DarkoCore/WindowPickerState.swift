@@ -104,14 +104,14 @@ public struct WindowPickerState: Equatable, Sendable {
 public struct WindowSwitcher: Equatable, Sendable {
     /// The open windows: a new one goes last, a closed one leaves.
     public private(set) var order: [UInt32] = []
-    /// The window shared, or just picked.
-    public private(set) var currentID: UInt32?
+    /// The window whose picture arrived on this connection.
+    public private(set) var confirmedID: UInt32?
+    /// The window shared, or last picked.
+    public var currentID: UInt32? { queuedID ?? awaitingPictureForWindowID ?? confirmedID }
     /// The window picked and not on screen yet.
     public private(set) var awaitingPictureForWindowID: UInt32?
-    /// The window shared before the pick in flight.
-    private var previousID: UInt32?
-    /// Picks whose new canvas (the Mac's re-HELLO) hasn't come: a picture before the last one's is an earlier window's.
-    private var canvasesPending = 0
+    private var queuedID: UInt32?
+    private var awaitingCanvas = false
 
     public init() {}
 
@@ -121,55 +121,66 @@ public struct WindowSwitcher: Equatable, Sendable {
         return order[((i + step) % order.count + order.count) % order.count]
     }
 
-    /// The person picked `id`. False, with nothing changed: it isn't open any more, or it is the one shared.
+    /// True when this pick can go to the Mac. Its canvas has no window ID, so only one pick goes at a time.
     public mutating func pick(_ id: UInt32) -> Bool {
         guard order.contains(id), id != currentID else { return false }
-        if awaitingPictureForWindowID == nil { previousID = currentID }
-        currentID = id
+        if let inFlight = awaitingPictureForWindowID {
+            queuedID = id == inFlight ? nil : id
+            return false
+        }
         awaitingPictureForWindowID = id
-        canvasesPending += 1
+        awaitingCanvas = true
         return true
     }
 
-    /// The Mac shares `id` by itself (a launched app's window), its new canvas already set up; `pictureShown`: with its
-    /// picture in it.
-    public mutating func adopt(_ id: UInt32, pictureShown: Bool) {
+    /// The Mac shares a launched app's window. Its canvas and first picture can arrive separately.
+    public mutating func adopt(_ id: UInt32, canvasChanged: Bool = true, pictureShown: Bool) {
         if !order.contains(id) { order.append(id) }
-        settle()
-        currentID = id
-        if !pictureShown { awaitingPictureForWindowID = id }
+        discardPending()
+        if pictureShown {
+            confirmedID = id
+        } else {
+            awaitingPictureForWindowID = id
+            awaitingCanvas = !canvasChanged
+        }
     }
 
     /// A fresh WINDOW_LIST. The Mac answers a pick of a window closed since the last one with it: true then, and the
     /// window shared before the pick, which still is, is `currentID` again.
     public mutating func listed(_ ids: [UInt32]) -> Bool {
         order = order.filter(ids.contains) + ids.filter { !order.contains($0) }
-        guard let awaited = awaitingPictureForWindowID, !ids.contains(awaited) else { return false }
-        currentID = previousID
-        settle()
+        guard awaitingCanvas, let awaited = awaitingPictureForWindowID, !ids.contains(awaited) else { return false }
+        awaitingPictureForWindowID = nil
+        awaitingCanvas = false
         return true
     }
 
     /// The canvas was set up again for a new picture.
-    public mutating func canvasChanged() { canvasesPending = max(0, canvasesPending - 1) }
+    public mutating func canvasChanged() { awaitingCanvas = false }
 
     /// A picture is in the canvas. True when it is the awaited window's: input may go again.
     public mutating func pictureReady() -> Bool {
-        guard awaitingPictureForWindowID != nil, canvasesPending == 0 else { return false }
-        settle()
+        guard let id = awaitingPictureForWindowID, !awaitingCanvas else { return false }
+        confirmedID = id
+        awaitingPictureForWindowID = nil
         return true
     }
 
-    /// Nothing is awaited any more (the picture came, or never will).
-    public mutating func settle() {
+    public mutating func takeQueuedPick() -> UInt32? {
+        defer { queuedID = nil }
+        return queuedID
+    }
+
+    /// The connection or share is ending.
+    public mutating func discardPending() {
         awaitingPictureForWindowID = nil
-        previousID = nil
-        canvasesPending = 0
+        queuedID = nil
+        awaitingCanvas = false
     }
 
     /// No window is shared (Home, the lock): the order stays for the next pick.
     public mutating func stopped() {
-        currentID = nil
-        settle()
+        confirmedID = nil
+        discardPending()
     }
 }

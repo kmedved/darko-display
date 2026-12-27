@@ -14,6 +14,7 @@ import UIKit
 /// move, drags; with the Scroll button held, one finger scrolls. No drawn buttons: the whole pad clicks.
 class TrackpadUIView: UIView {
     var engine: TrackpadEngine?
+    private var ownsTouches: Bool { engine?.touchOwner === self }
     private static let tapMaxDuration: TimeInterval = 0.3
     private static let tapMaxTravel: CGFloat = 8
 
@@ -71,9 +72,12 @@ class TrackpadUIView: UIView {
         stopGlide()
         let now = event?.timestamp ?? CACurrentMediaTime()
         if touches.isEmpty {
-            // Another pad on this engine (the deck, the picture) lets go; the releases are this one's from here.
-            engine?.onReleaseAll?()
-            hookReleases()
+            if let engine, !ownsTouches {
+                // Hand off before this pad begins. The old pad may still have fingers down.
+                engine.onReleaseAll?()
+                engine.touchOwner = self
+                hookReleases()
+            }
             yielded = false
             engine?.onFingerDown?(true)
             startTime = now
@@ -94,7 +98,7 @@ class TrackpadUIView: UIView {
     }
 
     override func touchesMoved(_ moved: Set<UITouch>, with event: UIEvent?) {
-        guard let engine, !yielded else { return }
+        guard let engine, ownsTouches, !yielded else { return }
         let now = event?.timestamp ?? CACurrentMediaTime()
         let c = centroid(touches)
         let dx = c.x - lastCentroid.x, dy = c.y - lastCentroid.y
@@ -140,7 +144,7 @@ class TrackpadUIView: UIView {
     private func finish(_ ended: Set<UITouch>, event: UIEvent?, cancelled: Bool) {
         touches.subtract(ended)
         lastCentroid = centroid(touches)
-        guard touches.isEmpty, let engine else { return }
+        guard touches.isEmpty, let engine, ownsTouches, !yielded else { return }
         engine.onFingerDown?(false)
         let now = event?.timestamp ?? CACurrentMediaTime()
         let isTap = !cancelled && now - startTime <= Self.tapMaxDuration && travel <= Self.tapMaxTravel
@@ -184,30 +188,32 @@ class TrackpadUIView: UIView {
         guard let glide else { return }
         glide.invalidate()
         self.glide = nil
-        engine?.cancelGlide()
+        if ownsTouches { engine?.cancelGlide() }
     }
 
     /// Stops the glide and cancels the fingers' scroll, and makes a finger still down count as neither a tap nor a
     /// drag when it lifts.
     func cancelGlideAndTouches() {
         stopGlide()
-        engine?.cancelScroll()
+        if ownsTouches {
+            engine?.cancelScroll()
+            engine?.endDrag()
+            if !yielded, !touches.isEmpty { engine?.onFingerDown?(false) }
+        }
         pendingDrag = false
         scrollVelocity = .zero
-        // A finger still down then lifting is not a tap.
-        travel = .infinity
+        yielded = true
     }
 
     /// The fingers down turned out to be another gesture's: nothing more of them reaches the Mac.
     func yieldTouches() {
         cancelGlideAndTouches()
-        yielded = true
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
-        if newWindow == nil {
-            stopGlide()
+        if newWindow == nil, ownsTouches {
             engine?.releaseAll()
+            engine?.touchOwner = nil
         }
         super.willMove(toWindow: newWindow)
     }
@@ -215,8 +221,11 @@ class TrackpadUIView: UIView {
     /// Connects the engine's releases to this view's glide.
     func attach(_ engine: TrackpadEngine) {
         guard self.engine !== engine else { return }
+        if ownsTouches {
+            self.engine?.releaseAll()
+            self.engine?.touchOwner = nil
+        }
         self.engine = engine
-        hookReleases()
     }
 
     private func hookReleases() {

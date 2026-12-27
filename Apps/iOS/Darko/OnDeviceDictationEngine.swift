@@ -21,6 +21,7 @@ final class OnDeviceDictationEngine {
     private(set) var problem: String?
     /// The phrase being said, as understood so far; `final`: it won't change again.
     @ObservationIgnored var onText: ((_ text: String, _ final: Bool) -> Void)?
+    @ObservationIgnored var onEnd: (() -> Void)?
     /// It is about to start: whatever else has the microphone gives it up, and `microphoneFree` waits until it has.
     @ObservationIgnored var onStart: (() -> Void)?
     @ObservationIgnored var microphoneFree: (() async -> Void)?
@@ -86,6 +87,7 @@ final class OnDeviceDictationEngine {
         run = nil
         finish = nil
         state = .idle
+        onEnd?()
     }
 
     private func listen() async throws {

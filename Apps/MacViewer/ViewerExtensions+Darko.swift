@@ -220,6 +220,7 @@ final class DarkoViewerExtension: ViewerExtension {
         session.onLockState = { [weak self] state in self?.lockStateArrived(state) }
         session.onUnlockResult = { [weak self] result in self?.autoUnlock?.unlockResultArrived(result) }
         session.onCurtainState = { [weak self] state in self?.curtain.stateArrived(state) }
+        session.onAgentStatus = { [weak self] status in self?.dial?.controller.viewOnly = !status.canStop }
     }
 
     /// The redial's race found the Mac, and the Viewer is still dialing an address that hasn't answered: that dial
