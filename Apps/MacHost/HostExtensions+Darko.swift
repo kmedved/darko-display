@@ -39,6 +39,7 @@ final class DarkoHostExtension: HostExtension {
     private var workspaceObservers: [any NSObjectProtocol] = []
 
     var session: (any HostSessionExtension)? { bridge }
+    var macCommand: HostCommandHandler? { HostPower.run }
 
     func hostDidLaunch(_ controller: HostController) {
         let log: @MainActor (String) -> Void = { [weak controller] line in controller?.onStatus(line) }

@@ -534,7 +534,7 @@ final class SessionModel {
         guard services.loadsIdentity else { return }
         do {
             let (identity, source) = try QUICIdentity.loadForApp(directory: AppPaths.dataDirectory,
-                                                                 name: "viewer-identity", commonName: "darko-viewer")
+                                                                 name: MacPower.identityName, commonName: "darko-viewer")
             self.identity = identity
             viewerFingerprint = try QUICIdentity.fingerprint(of: identity)
             note("viewer key \(QUICIdentity.keyString(viewerFingerprint)) (\(source.description))")

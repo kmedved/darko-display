@@ -1,10 +1,12 @@
 // darko-display (MIT). My Hosts: the saved Macs (synced through iCloud in team-signed builds, on this device only
 // otherwise), as the connect screen's section and the cover display's list, and the "Key Changed" confirmation.
+import AppIntents
 import DarkoCore
 import DarkoSync
 import DuoDerived
 import Foundation
 import GlassActSession
+import GlassActWire
 import Observation
 import SwiftUI
 
@@ -31,6 +33,12 @@ final class HostDirectoryModel: SavedMacs {
 
     override func keyRetired(_ fingerprint: String) {
         AutoUnlockSetting.turnOff(fingerprint: fingerprint, vault: passwordVault, defaults: passwordDefaults)
+    }
+
+    override func reload() {
+        let previous = hosts.map(MacEntity.init)
+        super.reload()
+        if hosts.map(MacEntity.init) != previous { MacPowerShortcuts.updateAppShortcutParameters() }
     }
 
     /// This build's directory: CloudKit with a team, this device's file without.
@@ -142,6 +150,7 @@ struct HostDirectorySection: View {
     @State private var renaming: HostRecordV1?
     @State private var newName = ""
     @State private var settingsFor: HostRecordV1?
+    @State private var sleeping: HostRecordV1?
     @Environment(\.appLocked) private var appLocked
 
     var body: some View {
@@ -177,6 +186,8 @@ struct HostDirectorySection: View {
                             HostRow(record: record) { model.connect(to: record) }
                                 .contentShape(.contextMenuPreview, .rect(cornerRadius: 22))
                                 .contextMenu {
+                                    Button("Lock", systemImage: "lock") { send(.lock, to: record) }
+                                    Button("Sleep…", systemImage: "moon") { sleeping = record }
                                     Button("Settings…", systemImage: "gearshape") { settingsFor = record }
                                     Button("Rename…", systemImage: "pencil") {
                                         newName = record.name
@@ -201,6 +212,15 @@ struct HostDirectorySection: View {
                 renaming = nil
             }
         }
+        // Nothing here can wake it again: a slip of the finger would put it out of reach.
+        .alert("Put “\(sleeping.map(MacPower.name) ?? "")” to sleep?",
+               isPresented: Binding(get: { sleeping != nil && !appLocked }, set: { if !$0 { sleeping = nil } }),
+               presenting: sleeping) { record in
+            Button("Cancel", role: .cancel) {}
+            Button("Sleep", role: .destructive) { send(.sleep, to: record) }
+        } message: { _ in
+            Text("You can’t wake it from here. Someone has to do that at the Mac.")
+        }
         .sheet(isPresented: Binding(get: { settingsFor != nil && !appLocked },
                                     set: { if !$0 { settingsFor = nil } })) {
             if let record = settingsFor { MacSettingsSheet(model: model, record: record) }
@@ -209,8 +229,17 @@ struct HostDirectorySection: View {
             guard locked else { return }
             renaming = nil
             settingsFor = nil
+            sleeping = nil
         }
         .accessibilityIdentifier("darko.hostDirectory")
+    }
+
+    private func send(_ command: MacCommand, to record: HostRecordV1) {
+        Task {
+            let result = await MacPower.send(command, to: record, network: model.network)
+            model.notice = .init(kind: result.done ? .info : .problem,
+                                 title: command == .lock ? "Lock Mac" : "Sleep Mac", text: result.message)
+        }
     }
 }
 

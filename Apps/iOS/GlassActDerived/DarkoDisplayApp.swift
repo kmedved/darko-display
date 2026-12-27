@@ -1,6 +1,7 @@
 // Adapted from Glass Act Apps/iPad/GlassActApp.swift at v26.12.0 (379f50f). MIT, Copyright (c) 2026 Brian Lopez.
 // darko-display changes: every window shares one host directory and one app lock and owns its session (`WindowState`);
 // the iPad's menu bar carries the Mac's menus; the app's data moved to a folder of its own.
+import AppIntents
 import DuoDerived
 import GlassActSession
 import GlassActTransport
@@ -29,6 +30,7 @@ struct DarkoDisplayApp: App {
         // Before anything opens the folders (`AppPaths`, the session log, this device's identity, the pinned keys).
         AppFolderMigration.run()
         SessionLogFiles.prune(in: SessionLog.directory, except: SessionLog.shared.url)
+        MacPowerShortcuts.updateAppShortcutParameters()
     }
 
     /// Reads nothing per window (no session, no nearby links): only the app's directory and lock, so the scene's
