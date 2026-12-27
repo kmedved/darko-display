@@ -649,6 +649,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             hostCursor = (x, y)
             pointerParked = false
             onHostCursor?(x, y)
+        } else if ownership.owner == .local {
+            // This device's own move, now the Mac's too: where the pointer is once this one leaves the picture.
+            hostCursor = (x, y)
         }
         cursorMoved()
     }
