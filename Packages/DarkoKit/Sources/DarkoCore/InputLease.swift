@@ -14,8 +14,9 @@
 // and are not stamped.
 
 public extension DarkoFeatures {
-    /// Both peers agree that PAUSE_HINT closes the input lease until the Viewer resumes the picture.
-    static let pausesInputLease = DarkoFeatures(rawValue: 1 << 13)
+    /// Both peers agree that PAUSE_HINT closes the input lease until the Viewer resumes the picture. (Bits 13 and 14
+    /// belong to other features.)
+    static let pausesInputLease = DarkoFeatures(rawValue: 1 << 15)
 }
 
 /// Glass Act INPUT kinds as the lease sees them: the low 7 bits (0x80 marks agent input). Key events carry the key code

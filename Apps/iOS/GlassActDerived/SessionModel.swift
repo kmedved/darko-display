@@ -1360,7 +1360,8 @@ final class SessionModel {
         guard let controller else { return recoverNetworkPath() }
         let changedAt = MonotonicClock.nowUS
         networkRecovery = Task { [weak self, weak controller] in
-            try? await Task.sleep(for: .milliseconds(1250))
+            // Two of the Host's pings (one a second): all it sends while the picture and the lease are paused.
+            try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let controller else { return }
             let heardFromMac = await withCheckedContinuation { continuation in
                 controller.queue.async {
