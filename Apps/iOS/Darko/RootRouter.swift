@@ -119,6 +119,7 @@ struct RootRouter: View {
                 .transition(.opacity)
         } else if presentation.layout.isCover {
             CoverHostList(model: model)
+                .connectionProgress(model)
         } else {
             ConnectScreen(model: model, lock: lock)
                 .transition(.opacity)

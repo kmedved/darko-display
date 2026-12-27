@@ -684,6 +684,19 @@ final class SessionModel {
         directLinks?.usbCandidate(for: nil, nearbyName: nearbyHost.name) != nil
     }
 
+    /// The saved Mac is currently listed on a wired interface (USB).
+    func isWired(_ record: HostRecordV1) -> Bool {
+        directLinks?.usbCandidate(for: record, nearbyName: nil) != nil
+    }
+
+    /// Canonical fingerprint of the Mac this session is currently connected to, if any.
+    var connectedHostFingerprint: String? {
+        guard phase == .inSession || fakeObservedHostKey != nil else { return nil }
+        let raw = observedHostKey ?? dialPin
+        let canonical = HostRecordV1.canonicalFingerprint(raw)
+        return canonical.isEmpty ? nil : canonical
+    }
+
     /// A Direct Wireless row: a saved Mac's selection includes Direct Wireless; a Mac with its pairing window open
     /// is dialed over it (trust on first use, as any new nearby Mac).
     func choose(direct row: DirectRow) {

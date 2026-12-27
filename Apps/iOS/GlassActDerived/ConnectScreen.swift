@@ -336,7 +336,7 @@ private struct MacCard: View {
 }
 
 /// A soft wash behind the glass, in the app's accent.
-private struct Backdrop: View {
+struct Backdrop: View {
     var body: some View {
         ZStack {
             Color(uiColor: .systemGroupedBackground)

@@ -419,30 +419,8 @@ struct SessionContainer: View {
             if !appLocked { dropPicker = coverDropPicker }
             coverDropPicker = nil
         }) {
-            NavigationStack {
-                VStack(spacing: 0) {
-                    Button("Disconnect from “\(model.sessionName)”", systemImage: "xmark", role: .destructive) {
-                        showingCoverHosts = false
-                        model.disconnect()
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .buttonStyle(.glass)
-                    .padding()
-                    if model.offersFileDrop {
-                        FileDropMenu { picker in
-                            coverDropPicker = picker
-                            showingCoverHosts = false
-                        }
-                        .disabled(model.fileDrop.progress != nil)
-                        .frame(minHeight: KeyLook.minTouch)
-                    }
-                    // Another Mac (or this one again) while this session is up: this one ends first, then the
-                    // chosen one dials (its progress shows on the cover's own list once this sheet is gone).
-                    CoverHostList(model: model, leaveCurrent: {
-                        showingCoverHosts = false
-                        model.endForSwitch()
-                    })
-                }
+            CoverSessionSheet(model: model, showing: $showingCoverHosts) { picker in
+                coverDropPicker = picker
             }
             .presentationDetents([.large])
         }
