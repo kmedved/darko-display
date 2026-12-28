@@ -47,7 +47,7 @@ struct SessionContainer: View {
             }
         }
         .overlay(alignment: .bottom) { foot }
-        .modifier(FileDropPickers(sender: model.fileDrop, picker: $dropPicker))
+        .modifier(FileDropPickers(sender: model.fileDrop, fetcher: model.fileFetch, picker: $dropPicker))
         .animation(.smooth, value: model.darko.inputLeasePaused)
         .animation(.smooth, value: model.autoUnlock?.notice)
         .animation(.smooth, value: model.remoteMic.notice)
@@ -84,6 +84,7 @@ struct SessionContainer: View {
         // replaced the banners' own (`darko.unlockNotice`, `darko.windowAaClamp`, `darko.inputPaused`).
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("darko.session")
+        .environment(\.offersFileFetch, model.offersFileFetch)
     }
 
     /// The banners, and Compose & Send under them (above the keyboard: this is inside its safe area). In the laptop
@@ -94,6 +95,11 @@ struct SessionContainer: View {
             banners.padding(.horizontal, 16)
             if !appLocked && model.fileDrop.hasBanner {
                 FileDropBanners(sender: model.fileDrop, connected: true, offered: model.offersFileDrop)
+                    .padding(.horizontal, 16)
+                    .padding(.leading, fold?.maxX ?? 0)
+            }
+            if !appLocked && model.fileFetch.hasBanner {
+                FileFetchBanner(fetcher: model.fileFetch, macName: model.sessionName)
                     .padding(.horizontal, 16)
                     .padding(.leading, fold?.maxX ?? 0)
             }

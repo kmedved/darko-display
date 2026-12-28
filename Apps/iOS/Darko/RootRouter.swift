@@ -61,9 +61,11 @@ struct RootRouter: View {
                 model.fileDrop.open(url, sendNow: !lock.locked && model.phase == .inSession && model.offersFileDrop)
             }
             .overlay(alignment: .bottom) {
-                if !showsSession && !lock.locked && model.fileDrop.hasBanner {
+                if !showsSession && !lock.locked && (model.fileDrop.hasBanner || model.fileFetch.hasBanner) {
                     VStack(spacing: 6) {
                         FileDropBanners(sender: model.fileDrop, connected: false, offered: false)
+                        // A file already here outlives the session it came over.
+                        if model.fileFetch.hasBanner { FileFetchBanner(fetcher: model.fileFetch, macName: "") }
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 24)

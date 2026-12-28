@@ -59,10 +59,13 @@ public struct DarkoFeatures: OptionSet, Sendable, Hashable, DarkoWireField {
     /// `REMOTE_MIC_*` (this device as the Mac's microphone).
     public static let remoteMic = DarkoFeatures(rawValue: 1 << 12)
     public static let fileDrop = DarkoFeatures(rawValue: 1 << 14)
+    /// `FILE_COPIED*` / `FILE_GET*` and the bulk stream's (`0xDB`) `FILE_BYTES` (Get from Mac). Bit 15 is
+    /// `pausesInputLease`.
+    public static let fileFetch = DarkoFeatures(rawValue: 1 << 16)
     /// Everything this build implements. The features in force are the intersection of both `EXT_HELLO`s.
     public static let all: DarkoFeatures = [.fidelity, .audio, .autoUnlock, .overview, .windowAa, .inputLease,
                                             .menuBar, .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch,
-                                            .humanText, .remoteMic, .fileDrop]
+                                            .humanText, .remoteMic, .fileDrop, .fileFetch]
 }
 
 /// `0x01 EXT_HELLO` (both directions): `extVersion u8, features u32, nCodecs u8, codec u8 × n`.
@@ -232,6 +235,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
     case fileCancel(DarkoFileCancel)
     case fileAction(DarkoFileAction)
     case fileActionResult(DarkoFileActionResult)
+    case fileCopiedRequest(DarkoFileCopiedRequest)
+    case fileCopied(DarkoFileCopied)
+    case fileGet(DarkoFileGet)
+    case fileGetState(DarkoFileGetState)
+    case fileGetAck(DarkoFileGetAck)
+    case fileGetCancel(DarkoFileGetCancel)
     case unknown(sub: UInt8, body: [UInt8])
 
     private var payload: any DarkoWirePayload {
@@ -281,6 +290,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case let .fileCancel(m): m
         case let .fileAction(m): m
         case let .fileActionResult(m): m
+        case let .fileCopiedRequest(m): m
+        case let .fileCopied(m): m
+        case let .fileGet(m): m
+        case let .fileGetState(m): m
+        case let .fileGetAck(m): m
+        case let .fileGetCancel(m): m
         case .unknown: preconditionFailure("an unknown message has only its bytes")
         }
     }
@@ -350,6 +365,12 @@ public enum DarkoExtMessage: Equatable, Sendable {
         case DarkoFileCancel.sub: try .fileCancel(.init(wire: &r))
         case DarkoFileAction.sub: try .fileAction(.init(wire: &r))
         case DarkoFileActionResult.sub: try .fileActionResult(.init(wire: &r))
+        case DarkoFileCopiedRequest.sub: try .fileCopiedRequest(.init(wire: &r))
+        case DarkoFileCopied.sub: try .fileCopied(.init(wire: &r))
+        case DarkoFileGet.sub: try .fileGet(.init(wire: &r))
+        case DarkoFileGetState.sub: try .fileGetState(.init(wire: &r))
+        case DarkoFileGetAck.sub: try .fileGetAck(.init(wire: &r))
+        case DarkoFileGetCancel.sub: try .fileGetCancel(.init(wire: &r))
         default: .unknown(sub: sub, body: Array(r.rest()))
         }
     }

@@ -171,6 +171,10 @@ public final class DarkoViewerSession {
     @ObservationIgnored public var onRemoteMicState: ((DarkoRemoteMicState) -> Void)?
     @ObservationIgnored public var onFileState: ((DarkoFileState) -> Void)?
     @ObservationIgnored public var onFileActionResult: ((DarkoFileActionResult) -> Void)?
+    /// Main actor: Get from Mac's answers, and the item's bytes from the bulk stream (no order between the two).
+    @ObservationIgnored public var onFileCopied: ((DarkoFileCopied) -> Void)?
+    @ObservationIgnored public var onFileGetState: ((DarkoFileGetState) -> Void)?
+    @ObservationIgnored public var onFileBytes: ((DarkoFileBytes) -> Void)?
     /// Main actor: the lease gate closed (or closed for a new reason). Clear gesture and modifier state now; held
     /// keys and buttons are released through the controller (`releaseHeldInput`).
     @ObservationIgnored public var onInputLeasePaused: ((ViewerInputPauseReason) -> Void)?
@@ -291,14 +295,14 @@ public final class DarkoViewerSession {
     @ObservationIgnored private var housekeepingTicks = 0
     private static let log = Logger(subsystem: "darko.engine", category: "viewer")
 
-    /// File sending is on iOS. iOS pauses its lease with the picture and skips `.leaseAcrossRescale`, whose
+    /// File sending and Get from Mac are on iOS. iOS pauses its lease with the picture and skips `.leaseAcrossRescale`, whose
     /// stale-grid drop needs input mapped in step with the engine's grid (iOS maps it asynchronously and sends no
     /// `gridEpoch`). Without it the Host starts a new generation at every rebuild.
     public static nonisolated let defaultFeatures = defaultFeatures(macOS: isMacOS)
 
     static nonisolated func defaultFeatures(macOS: Bool) -> DarkoFeatures {
         macOS
-            ? DarkoFeatures.all.subtracting(.fileDrop)
+            ? DarkoFeatures.all.subtracting([.fileDrop, .fileFetch])
             : DarkoFeatures.all.subtracting(.leaseAcrossRescale).union(.pausesInputLease)
     }
 
@@ -473,6 +477,8 @@ public final class DarkoViewerSession {
                 self?.onMain { $0.menuTreeArrived(tree, generation: generation) }
             }, deliverApps: { [weak self] list in
                 self?.onMain { $0.hostMessage(.appList(list), generation: generation) }
+            }, deliverFile: { [weak self] part in
+                self?.onMain { $0.fileBytesArrived(part, generation: generation) }
             })
         }
         isAway = away
@@ -540,7 +546,7 @@ public final class DarkoViewerSession {
         }
         pump.withLockUnchecked { $0.begin(generation: generation, playback: nil) }
         let bulkPump = bulkPump
-        bulkQueue.async { bulkPump.begin(generation: generation, deliver: nil, deliverMenu: nil, deliverApps: nil) }
+        bulkQueue.async { bulkPump.begin(generation: generation, deliver: nil, deliverMenu: nil, deliverApps: nil, deliverFile: nil) }
         playback?.sessionEnded()
         engine = nil
         engineQueue = nil
@@ -917,6 +923,35 @@ public final class DarkoViewerSession {
         (stamped.leaseGeneration, stamped.leaseToken) = stamp
         sendToHost(.fileAction(stamped))
         return true
+    }
+
+    /// Asks what is copied on the Mac (`FILE_COPIED_REQUEST`; with `.fileFetch` in force, false otherwise or while the
+    /// lease gate is closed). The answer comes as `onFileCopied` with this `seq`.
+    @discardableResult
+    public func requestCopiedFile(seq: UInt16) -> Bool {
+        guard activeFeatures.contains([.fileFetch, .inputLease]), let stamp = stampForChoice() else { return false }
+        sendToHost(.fileCopiedRequest(DarkoFileCopiedRequest(seq: seq, leaseGeneration: stamp.0, leaseToken: stamp.1)))
+        return true
+    }
+
+    /// Accepts that offer (`FILE_GET`): its bytes come as `onFileBytes`, its end as `onFileGetState`. Be ready for the
+    /// bytes before calling it.
+    @discardableResult
+    public func getCopiedFile(_ id: UInt32) -> Bool {
+        guard activeFeatures.contains([.fileFetch, .inputLease]), let stamp = stampForChoice() else { return false }
+        sendToHost(.fileGet(DarkoFileGet(id: id, leaseGeneration: stamp.0, leaseToken: stamp.1)))
+        return true
+    }
+
+    /// Every byte before `received` is written here: the Host sends more.
+    public func acknowledgeCopiedFile(_ id: UInt32, received: UInt64) {
+        guard activeFeatures.contains(.fileFetch) else { return }
+        sendToHost(.fileGetAck(DarkoFileGetAck(id: id, received: received)))
+    }
+
+    public func cancelCopiedFile(_ id: UInt32) {
+        guard activeFeatures.contains(.fileFetch) else { return }
+        sendToHost(.fileGetCancel(DarkoFileGetCancel(id: id)))
     }
 
     // MARK: - Input freshness lease (main)
@@ -1424,6 +1459,10 @@ public final class DarkoViewerSession {
             if activeFeatures.contains(.fileDrop) { onFileState?(state) }
         case .fileActionResult(let result):
             if activeFeatures.contains(.fileDrop) { onFileActionResult?(result) }
+        case .fileCopied(let copied):
+            if activeFeatures.contains(.fileFetch) { onFileCopied?(copied) }
+        case .fileGetState(let state):
+            if activeFeatures.contains(.fileFetch) { onFileGetState?(state) }
         case .remoteMicCaps(let caps):
             remoteMicCaps = caps
             onRemoteMicCaps?(caps)
@@ -1433,7 +1472,8 @@ public final class DarkoViewerSession {
         case .fidelitySet, .audioSet, .unlockRequest, .overviewRequest, .overviewCancel, .windowAaSet, .inputStamp,
              .inputResync, .inputLeaseAck, .menuBarRequest, .menuBarInvoke, .curtainSet, .agentControl, .appListRequest,
              .appLaunch, .humanTextSend, .remoteMicStart, .remoteMicAudio, .remoteMicStop,
-             .fileOffer, .fileChunk, .fileCancel, .fileAction, .unknown:
+             .fileOffer, .fileChunk, .fileCancel, .fileAction, .fileCopiedRequest, .fileGet, .fileGetAck,
+             .fileGetCancel, .unknown:
             break   // Viewer → Host messages, or a newer Host's
         }
     }
@@ -1441,6 +1481,11 @@ public final class DarkoViewerSession {
     private func thumbnailArrived(_ thumbnail: OverviewThumbAssembler.Thumbnail, generation: UInt64) {
         guard isAttached, generation == self.generation else { return }
         onOverviewThumb?(thumbnail)
+    }
+
+    private func fileBytesArrived(_ part: DarkoFileBytes, generation: UInt64) {
+        guard isAttached, generation == self.generation, activeFeatures.contains(.fileFetch) else { return }
+        onFileBytes?(part)
     }
 
     /// A menu tree too large to go inline, from the bulk stream.
@@ -1557,24 +1602,29 @@ private struct StreamPump {
     }
 }
 
-/// The bulk stream's deframer, the snapshots' assembler and the large menu trees and app lists, apart from the audio's.
+/// The bulk stream's deframer, the snapshots' assembler, the large menu trees and app lists and a file's bytes, apart
+/// from the audio's.
 /// Confined to the session's bulk queue.
 private final class BulkPump: @unchecked Sendable {
     typealias Deliver = @Sendable (OverviewThumbAssembler.Thumbnail) -> Void
     typealias DeliverMenu = @Sendable (DarkoMenuBarTree) -> Void
     typealias DeliverApps = @Sendable (DarkoAppList) -> Void
+    typealias DeliverFile = @Sendable (DarkoFileBytes) -> Void
     private var generation: UInt64 = 0
     private var deframer = DarkoStreamDeframer()
     private var assembler = OverviewThumbAssembler()
     private var deliver: Deliver?
     private var deliverMenu: DeliverMenu?
     private var deliverApps: DeliverApps?
+    private var deliverFile: DeliverFile?
 
-    func begin(generation: UInt64, deliver: Deliver?, deliverMenu: DeliverMenu?, deliverApps: DeliverApps?) {
+    func begin(generation: UInt64, deliver: Deliver?, deliverMenu: DeliverMenu?, deliverApps: DeliverApps?,
+               deliverFile: DeliverFile?) {
         self.generation = generation
         self.deliver = deliver
         self.deliverMenu = deliverMenu
         self.deliverApps = deliverApps
+        self.deliverFile = deliverFile
         reset(generation: generation)
     }
 
@@ -1589,7 +1639,8 @@ private final class BulkPump: @unchecked Sendable {
     }
 
     func feed(_ data: Data, generation: UInt64) {
-        guard generation == self.generation, let deliver, let deliverMenu, let deliverApps else { return }
+        guard generation == self.generation, let deliver, let deliverMenu, let deliverApps, let deliverFile
+        else { return }
         deframer.append(data)
         while let (type, body) = deframer.next() {
             switch DarkoStreamType(rawValue: type) {
@@ -1597,6 +1648,8 @@ private final class BulkPump: @unchecked Sendable {
                 if let tree = DarkoMenuBarTree.decode(body: body) { deliverMenu(tree) }
             case .appList:
                 if let list = DarkoAppList.decode(body: body) { deliverApps(list) }
+            case .fileBytes:
+                if let part = DarkoFileBytes.decode(body: body) { deliverFile(part) }
             case .overviewThumb:
                 if let chunk = OverviewThumbChunk.decode(body: body), let thumbnail = assembler.receive(chunk) {
                     deliver(thumbnail)

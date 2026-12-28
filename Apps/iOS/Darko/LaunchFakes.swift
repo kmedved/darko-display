@@ -16,6 +16,8 @@
 //                                  text: the window switcher, Stop Agent and Compose & Send
 //   --darko-fake-mic               the same, and an app on the Mac listens to Darko Microphone: "Your Mac is listening",
 //                                  then Stop Mic once it is used (this device's own microphone, whose sound goes nowhere)
+//   --darko-fake-file STATE        the same as `-window`, on a Host that takes and sends files, with Get from Mac's banner
+//                                  in STATE: offered, receiving, ready (a small text file, to share) or notice
 //   --darko-fake-picker            the same as `-window`, with the window picker open: Preview used before, Notes, and three apps
 //   --darko-fake-recents A[,B…]    the connect screen's Recent addresses, in place of the saved ones (the connect
 //                                  screen stays up: no session screen); removing one saves what is left
@@ -45,6 +47,7 @@ enum LaunchFakes {
     static let pickerFlag = "--darko-fake-picker"
     static let micFlag = "--darko-fake-mic"
     static let recentsFlag = "--darko-fake-recents"
+    static let fileFlag = "--darko-fake-file"
 
     /// The fakes' Mac: its key (any 64 hex digits) and the defaults suite its Auto-Unlock switches live in.
     static let fakeFingerprint = String(repeating: "ab", count: 32)
@@ -60,7 +63,7 @@ enum LaunchFakes {
         if let size = windowMin(args) { return CGSize(width: size.width * 2, height: size.height * 2) }
         if displays(args) != nil || args.contains(lockedStaysFlag) || args.contains(lockedFlag)
             || args.contains(menusFlag) || args.contains(curtainFlag) || args.contains(windowFlag)
-            || args.contains(pickerFlag) || args.contains(micFlag) {
+            || args.contains(pickerFlag) || args.contains(micFlag) || args.contains(fileFlag) {
             return CGSize(width: 3840, height: 2160)
         }
         return nil
@@ -91,7 +94,7 @@ enum LaunchFakes {
             model.applyFake(curtain: DarkoCurtainState(active: false, status: .off,
                                                        flags: [.locksOnLocalInput, .locksOnLift]))
         }
-        if args.contains(windowFlag) || args.contains(pickerFlag) || args.contains(micFlag) {
+        if args.contains(windowFlag) || args.contains(pickerFlag) || args.contains(micFlag) || args.contains(fileFlag) {
             model.applyFake(windows: [(fakeWindowID, fakeWindowApp), (fakeWindowID + 1, "Notes")])
             var host = SessionModel.FakeHost(features: [.agentControl, .appLaunch, .humanText],
                                              agentStatus: DarkoAgentStatus(flags: [.active, .allowControl, .canStop],
@@ -100,8 +103,10 @@ enum LaunchFakes {
                 host.features.insert(.remoteMic)
                 host.remoteMicCaps = DarkoRemoteMicCaps(flags: [.driverInstalled, .listeningNow, .canUse], mode: .ask)
             }
+            if args.contains(fileFlag) { host.features.formUnion([.fileDrop, .fileFetch, .inputLease]) }
             model.applyFake(host: host)
         }
+        if let state = value(fileFlag, in: args).flatMap(fetched) { model.fileFetch.applyFake(state) }
         if args.contains(pickerFlag) {
             model.applyFake(pickerApps: ["Calendar", "Notes", "Safari"].compactMap {
                 DarkoAppEntry(bundleID: "com.apple.\($0)", name: $0)
@@ -131,6 +136,20 @@ enum LaunchFakes {
         let parts = text.lowercased().split(whereSeparator: { $0 == "x" || $0 == "×" })
         guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 else { return nil }
         return CGSize(width: w, height: h)
+    }
+
+    private static func fetched(_ state: String) -> FileFetcher.State? {
+        let offer = FileFetcher.Offer(id: 1, name: "Quarterly Report.pdf", size: 2_400_000)
+        switch state {
+        case "offered": return .offered(offer)
+        case "receiving": return .receiving(offer, received: 1_500_000)
+        case "ready":
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Notes from the Mac.txt")
+            try? Data("Copied on the Mac.\n".utf8).write(to: url)
+            return .ready(url)
+        case "notice": return .notice("Copy a file or image on your Mac first.")
+        default: return nil
+        }
     }
 
     private static func value(_ flag: String, in args: [String]) -> String? {

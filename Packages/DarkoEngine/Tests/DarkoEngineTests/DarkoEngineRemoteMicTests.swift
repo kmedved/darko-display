@@ -332,4 +332,93 @@ extension DarkoEngineTests {
         try #require(await rig.until { states.last?.id == 2 && states.last?.status == .locked })
         #expect(await rig.until { (try? files.contentsOfDirectory(atPath: folder.path)) == ["notes.txt"] })
     }
+
+    /// Get from Mac: nothing goes before the Viewer accepts, the bytes are the file's, and an offer is only good for
+    /// the copy it named.
+    @Test func copiedFileGoesOverTheBulkStreamOnlyOnceAccepted() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Several windows long, and not a whole number of parts.
+        var rng = SplitMix64(seed: 7)
+        let report = Data((0 ..< 700_001).map { _ in UInt8(truncatingIfNeeded: rng.next()) })
+        let url = root.appendingPathComponent("Report.pdf")
+        try report.write(to: url)
+
+        let rig = Rig("fileFetch")
+        var copied: [DarkoFileCopied] = []
+        var states: [DarkoFileGetState] = []
+        var received = Data()
+        var acknowledges = true
+        rig.viewer.onFileCopied = { copied.append($0) }
+        rig.viewer.onFileGetState = { states.append($0) }
+        rig.viewer.onFileBytes = { [weak viewer = rig.viewer] part in
+            #expect(part.offset == UInt64(received.count))
+            received.append(part.bytes)
+            if acknowledges { viewer?.acknowledgeCopiedFile(part.id, received: UInt64(received.count)) }
+        }
+        var item = DarkoCopiedItem(changeCount: 1, content: .file(url))
+        rig.host.copiedItem = { item }
+        rig.host.copiedChangeCount = { item.changeCount }
+        try await rig.startAndOpen()
+        defer { rig.end() }
+        func ask(_ seq: UInt16) async throws -> DarkoFileCopied {
+            try #require(rig.viewer.requestCopiedFile(seq: seq))
+            try #require(await rig.until { copied.last?.seq == seq })
+            return try #require(copied.last)
+        }
+
+        let offer = try await ask(1)
+        #expect(offer == DarkoFileCopied(seq: 1, status: .ready, id: 1, size: 700_001, name: "Report.pdf"))
+        await rig.idle(0.1)
+        #expect(received.isEmpty && rig.stream.bulkSent.isEmpty)
+        try #require(rig.viewer.getCopiedFile(offer.id))
+        try #require(await rig.until { !states.isEmpty })
+        #expect(states == [DarkoFileGetState(id: 1, status: .sent)])
+        #expect(received == report)
+        // Good once.
+        try #require(rig.viewer.getCopiedFile(offer.id))
+        try #require(await rig.until { states.count == 2 })
+        #expect(states.last?.status == .gone)
+
+        // Something else copied after the offer: neither goes.
+        received = Data()
+        let stale = try await ask(2)
+        item = DarkoCopiedItem(changeCount: 2, content: .image(Data([1, 2, 3])))
+        try #require(rig.viewer.getCopiedFile(stale.id))
+        try #require(await rig.until { states.last == DarkoFileGetState(id: stale.id, status: .changed) })
+        #expect(received.isEmpty)
+        #expect(try await ask(3).status == .failed)   // no picture in those bytes
+
+        // Unacknowledged, it stops at the window; written to meanwhile, it is not the file offered; a lock ends it.
+        item = DarkoCopiedItem(changeCount: 3, content: .file(url))
+        acknowledges = false
+        let edited = try await ask(4)
+        try #require(rig.viewer.getCopiedFile(edited.id))
+        try #require(await rig.until { UInt64(received.count) == DarkoFileBytes.windowBytes })
+        await rig.idle(0.1)
+        #expect(UInt64(received.count) == DarkoFileBytes.windowBytes)
+        let handle = try FileHandle(forUpdating: url)
+        try handle.write(contentsOf: Data([0]))
+        try handle.close()
+        acknowledges = true
+        rig.viewer.acknowledgeCopiedFile(edited.id, received: UInt64(received.count))
+        try #require(await rig.until { states.last == DarkoFileGetState(id: edited.id, status: .changed) })
+        received = Data()
+        acknowledges = false
+        let locked = try await ask(5)
+        try #require(rig.viewer.getCopiedFile(locked.id))
+        try #require(await rig.until { !received.isEmpty })
+        rig.host.screenLockChanged(true)
+        try #require(await rig.until { states.last == DarkoFileGetState(id: locked.id, status: .locked) })
+        #expect(try await ask(6).status == .locked)
+        rig.host.screenLockChanged(false)
+
+        for (seq, content, status) in [(7, .nothing, .nothing), (8, .several, .several), (9, .file(root), .folder),
+                                       (10, .file(root.appendingPathComponent("Gone.pdf")), .nothing)]
+            as [(UInt16, DarkoCopiedItem.Content, DarkoFileCopied.Status)] {
+            item = DarkoCopiedItem(changeCount: 4, content: content)
+            #expect(try await ask(seq).status == status)
+        }
+    }
 }
