@@ -26,9 +26,12 @@ final class FileDropSender {
         case photo(PhotosPickerItem)
         case file(URL)
         case shared(URL)
+        case drop(Task<StagedDropFile, Error>)
 
         func stage() async throws -> StagedDropFile {
             switch self {
+            case .drop(let load):
+                return try await load.value
             case .photo(let item):
                 guard let photo = try await item.loadTransferable(type: DropPhoto.self) else {
                     throw StagedDropFile.Failure.unreadable
@@ -45,6 +48,7 @@ final class FileDropSender {
 
         func discard() {
             if case .shared(let url) = self { Task.detached { StagedDropFile.removeInboxCopy(url) } }
+            if case .drop(let load) = self { Task { try? await load.value.discard() } }
         }
     }
 
@@ -89,6 +93,17 @@ final class FileDropSender {
             return record(.notice("Choose up to 20 files at a time."))
         }
         enqueue(urls.map(Selection.file))
+    }
+
+    /// Start every provider before onDrop returns, even though the sender processes files one at a time.
+    func sendDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty, progress == nil else { return false }
+        guard providers.count <= Self.selectionLimit else {
+            record(.notice("Choose up to 20 files at a time."))
+            return false
+        }
+        enqueue(providers.map { .drop(StagedDropFile.loadDrop($0)) })
+        return true
     }
 
     func open(_ url: URL, sendNow: Bool) {
@@ -320,6 +335,20 @@ private struct StagedDropFile: Sendable {
     let name: String
     let size: UInt64
     let kind: DarkoFileOffer.Kind
+
+    /// The provider deletes its temporary file when the callback returns. Copy it before resuming the queue.
+    @MainActor static func loadDrop(_ provider: NSItemProvider) -> Task<Self, Error> {
+        Task.immediate {
+            try await withCheckedThrowingContinuation { continuation in
+                provider.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { @Sendable url, _ in
+                    continuation.resume(with: Result {
+                        guard let url else { throw Failure.unreadable }
+                        return try copyDocument(url)
+                    })
+                }
+            }
+        }
+    }
 
     static func copyDocument(_ url: URL) throws -> Self {
         let scoped = url.startAccessingSecurityScopedResource()

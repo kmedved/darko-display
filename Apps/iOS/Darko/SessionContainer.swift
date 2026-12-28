@@ -22,6 +22,7 @@ import SillMenuUI
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+import UniformTypeIdentifiers
 
 struct SessionContainer: View {
     let presentation: SessionPresentationModel
@@ -31,6 +32,7 @@ struct SessionContainer: View {
     @State private var showingCoverHosts = false
     @State private var dropPicker: FileDropPicker?
     @State private var coverDropPicker: FileDropPicker?
+    @State private var fileHover = false
     @Environment(\.appLocked) private var appLocked
     private var model: SessionModel { presentation.model }
 
@@ -225,8 +227,22 @@ struct SessionContainer: View {
         let autoHide = presentation.controlsAutoHide
         let top = max(insets.top, 10)
         let side = max(insets.leading, insets.trailing, 12)
+        let acceptsFiles = presentation.layout == .pad && !appLocked && model.sceneActive && !model.macPictureLocked
+            && model.offersFileDrop && model.darko.inputLeaseOpen && model.fileDrop.progress == nil
         return ZStack(alignment: .top) {
             PictureSlot(presentation: presentation, size: size, canvasOverride: canvasOverride)
+                .onDrop(of: acceptsFiles ? [UTType.data] : [], isTargeted: $fileHover) { providers in
+                    acceptsFiles && model.fileDrop.sendDroppedFiles(providers)
+                }
+                .overlay {
+                    if fileHover && acceptsFiles {
+                        Label("Save to DarkoDrop on \(model.sessionName.isEmpty ? "Mac" : model.sessionName)", systemImage: "folder.badge.plus")
+                            .font(.headline)
+                            .padding()
+                            .glassEffect(.regular, in: .capsule)
+                            .allowsHitTesting(false)
+                    }
+                }
             if autoHide.hidden {
                 ShowControlsHandle { autoHide.show() }
                     .padding(.top, top)
