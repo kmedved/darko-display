@@ -14,7 +14,7 @@ import DarkoCore
 extension DarkoEngineTests {
     // MARK: Negotiation
 
-    /// Both bits in `.all` (0x5FFF): with every bit on both sides the menu bar and the curtain are in force and the
+    /// Both bits in `.all` (0x1_5FFF): with every bit on both sides the menu bar and the curtain are in force and the
     /// Host's `CURTAIN_STATE` follows its `EXT_HELLO`; with either bit missing on either side, or an M2 peer (0x3F) on
     /// either side, that feature is off: nothing of it is sent, and the Viewer's calls refuse.
     @Test func m3_extHello_menuBarAndCurtainBits() async throws {
