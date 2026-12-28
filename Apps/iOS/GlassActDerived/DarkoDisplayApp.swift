@@ -247,6 +247,31 @@ final class WindowState: ObservableObject {
     /// The app's one lock (`SharedAppLock`), which every window's `RootRouter` feeds to its own session.
     let appLock: SharedAppLock
     var lock: AppLock { appLock.lock }
+    @Published var switchTarget: MacEntity?
+
+    /// Include a dial in progress, but never a previous dial's pin after disconnection.
+    var preferredMac: Set<String> {
+        guard model.phase != .idle else { return [] }
+        let key = model.connectedHostFingerprint ?? model.dialPin
+        return key.isEmpty ? [] : [OpenMacIntent.identifier(key)]
+    }
+
+    func openMac(_ target: MacEntity, switchConfirmed: Bool = false) {
+        guard !lock.locked, !model.locked, model.sceneActive else { return }
+        switchTarget = nil
+        guard !preferredMac.contains(OpenMacIntent.identifier(target.id)) else { return }
+        // Re-read the saved record after unlock or a switch confirmation. A name alone can't identify a Mac.
+        guard let record = model.directory.hosts.first(where: { $0.fp == target.id }) else {
+            model.notice = .init(kind: .problem, title: "Mac no longer saved",
+                                 text: "Choose another Mac in Shortcuts.")
+            return
+        }
+        if model.phase != .idle {
+            guard switchConfirmed else { switchTarget = MacEntity(record); return }
+            model.endForSwitch()
+        }
+        model.connect(to: record)
+    }
 
     /// `makeModel`: the window's session (tests count them).
     init(directory: HostDirectoryModel, appLock: SharedAppLock,
@@ -296,6 +321,7 @@ struct SessionWindow: View {
     /// the throwaway copies SwiftUI makes of this view).
     @StateObject private var state: WindowState
     @Environment(\.scenePhase) private var scenePhase
+    @State private var requestedMac: MacEntity?
 
     init(directory: HostDirectoryModel, appLock: SharedAppLock,
          makeModel: @escaping @MainActor (HostDirectoryModel) -> SessionModel = { SessionModel(directory: $0) }) {
@@ -305,6 +331,7 @@ struct SessionWindow: View {
     var body: some View {
         let model = state.model
         let locked = state.lock.locked
+        let ready = scenePhase == .active && !locked && !model.locked && model.sceneActive
         RootRouter(model: model, presentation: state.presentation, lock: state.lock,
                    canvasOverride: Self.canvasOverride)
             .layoutHarness()
@@ -317,6 +344,22 @@ struct SessionWindow: View {
             .onAppear { state.opened(phase: scenePhase) }
             .onChange(of: scenePhase) { old, new in state.scenePhaseChanged(from: old, to: new) }
             .onDisappear { state.closed() }
+            .handlesExternalEvents(preferring: state.preferredMac, allowing: ["*"])
+            .onAppIntentExecution(OpenMacIntent.self) { requestedMac = $0.target }
+            .onChange(of: ready ? requestedMac : nil) { _, target in
+                guard let target else { return }
+                requestedMac = nil
+                state.openMac(target)
+            }
+            .alert("Open \(state.switchTarget?.name ?? "Mac")?",
+                   isPresented: Binding(get: { !locked && state.switchTarget != nil },
+                                        set: { if !$0 { state.switchTarget = nil } }),
+                   presenting: state.switchTarget) { target in
+                Button("Disconnect and Open") { state.openMac(target, switchConfirmed: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This will disconnect from \(model.sessionName).")
+            }
     }
 
     /// A DEBUG launch fake's session screen, with no connection (nil otherwise).
