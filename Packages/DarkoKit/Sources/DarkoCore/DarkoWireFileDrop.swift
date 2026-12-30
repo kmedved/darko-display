@@ -27,7 +27,7 @@ public struct DarkoFileOffer: DarkoWirePayload, Equatable, Sendable {
         self.name = Self.boundedName(name)
     }
 
-    private static func boundedName(_ name: String) -> String {
+    static func boundedName(_ name: String) -> String {
         guard name.utf8.count > maxNameBytes else { return name }
         let leaf = name.split(separator: "/").last ?? ""
         guard let dot = leaf.lastIndex(of: "."), dot != leaf.startIndex else {

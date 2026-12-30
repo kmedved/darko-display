@@ -22,6 +22,7 @@ import SillMenuUI
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+import UniformTypeIdentifiers
 
 struct SessionContainer: View {
     let presentation: SessionPresentationModel
@@ -31,6 +32,7 @@ struct SessionContainer: View {
     @State private var showingCoverHosts = false
     @State private var dropPicker: FileDropPicker?
     @State private var coverDropPicker: FileDropPicker?
+    @State private var fileHover = false
     @Environment(\.appLocked) private var appLocked
     private var model: SessionModel { presentation.model }
 
@@ -47,7 +49,7 @@ struct SessionContainer: View {
             }
         }
         .overlay(alignment: .bottom) { foot }
-        .modifier(FileDropPickers(sender: model.fileDrop, picker: $dropPicker))
+        .modifier(FileDropPickers(sender: model.fileDrop, fetcher: model.fileFetch, picker: $dropPicker))
         .animation(.smooth, value: model.darko.inputLeasePaused)
         .animation(.smooth, value: model.autoUnlock?.notice)
         .animation(.smooth, value: model.remoteMic.notice)
@@ -84,6 +86,7 @@ struct SessionContainer: View {
         // replaced the banners' own (`darko.unlockNotice`, `darko.windowAaClamp`, `darko.inputPaused`).
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("darko.session")
+        .environment(\.offersFileFetch, model.offersFileFetch)
     }
 
     /// The banners, and Compose & Send under them (above the keyboard: this is inside its safe area). In the laptop
@@ -94,6 +97,11 @@ struct SessionContainer: View {
             banners.padding(.horizontal, 16)
             if !appLocked && model.fileDrop.hasBanner {
                 FileDropBanners(sender: model.fileDrop, connected: true, offered: model.offersFileDrop)
+                    .padding(.horizontal, 16)
+                    .padding(.leading, fold?.maxX ?? 0)
+            }
+            if !appLocked && model.fileFetch.hasBanner {
+                FileFetchBanner(fetcher: model.fileFetch, macName: model.sessionName)
                     .padding(.horizontal, 16)
                     .padding(.leading, fold?.maxX ?? 0)
             }
@@ -219,8 +227,22 @@ struct SessionContainer: View {
         let autoHide = presentation.controlsAutoHide
         let top = max(insets.top, 10)
         let side = max(insets.leading, insets.trailing, 12)
+        let acceptsFiles = presentation.layout == .pad && !appLocked && model.sceneActive && !model.macPictureLocked
+            && model.offersFileDrop && model.darko.inputLeaseOpen && model.fileDrop.progress == nil
         return ZStack(alignment: .top) {
             PictureSlot(presentation: presentation, size: size, canvasOverride: canvasOverride)
+                .onDrop(of: acceptsFiles ? [UTType.data] : [], isTargeted: $fileHover) { providers in
+                    acceptsFiles && model.fileDrop.sendDroppedFiles(providers)
+                }
+                .overlay {
+                    if fileHover && acceptsFiles {
+                        Label("Save to DarkoDrop on \(model.sessionName.isEmpty ? "Mac" : model.sessionName)", systemImage: "folder.badge.plus")
+                            .font(.headline)
+                            .padding()
+                            .glassEffect(.regular, in: .capsule)
+                            .allowsHitTesting(false)
+                    }
+                }
             if autoHide.hidden {
                 ShowControlsHandle { autoHide.show() }
                     .padding(.top, top)

@@ -1,3 +1,4 @@
+import Foundation
 import DarkoCore
 import Testing
 
@@ -103,6 +104,9 @@ struct DarkoWireTests {
                  .privacyCurtain, .leaseAcrossRescale, .agentControl, .appLaunch, .humanText, .remoteMic].map(\.rawValue)
                 == (0 ... 12).map { 1 << $0 })
         #expect(DarkoFeatures.fileDrop.rawValue == 1 << 14)
+        #expect(DarkoFeatures.fileFetch.rawValue == 1 << 16)
+        #expect(DarkoFileCopied.Status.allCases.map(\.rawValue) == Array(0 ... 11))
+        #expect(DarkoFileGetState.Status.allCases.map(\.rawValue) == Array(0 ... 7))
         #expect(DarkoAgentAction.allCases.map(\.rawValue) == Array(0 ... 1))
         #expect(DarkoAppListStatus.allCases.map(\.rawValue) == Array(0 ... 4))
         #expect(DarkoAppLaunchStatus.allCases.map(\.rawValue) == Array(0 ... 7))
@@ -116,6 +120,23 @@ struct DarkoWireTests {
     }
 
     // MARK: Rules
+
+    @Test func fileBytesRoundTripOnTheBulkStream() throws {
+        let part = try #require(DarkoFileBytes(id: 0x0102_0304, offset: 0x0102_0304_0506_0708, bytes: Data([0xAB, 0xCD])))
+        #expect(Array(part.encodeTLV()) == [0x30, 14, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1, 0xAB, 0xCD])
+        #expect(DarkoFileBytes(id: 1, offset: 0, bytes: Data()) == nil)
+        #expect(DarkoFileBytes(id: 1, offset: 0, bytes: Data(count: DarkoFileBytes.maxBytes + 1)) == nil)
+        let whole = try #require(DarkoFileBytes(id: 1, offset: 0, bytes: Data(count: DarkoFileBytes.maxBytes)))
+        var deframer = DarkoStreamDeframer()
+        deframer.append(part.encodeTLV() + whole.encodeTLV())
+        for expected in [part, whole] {
+            let next = deframer.next()
+            #expect(next?.type == DarkoStreamType.fileBytes.rawValue)
+            #expect(next.flatMap { DarkoFileBytes.decode(body: $0.body) } == expected)
+        }
+        #expect(DarkoFileBytes.decode(body: Data(count: 12)) == nil)
+        #expect(DarkoFileBytes.decode(body: Data(count: 5)) == nil)
+    }
 
     @Test func audioStateStringsAreBoundedAtCharacterBoundaries() {
         let s = DarkoAudioState(status: .starting, source: .test, epoch: 0, label: String(repeating: "é", count: 40),

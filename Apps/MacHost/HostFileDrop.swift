@@ -2,11 +2,17 @@ import AppKit
 import Carbon
 import DarkoCore
 import DarkoHostEngine
+import GlassActCore
 
 @MainActor
 enum HostFileDrop {
     static func start(controller: HostController, darko: DarkoHostSession) {
         darko.recoverFileDropAtLaunch()
+        darko.copiedChangeCount = { NSPasteboard.general.changeCount }
+        darko.copiedItem = {
+            let pasteboard = NSPasteboard.general
+            return DarkoCopiedItem(changeCount: pasteboard.changeCount, content: copied(on: pasteboard))
+        }
         darko.onFileAction = { [weak controller] content, action in
             guard let controller else { return .notOffered }
             if controller.isScreenLocked { return .locked }
@@ -29,6 +35,18 @@ enum HostFileDrop {
             }
             return .ok
         }
+    }
+
+    /// Get from Mac: read only when the Viewer asks. Never what a password manager marks private.
+    private static func copied(on pasteboard: NSPasteboard) -> DarkoCopiedItem.Content {
+        if PasteAccess.current == .alwaysDeny { return .denied }
+        guard ClipboardSync.mayShare(types: pasteboard.types?.map(\.rawValue) ?? []) else { return .nothing }
+        let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+            as? [NSURL] ?? []
+        if files.count > 1 { return .several }
+        // Finder's own picture of a copied file is on the clipboard too: the file wins.
+        if let file = files.first { return .file(file.filePathURL ?? file as URL) }
+        return (pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff)).map { .image($0) } ?? .nothing
     }
 
     static func menuItem() -> NSMenuItem? {

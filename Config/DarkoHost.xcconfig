@@ -16,6 +16,10 @@ INFOPLIST_KEY_LSUIElement = YES
 INFOPLIST_KEY_NSPrincipalClass = NSApplication
 INFOPLIST_KEY_NSHumanReadableCopyright = Copyright © 2026 Konstantin Medvedovsky. MIT License. Based on Glass Act, Copyright © 2026 Brian Lopez.
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = Darko Host listens for Darko viewers on your local network to share this screen.
+// Get from Mac: macOS may ask the first time a copied file is in one of these.
+INFOPLIST_KEY_NSDesktopFolderUsageDescription = Darko Host sends a file you copied to your iPhone or iPad when you ask for it there.
+INFOPLIST_KEY_NSDocumentsFolderUsageDescription = Darko Host sends a file you copied to your iPhone or iPad when you ask for it there.
+INFOPLIST_KEY_NSDownloadsFolderUsageDescription = Darko Host sends a file you copied to your iPhone or iPad when you ask for it there.
 
 ENABLE_HARDENED_RUNTIME = YES
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks

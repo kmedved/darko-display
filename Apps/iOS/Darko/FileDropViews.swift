@@ -3,22 +3,42 @@ import SwiftUI
 
 enum FileDropPicker {
     case photos, files
+    /// Get from Mac: nothing to pick here.
+    case fromMac
+}
+
+extension EnvironmentValues {
+    /// The session's Mac sends what is copied there (`FileDropMenu` offers it, on the cover's sheet too).
+    @Entry var offersFileFetch = false
 }
 
 struct FileDropMenu: View {
     let pick: (FileDropPicker) -> Void
+    @Environment(\.offersFileFetch) private var offersFileFetch
 
     var body: some View {
-        Menu("Send to Mac", systemImage: "square.and.arrow.up") {
-            Button("Photo or Screenshot…", systemImage: "photo") { pick(.photos) }
-            Button("File…", systemImage: "doc") { pick(.files) }
+        Menu(offersFileFetch ? "Send or Get Files" : "Send to Mac",
+             systemImage: offersFileFetch ? "arrow.up.arrow.down" : "square.and.arrow.up") {
+            if offersFileFetch {
+                Section("Send to Mac") { sends }
+                Button("Get from Mac", systemImage: "square.and.arrow.down") { pick(.fromMac) }
+                    .accessibilityIdentifier("darko.getFromMac")
+            } else {
+                sends
+            }
         }
         .accessibilityIdentifier("darko.sendToMac")
+    }
+
+    @ViewBuilder private var sends: some View {
+        Button("Photo or Screenshot…", systemImage: "photo") { pick(.photos) }
+        Button("File…", systemImage: "doc") { pick(.files) }
     }
 }
 
 struct FileDropPickers: ViewModifier {
     let sender: FileDropSender
+    let fetcher: FileFetcher
     @Binding var picker: FileDropPicker?
     @State private var photos: [PhotosPickerItem] = []
     @Environment(\.appLocked) private var appLocked
@@ -38,6 +58,11 @@ struct FileDropPickers: ViewModifier {
                 case .success(let urls): sender.sendFiles(urls)
                 case .failure: sender.pickerFailed()
                 }
+            }
+            .onChange(of: picker) { _, picked in
+                guard picked == .fromMac else { return }
+                picker = nil
+                if !appLocked { fetcher.ask() }
             }
     }
 
@@ -72,7 +97,7 @@ struct FileDropBanners: View {
         let count = sender.waiting.count
         let title = count == 1 ? "1 file waiting" : "\(count) files waiting"
         let connect = count == 1 ? "connect to a Mac to send it" : "connect to a Mac to send them"
-        return banner {
+        return FileBanner {
             Text(connected ? title : "\(title): \(connect)")
             if connected && !offered {
                 Text("This Mac doesn’t accept files.").font(.footnote)
@@ -89,7 +114,7 @@ struct FileDropBanners: View {
     }
 
     private func sending(_ progress: FileDropSender.Progress) -> some View {
-        banner {
+        FileBanner {
             HStack {
                 switch progress {
                 case .preparing:
@@ -105,7 +130,7 @@ struct FileDropBanners: View {
     }
 
     private var result: some View {
-        banner {
+        FileBanner {
             HStack {
                 if sender.receipts.count > 1 {
                     Button("Previous file", systemImage: "chevron.left") {
@@ -140,9 +165,14 @@ struct FileDropBanners: View {
         .simultaneousGesture(TapGesture().onEnded { sender.touchResult() })
         .accessibilityIdentifier("darko.fileDrop.banner")
     }
+}
 
-    private func banner(@ViewBuilder _ content: () -> some View) -> some View {
-        VStack(spacing: 5, content: content)
+/// One file's news over the picture, going either way.
+struct FileBanner<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 5) { content }
             .font(.callout.weight(.semibold))
             .buttonStyle(.bordered)
             .padding(.horizontal, 12)

@@ -17,7 +17,7 @@ let madeUpWord = utf8("pretend-word-42")
 enum WireVectors {
     /// Every message with its exact body.
     static let golden: [(DarkoExtMessage, [UInt8])] = [
-        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x5F, 0x00, 0x00, 0x01, 0x01]),
+        (.extHello(DarkoExtHello()), [0x01, 0x01, 0xFF, 0x5F, 0x01, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: [.fidelity, .audio], codecs: [DarkoWire.Codec.aacELD])),
          [0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x01]),
         (.extHello(DarkoExtHello(extVersion: 1, features: .fidelity, codecs: [])),
@@ -181,6 +181,18 @@ enum WireVectors {
                                      leaseGeneration: 0x0A0B, leaseToken: 0xC1C2_C3C4)),
          [0xA4, 2, 1, 6, 5, 4, 3, 2, 0x0B, 0x0A, 0, 0, 0xC4, 0xC3, 0xC2, 0xC1]),
         (.fileActionResult(DarkoFileActionResult(seq: 0x0102, status: .secureField)), [0xA5, 2, 1, 7]),
+        (.fileCopiedRequest(DarkoFileCopiedRequest(seq: 0x0102, leaseGeneration: 0x0A0B, leaseToken: 0xC1C2_C3C4)),
+         [0xA6, 2, 1, 0x0B, 0x0A, 0, 0, 0xC4, 0xC3, 0xC2, 0xC1]),
+        (.fileCopied(DarkoFileCopied(seq: 0x0102, status: .ready, id: 0x0304_0506, size: 0x0102_0304_0506_0708,
+                                     kind: .image, name: "Report.pdf")),
+         [0xA7, 2, 1, 0, 6, 5, 4, 3, 8, 7, 6, 5, 4, 3, 2, 1, 1] + str8("Report.pdf")),
+        (.fileCopied(DarkoFileCopied(seq: 0x0102, status: .several)), [0xA7, 2, 1, 2] + bytes(0, 14)),
+        (.fileGet(DarkoFileGet(id: 0x0102_0304, leaseGeneration: 0x0A0B, leaseToken: 0xC1C2_C3C4)),
+         [0xA8, 4, 3, 2, 1, 0x0B, 0x0A, 0, 0, 0xC4, 0xC3, 0xC2, 0xC1]),
+        (.fileGetState(DarkoFileGetState(id: 0x0102_0304, status: .changed)), [0xA9, 4, 3, 2, 1, 2]),
+        (.fileGetAck(DarkoFileGetAck(id: 0x0102_0304, received: 0x10002)),
+         [0xAA, 4, 3, 2, 1, 2, 0, 1, 0, 0, 0, 0, 0]),
+        (.fileGetCancel(DarkoFileGetCancel(id: 0x0102_0304)), [0xAB, 4, 3, 2, 1]),
     ] + remoteMicGolden
 
     /// An older Viewer's `MENUBAR_INVOKE`, which ends at the title.
@@ -233,6 +245,7 @@ enum WireVectors {
         [0xA0] + bytes(0, 21) + [200] + bytes(0x61, 200),
         [0xA1] + bytes(0, 13) + [120] + bytes(0x61, 120),
         [0xA2] + bytes(0, 12) + [0, 0x40] + bytes(0x61, 16_384),
+        [0xA7] + bytes(0, 16) + [200] + bytes(0x61, 200),
     ] + remoteMicEdges
 
     /// Bodies a decoder refuses for a value (every short body is refused too: `everyShorterBodyIsMalformed`).
@@ -322,5 +335,8 @@ enum WireVectors {
         [0xA2] + bytes(0, 12) + [1, 0x40] + bytes(0x61, 16_385),
         [0xA4] + bytes(0, 6) + [3] + bytes(0, 8),
         [0xA5, 0, 0, 9],
+        [0xA7, 0, 0, 12] + bytes(0, 14), // status 12
+        [0xA7] + bytes(0, 16) + [201] + bytes(0x61, 201),
+        [0xA9, 0, 0, 0, 0, 8], // status 8
     ] + remoteMicMalformed
 }

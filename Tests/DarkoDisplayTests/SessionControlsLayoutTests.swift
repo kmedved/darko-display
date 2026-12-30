@@ -139,6 +139,27 @@ struct SessionControlsLayoutTests {
         return (model, presentation)
     }
 
+    @Test("A file dragged onto the iPad picture is staged and offered to the session")
+    func dropFileOnPicture() async throws {
+        let (model, _) = live(#function, layout: .pad)
+        defer { model.cancel() }
+        model.applyFake(host: .init(features: [.fileDrop, .inputLease]))
+        let file = URL.temporaryDirectory.appendingPathComponent("\(UUID()).txt")
+        try Data("From Files".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let provider = try #require(NSItemProvider(contentsOf: file))
+        let sender = model.fileDrop
+        #expect(sender.sendDroppedFiles([provider]))
+        #expect(sender.progress == .preparing)
+        for _ in 0..<200 where sender.progress != nil { try await Task.sleep(for: .milliseconds(10)) }
+        // This fixture has no network. Only after staging succeeds does sendFileOffer report the paused connection.
+        guard case .notice(let message) = sender.receipts.first else {
+            Issue.record("The file never reached the sender")
+            return
+        }
+        #expect(message == "The connection paused. Send the file again.")
+    }
+
     private static func window(_ id: UInt32, _ app: String) -> WireWindow {
         WireWindow(windowID: id, appName: app, title: "\(app) window", thumbFormat: WindowThumbFormat.none,
                    thumbWidth: 0, thumbHeight: 0, thumb: [])

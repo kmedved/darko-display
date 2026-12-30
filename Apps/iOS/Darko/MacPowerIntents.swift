@@ -32,6 +32,21 @@ struct SavedMacQuery: EntityStringQuery {
     }
 }
 
+/// SwiftUI delivers this to one window before it comes forward. Prefer the window already showing this Mac.
+struct OpenMacIntent: OpenIntent, TargetContentProvidingIntent {
+    static let title: LocalizedStringResource = "Open Mac"
+    static let supportedModes: IntentModes = .foreground
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+
+    @Parameter(title: "Mac") var target: MacEntity
+
+    var contentIdentifier: String { Self.identifier(target.id) }
+
+    static func identifier(_ fingerprint: String) -> String {
+        "darko.mac." + HostRecordV1.canonicalFingerprint(fingerprint)
+    }
+}
+
 struct LockMacIntent: AppIntent {
     static let title: LocalizedStringResource = "Lock Mac"
     static let openAppWhenRun = false
@@ -84,6 +99,10 @@ private func performMacCommand(_ command: MacCommand, selected: MacEntity?, para
 
 struct MacPowerShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: OpenMacIntent(), phrases: [
+            "Open my Mac with \(.applicationName)",
+            "Open \(\.$target) with \(.applicationName)",
+        ], shortTitle: "Open Mac", systemImageName: "desktopcomputer")
         AppShortcut(intent: LockMacIntent(), phrases: [
             "Lock my Mac with \(.applicationName)",
             "Lock \(\.$mac) with \(.applicationName)",

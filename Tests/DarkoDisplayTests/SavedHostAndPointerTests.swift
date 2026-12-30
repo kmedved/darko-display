@@ -17,6 +17,38 @@ struct SavedHostAndPointerTests {
 
     // MARK: Saved addresses
 
+    @Test("Open Mac respects the lock, reuses the chosen Mac and asks before switching")
+    func openMacShortcut() async throws {
+        let model = Fixtures.model()
+        let (lock, auth) = Fixtures.lockedLock()
+        let state = WindowState(directory: model.directory, appLock: SharedAppLock(lock: lock), makeModel: { _ in model })
+        let other = String(repeating: "cd", count: 32)
+        model.directory.recordConnection(fingerprint: Self.fp, name: "Studio", address: Self.lan, prefs: .empty)
+        model.directory.recordConnection(fingerprint: other, name: "Mini",
+                                         address: HostAddress(kind: .lan, host: "192.0.2.21"), prefs: .empty)
+        let studio = MacEntity(try #require(model.directory.hosts.first { $0.fp == Self.fp }))
+        let mini = MacEntity(try #require(model.directory.hosts.first { $0.fp == other }))
+        defer { model.cancel() }
+
+        state.openMac(studio)
+        #expect(model.phase == .idle && model.controller == nil)
+        auth.accepts = true
+        await lock.unlock()
+        model.setLocked(false)
+        state.openMac(studio)
+        let first = try #require(model.controller)
+        #expect(model.dialPin == studio.id)
+        #expect(state.preferredMac == [OpenMacIntent.identifier(studio.id)])
+        model.phase = .inSession
+        state.openMac(studio)
+        #expect(model.controller === first && state.switchTarget == nil)
+        state.openMac(mini)
+        #expect(model.controller === first && state.switchTarget == mini)
+        state.openMac(mini, switchConfirmed: true)
+        #expect(model.controller !== first && model.dialPin == mini.id)
+        #expect(state.switchTarget == nil)
+    }
+
     @Test("A Mac saved at two addresses has them raced; at one, it is dialed at once; both pinned to its key")
     func twoAddressesAreRaced() {
         let model = Fixtures.model()

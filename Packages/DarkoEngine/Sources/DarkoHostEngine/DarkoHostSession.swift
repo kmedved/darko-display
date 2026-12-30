@@ -68,6 +68,8 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
         /// While the Viewer is the Mac's microphone, whether its sound still comes, and it still may, is looked at this
         /// often.
         var remoteMicPollSeconds = 0.1
+        /// An offered copy the Viewer doesn't take is let go of after this long.
+        var fileOfferSeconds = 60.0
         /// One `OVERVIEW_THUMB` chunk per this interval on the bulk stream.
         var overviewChunkIntervalSeconds = DarkoStreamBulkPacer.defaultInterval
     }
@@ -404,6 +406,30 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
     /// for it.
     @MainActor private var lastFileState: DarkoFileState?
 
+    /// The item offered to the Viewer (Get from Mac), and how much of it has gone.
+    private struct OutgoingFile {
+        let id: UInt32
+        let key: UUID
+        let connection: UInt64
+        let changeCount: Int
+        let size: UInt64
+        var sending = false
+        /// A read (or the last look at the file) is under way.
+        var reading = false
+        var sent: UInt64 = 0
+        var acknowledged: UInt64 = 0
+    }
+
+    private let fileFetchSource = HostFileFetchSource()
+    @MainActor private var outgoingFile: OutgoingFile?
+    @MainActor private var outgoingFileID: UInt32 = 0
+    @MainActor private var outgoingFileExpiry: Task<Void, Never>?
+    /// The newest request whose item is still being opened.
+    @MainActor private var openingFile: UUID?
+    /// As `lastFileState`.
+    @MainActor private var lastFileCopied: DarkoFileCopied?
+    @MainActor private var lastFileGetState: DarkoFileGetState?
+
     /// The remote mic: the session on, what the Host app last said of the Mac's side, and what the Viewer was told.
     private var remoteMic: DarkoRemoteMicStart?
     private var remoteMicWatch: Task<Void, Never>?
@@ -506,6 +532,10 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
 
     @MainActor public var onFileAction: (@MainActor (DarkoFilePasteboardContent, DarkoFileAction.Action)
                                                     -> DarkoFileActionResult.Status)?
+
+    /// What is copied on this Mac, read only when the Viewer asks (Get from Mac), and the clipboard's change count.
+    @MainActor public var copiedItem: (@MainActor () -> DarkoCopiedItem)?
+    @MainActor public var copiedChangeCount: (@MainActor () -> Int)?
 
     /// Clears incomplete files left by a previous Host process.
     public func recoverFileDropAtLaunch() { fileDropStore.recoverAtLaunch() }
@@ -933,10 +963,23 @@ public final class DarkoHostSession: @unchecked Sendable {   // state under `sha
             let receivedUS = arrival(arrivedUS)
             let presses = leaseLock.withLockUnchecked { $0.presses }
             onMain { $0.fileActionRequested(action, connection: connection, receivedUS: receivedUS, presses: presses) }
+        case .fileCopiedRequest(let request):
+            let receivedUS = arrival(arrivedUS)
+            onMain { $0.copiedFileRequested(request, connection: connection, receivedUS: receivedUS) }
+        case .fileGet(let get):
+            let receivedUS = arrival(arrivedUS)
+            onMain { $0.fileGetRequested(get, connection: connection, receivedUS: receivedUS) }
+        case .fileGetAck(let ack):
+            onMain { $0.fileGetAcknowledged(ack, connection: connection) }
+        case .fileGetCancel(let cancel):
+            onMain { host in
+                guard host.outgoingFile?.connection == connection, host.outgoingFile?.id == cancel.id else { return }
+                host.endFileFetch(nil)
+            }
         case .fidelityState, .audioState, .lockState, .unlockResult, .overviewState, .windowAaState, .windowAaCaps,
              .inputLease, .inputResyncAck, .menuBarTree, .menuBarResult, .curtainState, .agentStatus, .appList,
              .appLaunchResult, .humanTextResult, .secureInputState, .remoteMicCaps, .remoteMicState,
-             .fileState, .fileActionResult, .unknown:
+             .fileState, .fileActionResult, .fileCopied, .fileGetState, .unknown:
             break   // Host → Viewer messages, or a newer Viewer's
         }
     }
@@ -1661,7 +1704,14 @@ extension DarkoHostSession {
         shared.withLockUnchecked { $0.pacer = pacer }
         // On the transport's own queue: the transport is running by now (`sessionBegan` comes at `.ready`).
         darkoStream.setOnDarkoStreamReset { [weak sender] in sender?.streamDidReset() }
-        darkoStream.setOnDarkoBulkStreamReset { [weak pacer] in pacer?.streamDidReset() }
+        darkoStream.setOnDarkoBulkStreamReset { [weak self, weak pacer] in
+            pacer?.streamDidReset()
+            self?.onMain { host in
+                if host.outgoingFile?.connection == connection, host.outgoingFile?.sending == true {
+                    host.endFileFetch(.failed)
+                }
+            }
+        }
         refreshInputViewOnly()
         sessionActive = true
         appliedCaptureScale = nil
@@ -1696,6 +1746,10 @@ extension DarkoHostSession {
         endFileDrop(.cancelled, reply: false)
         savedFiles.removeAll()
         lastFileState = nil
+        endFileFetch(nil)
+        openingFile = nil
+        lastFileCopied = nil
+        lastFileGetState = nil
         endRemoteMic(.off)
         lastRemoteMicCapsSent = nil
         sessionActive = false
@@ -1799,6 +1853,7 @@ extension DarkoHostSession {
         if locked {
             endRemoteMic(.locked)
             endFileDrop(.locked)
+            endFileFetch(.locked)
         }
         publishRemoteMicCaps()
     }
@@ -1819,6 +1874,9 @@ extension DarkoHostSession {
         if !activeFeatures.contains([.remoteMic, .inputLease]) { endRemoteMic(.disabledOnHost) }
         if !activeFeatures.contains([.fileDrop, .inputLease]) { endFileDrop(.notOffered) }
         if let lastFileState { sendFileState(lastFileState, connection: connection) }
+        if !activeFeatures.contains([.fileFetch, .inputLease]) { endFileFetch(.notOffered) }
+        if let lastFileCopied { sendExtension(.fileCopied(lastFileCopied), connection: connection) }
+        if let lastFileGetState { sendExtension(.fileGetState(lastFileGetState), connection: connection) }
         lastRemoteMicCapsSent = nil
         refreshInputViewOnly()   // (the remote mic's caps go with it)
         publishAudioState()
@@ -2105,7 +2163,10 @@ extension DarkoHostSession {
             return became
         }
         checkRemoteMicPeer()
-        if viewOnly { endFileDrop(.notAllowed) }
+        if viewOnly {
+            endFileDrop(.notAllowed)
+            endFileFetch(.notAllowed)
+        }
         guard became else { return }
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -2678,6 +2739,135 @@ extension DarkoHostSession {
     private func sendFileActionResult(_ action: DarkoFileAction, _ status: DarkoFileActionResult.Status,
                                       connection: UInt64) {
         sendExtension(.fileActionResult(DarkoFileActionResult(seq: action.seq, status: status)), connection: connection)
+    }
+
+    // MARK: - What is copied here, to the Viewer (main; reads on its own file queue)
+
+    private func fileFetchRefusal(_ connection: UInt64) -> ControlRefusal? {
+        controlRefusal([.fileFetch, .inputLease], connection: connection,
+                       handled: copiedItem != nil && copiedChangeCount != nil)
+    }
+
+    private func copiedFileRequested(_ request: DarkoFileCopiedRequest, connection: UInt64, receivedUS: UInt64) {
+        guard isCurrent(connection) else { return }
+        if let refusal = fileFetchRefusal(connection) {
+            return refuseCopiedFile(request, refusal.status(.notOffered, .notAllowed, .locked), connection)
+        }
+        guard leaseGate(for: connection)?.isLeaseFresh(generation: request.leaseGeneration, token: request.leaseToken,
+                                                       nowUS: receivedUS) == true else { return refuseCopiedFile(request, .late, connection) }
+        guard outgoingFile?.sending != true else { return refuseCopiedFile(request, .busy, connection) }
+        guard let item = copiedItem?() else { return refuseCopiedFile(request, .notOffered, connection) }
+        endFileFetch(nil)
+        let key = UUID()
+        openingFile = key
+        fileFetchSource.open(item.content, key: key) { [weak self] status, opened in
+            self?.onMain { host in
+                guard host.isCurrent(connection), host.openingFile == key else { return host.fileFetchSource.close(key) }
+                host.openingFile = nil
+                var status = status
+                if let refusal = host.fileFetchRefusal(connection) {
+                    status = refusal.status(.notOffered, .notAllowed, .locked)
+                } else if host.leaseGate(for: connection)?.isLeaseLive(generation: request.leaseGeneration,
+                                                                       nowUS: host.clock()) != true {
+                    status = .late
+                }
+                guard status == .ready, let opened else {
+                    host.fileFetchSource.close(key)
+                    return host.refuseCopiedFile(request, status == .ready ? .failed : status, connection)
+                }
+                host.outgoingFileID &+= 1
+                let id = host.outgoingFileID
+                host.outgoingFile = OutgoingFile(id: id, key: key, connection: connection,
+                                                 changeCount: item.changeCount, size: opened.size)
+                host.outgoingFileExpiry = Task { @MainActor [weak host] in
+                    try? await Task.sleep(for: .seconds(host?.options.fileOfferSeconds ?? 0))
+                    guard !Task.isCancelled, let host, host.outgoingFile?.key == key else { return }
+                    host.endFileFetch(.gone)
+                }
+                host.sendFileCopied(DarkoFileCopied(seq: request.seq, status: .ready, id: id, size: opened.size,
+                                                    kind: opened.kind, name: opened.name), connection: connection)
+            }
+        }
+    }
+
+    private func refuseCopiedFile(_ request: DarkoFileCopiedRequest, _ status: DarkoFileCopied.Status,
+                                  _ connection: UInt64) {
+        sendFileCopied(DarkoFileCopied(seq: request.seq, status: status), connection: connection)
+    }
+
+    private func sendFileCopied(_ copied: DarkoFileCopied, connection: UInt64) {
+        lastFileCopied = copied
+        sendExtension(.fileCopied(copied), connection: connection)
+    }
+
+    private func fileGetRequested(_ get: DarkoFileGet, connection: UInt64, receivedUS: UInt64) {
+        guard isCurrent(connection) else { return }
+        guard let file = outgoingFile, file.id == get.id, file.connection == connection, !file.sending else {
+            return sendFileGetState(DarkoFileGetState(id: get.id, status: .gone), connection: connection)
+        }
+        if let refusal = fileFetchRefusal(connection) {
+            return endFileFetch(refusal.status(.notOffered, .notAllowed, .locked))
+        }
+        guard leaseGate(for: connection)?.isLeaseFresh(generation: get.leaseGeneration, token: get.leaseToken,
+                                                       nowUS: receivedUS) == true else { return endFileFetch(.late) }
+        // Something else was copied since it was offered.
+        guard copiedChangeCount?() == file.changeCount else { return endFileFetch(.changed) }
+        outgoingFileExpiry?.cancel()
+        outgoingFile?.sending = true
+        pumpFileFetch()
+    }
+
+    /// Reads and sends the next part while the window has room; once every byte is acknowledged, looks at the file a
+    /// last time.
+    private func pumpFileFetch() {
+        guard let file = outgoingFile, file.sending, !file.reading else { return }
+        if file.acknowledged == file.size {
+            outgoingFile?.reading = true
+            fileFetchSource.isUnchanged(key: file.key) { [weak self] unchanged in
+                self?.onMain { if $0.outgoingFile?.key == file.key { $0.endFileFetch(unchanged ? .sent : .changed) } }
+            }
+            return
+        }
+        let room = DarkoFileBytes.windowBytes - (file.sent - file.acknowledged)
+        let count = Int(min(file.size - file.sent, room, UInt64(DarkoFileBytes.maxBytes)))
+        guard count > 0 else { return }
+        outgoingFile?.reading = true
+        fileFetchSource.read(offset: file.sent, count: count, key: file.key) { [weak self] bytes in
+            self?.onMain { host in
+                guard host.outgoingFile?.key == file.key else { return }
+                guard let bytes, let part = DarkoFileBytes(id: file.id, offset: file.sent, bytes: bytes),
+                      let pacer = host.shared.withLockUnchecked({ $0.pacer }) else { return host.endFileFetch(.failed) }
+                // Not paced: the window is what bounds it.
+                pacer.sendNow(part.encodeTLV())
+                host.outgoingFile?.reading = false
+                host.outgoingFile?.sent += UInt64(count)
+                host.pumpFileFetch()
+            }
+        }
+    }
+
+    private func fileGetAcknowledged(_ ack: DarkoFileGetAck, connection: UInt64) {
+        guard let file = outgoingFile, file.id == ack.id, file.connection == connection, file.sending else { return }
+        guard ack.received >= file.acknowledged, ack.received <= file.sent else { return endFileFetch(.failed) }
+        outgoingFile?.acknowledged = ack.received
+        pumpFileFetch()
+    }
+
+    /// Lets go of the offer or stops its transfer. `status`: what the Viewer hears (nil: nothing, it asked or is gone).
+    private func endFileFetch(_ status: DarkoFileGetState.Status?) {
+        outgoingFileExpiry?.cancel()
+        outgoingFileExpiry = nil
+        guard let file = outgoingFile else { return }
+        outgoingFile = nil
+        fileFetchSource.close(file.key)
+        if let status {
+            sendFileGetState(DarkoFileGetState(id: file.id, status: status), connection: file.connection)
+        }
+    }
+
+    private func sendFileGetState(_ state: DarkoFileGetState, connection: UInt64) {
+        lastFileGetState = state
+        sendExtension(.fileGetState(state), connection: connection)
     }
 
     // MARK: - Composed text (main's secure-input status)
