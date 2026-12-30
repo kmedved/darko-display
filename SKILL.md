@@ -14,8 +14,10 @@ runbook is [docs/FLEET.md](docs/FLEET.md).
 ## Before anything
 
 - The SSH user must be **logged in at the Mac's screen**, and the Mac must have been **unlocked once since it
-  started**. Otherwise you get `no_console_user` or `device_locked_since_boot` (exit 20). Ask the person at the Mac.
-  Neither can be fixed over SSH.
+  started**. Otherwise you get `no_console_user` or `device_locked_since_boot` (exit 20). Darko Host cannot unlock
+  FileVault or the Login Window on its own: recover at the Mac, or remotely via Apple's native pre-boot SSH (macOS 26+
+  FileVault unlock) and Apple Screen Sharing (Login Window / first unlock). For planned unattended reboots on FileVault
+  Macs, use `fdesetup authrestart`.
 
 ## Troubleshoot in this order
 
@@ -41,8 +43,11 @@ Keys are `ga1…` strings or 64 hex digits. Get a Host's key with `darko-fleet h
 - **Never pass `--expect-old-key` on your own.** Exit 40 (`key_mismatch`) means a different key is already saved
   for that Mac. That's either a reinstalled Mac or an impostor. Ask the user to confirm the key change first.
 - **One change at a time.** After each change, check the result before making the next one.
-- **Ask before changing OS permissions or network settings.** Screen & System Audio Recording and Accessibility
-  (System Settings › Privacy & Security) are granted by the person at the Mac.
+- **Ask before changing OS permissions or network settings.** Screen & System Audio Recording and **System & App
+  Protection Override** on macOS 27.3+ (**Device Control and Data Access** on macOS 27.0–27.2; **Accessibility** on
+  older macOS — in 27.3+, Accessibility lists only assistive tools) in System Settings › Privacy & Security are granted
+  by the person at the Mac. On macOS 27.3+, choose **Always** rather than **Ask First** for unattended control
+  (`AXIsProcessTrusted()` returns a single boolean and cannot distinguish Ask First from Always).
 - **Never force-quit or kill Darko Host or Darko Viewer.** On `viewer_busy` or `unconfirmed` (exit 30), wait and
   retry. On `timed_out` or `sync_timed_out` (also 30), check `status` / `hosts list` before retrying a change.
 

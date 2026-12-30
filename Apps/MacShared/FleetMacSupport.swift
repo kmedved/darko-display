@@ -293,7 +293,8 @@ struct FleetIdentity: Sendable {
             switch self {
             case .missing: "No key yet: open the app once in the logged-in session to make it (nothing was created)."
             case .lockedSinceBoot: "This Mac hasn't been unlocked since it started, so the keychain is closed: "
-                + "log in at the Mac once."
+                + "unlock it once at the Mac or via Apple Screen Sharing (pre-boot SSH for FileVault boots; "
+                + "fdesetup authrestart for planned reboots)."
             case .keychain(let status): "The keychain refused (OSStatus \(status))."
             case .unreadable(let why): "The key was found but can't be read: \(why)."
             case .signature(let why): "The key didn't pass a test signature: \(why)."

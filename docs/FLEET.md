@@ -14,9 +14,12 @@ Agents should read [`SKILL.md`](../SKILL.md) first. It's the short version of th
 - Copy `scripts/darko-fleet` to the Mac (for example `~/bin/darko-fleet`) and make it executable.
 - **Log in at the Mac's screen as the SSH user.** The Viewer is sandboxed, so `darko-fleet viewer` starts it with
   `open` inside the logged-in (Aqua) session. That session holds its keychain, its Secure Enclave key and iCloud.
-  Without a console login, the Viewer verbs stop with `no_console_user` (exit 20).
+  Without a console login, the Viewer verbs stop with `no_console_user` (exit 20). Recover at the Mac, or sign in
+  remotely via Apple Screen Sharing (and macOS 26+ pre-boot SSH if the Mac is still at FileVault).
 - **Unlock the Mac once after it starts.** The keys are kept "after first unlock", so a Mac that hasn't been unlocked
-  since boot reports `device_locked_since_boot`. Nothing can fix that over SSH.
+  since boot reports `device_locked_since_boot`. Darko Host cannot unlock FileVault or the Login Window on its own:
+  unlock once at the Mac or via Apple Screen Sharing (after pre-boot SSH for FileVault boots), and use
+  `fdesetup authrestart` for planned unattended reboots on FileVault Macs.
 
 ## Commands
 
@@ -27,7 +30,7 @@ darko-fleet viewer <verb> [--json] [--dry-run] [--yes]
 
 | Host verb | What it does |
 |---|---|
-| `doctor` | Checks the console user, the key (with a test signature), Screen Recording and Accessibility, and whether the Host is running |
+| `doctor` | Checks the console user, the key (with a test signature), Screen Recording and System & App Protection Override (Accessibility on older macOS), and whether the Host is running |
 | `status` | Shows the build, displays, permissions, key, approvals, the running Host, its relay and its last status line |
 | `diag` | Prints diagnostics for AI (allowlisted) |
 | `identity` | Prints the key (`ga1…`), its 64-hex ID and where it's stored. Never creates a key |
@@ -77,8 +80,11 @@ darko-fleet viewer <verb> [--json] [--dry-run] [--yes]
 - **The running apps are never killed.** The Viewer hands the saved Macs over cooperatively (see below). If it
   doesn't do so in 10 s, the command line gives up with `viewer_busy` and nothing changes.
 - **Ask before you change OS permissions or network settings, and make one change at a time.** The command line
-  never changes either. Screen & System Audio Recording and Accessibility are granted by the person at the Mac, in
-  System Settings › Privacy & Security.
+  never changes either. Screen & System Audio Recording and **System & App Protection Override** on macOS 27.3+
+  (**Device Control and Data Access** on macOS 27.0–27.2; **Accessibility** on older macOS — in 27.3+, Accessibility
+  lists only assistive tools) are granted by the person at the Mac, in System Settings › Privacy & Security. On macOS
+  27.3+, set Darko Host to **Always** rather than **Ask First** for unattended control (`AXIsProcessTrusted()` returns
+  a single boolean and cannot distinguish Ask First from Always).
 
 ## Troubleshooting order
 

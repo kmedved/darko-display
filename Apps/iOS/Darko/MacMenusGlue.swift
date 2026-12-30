@@ -225,7 +225,8 @@ final class DarkoMenuSource: MacMenuSource {
         case .changed: MacMenuState.changedNote
         case .gone: "The app or the menu is gone."
         case .notAnswering: MacMenuState.noAnswer(mac: "")
-        case .notTrusted: "Darko Host needs Accessibility on the Mac to use its menus."
+        case .notTrusted:
+            "Darko Host needs System & App Protection Override (Accessibility on older macOS) on the Mac to use its menus."
         case .tooMany: "The Mac is busy. Try again."
         case .late: "It came too late to be pressed. Try again."
         case .locked: "The Mac is locked."
@@ -241,7 +242,8 @@ final class DarkoMenuSource: MacMenuSource {
         switch status {
         case .ok: nil
         case .noMenus: "\(app.isEmpty ? "The app" : app) has no menus."
-        case .notTrusted: "Darko Host needs Accessibility on the Mac to show its menus."
+        case .notTrusted:
+            "Darko Host needs System & App Protection Override (Accessibility on older macOS) on the Mac to show its menus."
         case .changed: MacMenuState.changedNote
         case .gone: "The app or the menu is gone."
         case .notAnswering: MacMenuState.noAnswer(mac: app)

@@ -90,17 +90,28 @@ public struct RedactedDiagnostics: Encodable, Equatable, Sendable {
         case unsentDirectoryChanges = "unsent_directory_changes"
         case noSavedHosts = "no_saved_hosts"
 
-        public var text: String {
+        public var text: String { text(forOS: RedactedDiagnostics.currentOS) }
+
+        /// Hint sentence tailored to `os` (e.g. macOS 27.3's System & App Protection Override vs older Accessibility).
+        public func text(forOS os: String) -> String {
             switch self {
-            case .noConsoleUser: "Nobody is logged in at this Mac as this user: log in at the Mac first."
-            case .deviceLockedSinceBoot: "This Mac hasn't been unlocked since it started: log in at the Mac once."
+            case .noConsoleUser:
+                "Nobody is logged in at this Mac as this user: log in at the Mac, or sign in remotely via Apple Screen Sharing (or pre-boot SSH if still at FileVault) first."
+            case .deviceLockedSinceBoot:
+                "This Mac hasn't been unlocked since it started: unlock it once at the Mac or via Apple Screen Sharing (for FileVault boots use pre-boot SSH; for planned reboots use fdesetup authrestart)."
             case .identityMissing: "No key yet: open the app once in the logged-in session to make it."
             case .hostNotRunning: "Darko Host isn't running: open it at the Mac."
             case .viewerNotRunning: "Darko Viewer isn't running: only saved state is shown."
             case .grantScreenRecording:
                 "Darko Host needs Screen & System Audio Recording (Privacy & Security): ask the person at the Mac."
             case .grantAccessibility:
-                "Darko Host needs Accessibility (Privacy & Security) for control: ask the person at the Mac."
+                if RedactedDiagnostics.isMacOS27_3OrLater(os) {
+                    "Darko Host needs System & App Protection Override (Privacy & Security; choose Always rather than Ask First for unattended control): ask the person at the Mac."
+                } else if os.hasPrefix("macOS ") {
+                    "Darko Host needs \(RedactedDiagnostics.controlPermissionPaneName(forOS: os)) (Privacy & Security) for control: ask the person at the Mac."
+                } else {
+                    "Darko Host needs System & App Protection Override (Accessibility on older macOS, Privacy & Security) for control: ask the person at the Mac."
+                }
             case .noApprovedViewers: "No viewer is approved on this Host yet."
             case .relayOffline: "The Zero-VPN relay isn't connected: check its signaling server URL."
             case .relayedPath: "The session is relayed: a direct path (LAN, Tailscale) would be faster."
@@ -322,11 +333,11 @@ public struct RedactedDiagnostics: Encodable, Equatable, Sendable {
             lines.append("Relay: \(host.relayOnline ? "online" : "offline") · \(host.relayAllowedCount) allowed · "
                 + "\(host.relayLiveSessions) relayed sessions")
             lines.append("Permissions: Screen Recording \(Self.grant(host.screenRecording)) · "
-                + "Accessibility \(Self.grant(host.accessibility))")
+                + "\(Self.controlPermissionPaneName(forOS: os)) \(Self.grant(host.accessibility))")
         }
         if !hints.isEmpty {
             lines.append("Hints:")
-            lines += hints.map { "- \($0.text)" }
+            lines += hints.map { "- \($0.text(forOS: os))" }
         }
         return lines.joined(separator: "\n")
     }
@@ -402,6 +413,34 @@ public struct RedactedDiagnostics: Encodable, Equatable, Sendable {
             return head + "…" + tail
         }
         return nil
+    }
+
+    /// What System Settings › Privacy & Security calls the Mac Host's control permission for `os`
+    /// (matches `HostPermissions.PaneName.deviceControl`). On macOS 27.3+, "Accessibility" lists only assistive
+    /// tools; remote control moved to "System & App Protection Override" (with per-app Ask First / Always grants).
+    public static func controlPermissionPaneName(forOS os: String) -> String {
+        guard let (major, minor) = macOSVersion(from: os) else { return "System & App Protection Override" }
+        if major > 27 || (major == 27 && minor >= 3) { return "System & App Protection Override" }
+        if major == 27 { return "Device Control and Data Access" }
+        return "Accessibility"
+    }
+
+    /// True when `os` is macOS 27.3 or newer.
+    public static func isMacOS27_3OrLater(_ os: String) -> Bool {
+        guard let (major, minor) = macOSVersion(from: os) else { return false }
+        return major > 27 || (major == 27 && minor >= 3)
+    }
+
+    /// What this Mac's System Settings › Privacy & Security calls the Host's control permission.
+    public static var currentControlPermissionPaneName: String {
+        controlPermissionPaneName(forOS: currentOS)
+    }
+
+    private static func macOSVersion(from os: String) -> (major: Int, minor: Int)? {
+        guard os.hasPrefix("macOS ") else { return nil }
+        let parts = os.dropFirst("macOS ".count).split(separator: ".").compactMap { Int($0) }
+        guard let major = parts.first else { return nil }
+        return (major, parts.count > 1 ? parts[1] : 0)
     }
 
     /// This device's OS, as `sanitizedOS` keeps it.

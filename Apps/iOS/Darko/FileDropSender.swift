@@ -271,7 +271,8 @@ final class FileDropSender {
         case .notOffered: "This Mac doesn’t support that action."
         case .late: "That was interrupted. Try again."
         case .gone: "The file is no longer available on your Mac."
-        case .noAccessibility: "Darko Host needs Accessibility access to paste."
+        case .noAccessibility:
+            "Darko Host needs System & App Protection Override (Accessibility on older macOS) to paste."
         case .secureField: "Your Mac is in a secure text field."
         case .failed: "That action didn’t work. Try again."
         }

@@ -145,7 +145,8 @@ public enum AutoUnlockRules {
         switch why {
         case .none: "This Mac’s Host can’t unlock it right now."
         case .disabledOnHost: "Unlocking from Darko devices is turned off on this Mac."
-        case .noAccessibility: "Darko Host needs Accessibility on the Mac to unlock it."
+        case .noAccessibility:
+            "Darko Host needs System & App Protection Override (Accessibility on older macOS) on the Mac to unlock it."
         case .viewOnly: "This device can only view this Mac, so it can’t unlock it."
         case .agent: "Agents can’t unlock this Mac."
         case .rateLimited: "The Mac isn’t taking more unlock tries for now. Unlock it another way."

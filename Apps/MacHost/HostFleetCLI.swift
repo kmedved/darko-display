@@ -50,7 +50,8 @@ enum HostFleetCLI {
             .console, .identity(name: "identity"),
             permissions.check("screen recording", granted: permissions.screenRecording,
                               code: "screen_recording_missing", hint: .grantScreenRecording),
-            permissions.check("accessibility", granted: permissions.accessibility,
+            permissions.check(RedactedDiagnostics.currentControlPermissionPaneName.lowercased(),
+                              granted: permissions.accessibility,
                               code: "accessibility_missing", hint: .grantAccessibility),
             host,
         ])
@@ -99,7 +100,7 @@ enum HostFleetCLI {
                          + RedactedDiagnostics.currentArch,
                      "Console: \(FleetConsole.detail)",
                      "Permissions: Screen Recording \(permissions.screenRecording ? "granted" : "missing") · "
-                         + "Accessibility \(permissions.accessibility ? "granted" : "missing") "
+                         + "\(RedactedDiagnostics.currentControlPermissionPaneName) \(permissions.accessibility ? "granted" : "missing") "
                          + "(\(permissions.fromHost ? "as the running Host reads them" : "this process"))",
                      "Displays: \(displays.count) online"
                          + displays.map { " · \($0.width)×\($0.height)\($0.main ? " (main)" : "")" }.joined()]

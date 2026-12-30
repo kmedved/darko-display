@@ -44,7 +44,7 @@ viewer)
     console=$(stat -f '%Su' /dev/console 2>/dev/null || true)
     if [[ "$console" != "$me" ]]; then
         message="$me isn't logged in at this Mac's screen (console: ${console:-none}). Darko Viewer runs in the
-logged-in session: log in at the Mac first."
+logged-in session: log in at the Mac, or sign in remotely via Apple Screen Sharing (or pre-boot SSH if still at FileVault) first."
         message=${message//$'\n'/ }
         echo "no_console_user: $message" >&2
         for arg in "$@"; do

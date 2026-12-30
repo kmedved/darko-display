@@ -66,11 +66,38 @@ struct RedactedDiagnosticsTests {
         """)
         let hostText = Self.host().formattedText()
         #expect(hostText.contains("Host: listening · no session · 3 sessions since launch · 2 approved viewers"))
-        #expect(hostText.contains("Permissions: Screen Recording missing · Accessibility granted"))
+        #expect(hostText.contains("Permissions: Screen Recording missing · System & App Protection Override granted"))
         var unknown = Self.host()
         unknown.host?.screenRecording = nil
-        #expect(unknown.formattedText().contains("Permissions: Screen Recording unknown · Accessibility granted"))
+        #expect(unknown.formattedText().contains("Permissions: Screen Recording unknown · System & App Protection Override granted"))
         #expect(hostText.split(separator: "\n").count <= 25)
+    }
+
+    @Test func macOSControlPermissionAndRecoveryHints() {
+        #expect(RedactedDiagnostics.controlPermissionPaneName(forOS: "macOS 27.3.0") == "System & App Protection Override")
+        #expect(RedactedDiagnostics.controlPermissionPaneName(forOS: "macOS 27.0.0") == "Device Control and Data Access")
+        #expect(RedactedDiagnostics.controlPermissionPaneName(forOS: "macOS 15.7.4") == "Accessibility")
+
+        let hint27_3 = RedactedDiagnostics.Hint.grantAccessibility.text(forOS: "macOS 27.3.0")
+        #expect(hint27_3.contains("System & App Protection Override"))
+        #expect(hint27_3.contains("Always") && hint27_3.contains("Ask First"))
+
+        let hint27_0 = RedactedDiagnostics.Hint.grantAccessibility.text(forOS: "macOS 27.0.0")
+        #expect(hint27_0.contains("Device Control and Data Access"))
+
+        let hint15 = RedactedDiagnostics.Hint.grantAccessibility.text(forOS: "macOS 15.7.4")
+        #expect(hint15.contains("Accessibility"))
+
+        let noConsole = RedactedDiagnostics.Hint.noConsoleUser.text(forOS: "macOS 27.3.0")
+        #expect(noConsole.contains("Apple Screen Sharing") && noConsole.contains("pre-boot SSH"))
+
+        let lockedBoot = RedactedDiagnostics.Hint.deviceLockedSinceBoot.text(forOS: "macOS 27.3.0")
+        #expect(lockedBoot.contains("Apple Screen Sharing") && lockedBoot.contains("pre-boot SSH")
+            && lockedBoot.contains("fdesetup authrestart"))
+
+        var olderHost = Self.host()
+        olderHost.os = "macOS 15.7.4"
+        #expect(olderHost.formattedText().contains("Permissions: Screen Recording missing · Accessibility granted"))
     }
 
     @Test func aConnectedSessionsHints() {
