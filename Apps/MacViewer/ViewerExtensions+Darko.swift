@@ -49,6 +49,8 @@ final class DarkoViewerExtension: ViewerExtension {
     private var dialGeneration = 0
     /// Stock Hosts this Viewer already redialed without video by itself (address keys): once each, never a loop.
     private var tileOnlyRedials: Set<String> = []
+    /// Sequence counter for lease-checked `HUMAN_TEXT_SEND` frames forwarded from synthetic Unicode typing.
+    private var humanTextSeq: UInt16 = 0
     private var observers: [any NSObjectProtocol] = []
 
     init() {
@@ -123,6 +125,44 @@ final class DarkoViewerExtension: ViewerExtension {
     /// the session that proves its new key (`HostDirectoryModel.hostKeyForgotten`).
     func hostKeyForgotten(host: String, port: UInt16, fingerprint: String) {
         directory.hostKeyForgotten(host: host, port: port, fingerprint: fingerprint)
+    }
+
+    /// Synthetic Unicode typing (`keyCode == 0` with Unicode payload, e.g. `CGEventKeyboardSetUnicodeString`):
+    /// sends on Darko's lease-checked `HUMAN_TEXT_SEND` path instead of forwarding virtual keyCode 0 (`a`).
+    func sendSyntheticText(_ text: String) -> Bool {
+        guard session.activeFeatures.contains(.humanText), !text.isEmpty else { return false }
+        let chunks = Self.humanTextChunks(text)
+        guard !chunks.isEmpty else { return false }
+        dial?.controller.noteHumanInput()
+        for chunk in chunks {
+            humanTextSeq &+= 1
+            if humanTextSeq == 0 { humanTextSeq = 1 }
+            guard let message = DarkoHumanTextSend(seq: humanTextSeq, text: chunk, pressReturn: false) else { continue }
+            _ = session.sendHumanText(message)
+        }
+        return true
+    }
+
+    /// Splits typable text into UTF-8 chunks that each fit `DarkoHumanTextSend.maxTextBytes`, or returns `[]`
+    /// if any character is rejected by `DarkoHumanTextSend.isTypable`.
+    private static func humanTextChunks(_ text: String) -> [String] {
+        guard let probe = DarkoHumanTextSend(seq: 1, text: text, pressReturn: false) else {
+            var chunks: [String] = []
+            var current = ""
+            for scalar in text.unicodeScalars {
+                let s = String(scalar)
+                guard DarkoHumanTextSend(seq: 1, text: s, pressReturn: false)?.isTypable == true else { return [] }
+                if current.utf8.count + s.utf8.count > DarkoHumanTextSend.maxTextBytes {
+                    if !current.isEmpty { chunks.append(current) }
+                    current = s
+                } else {
+                    current.append(s)
+                }
+            }
+            if !current.isEmpty { chunks.append(current) }
+            return chunks
+        }
+        return probe.isTypable ? [text] : []
     }
 
     /// Strict Lossless against a stock Glass Act Host offers no video, so that Host sends lossless tiles only. Which
